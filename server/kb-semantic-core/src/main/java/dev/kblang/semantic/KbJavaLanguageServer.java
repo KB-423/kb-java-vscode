@@ -6,6 +6,7 @@ import dev.kblang.api.rpc.ResolveJarEntryParams;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.CodeActionKind;
 import org.eclipse.lsp4j.CodeActionOptions;
+import org.eclipse.lsp4j.CodeLensOptions;
 import org.eclipse.lsp4j.CompletionOptions;
 import org.eclipse.lsp4j.InitializeParams;
 import org.eclipse.lsp4j.InitializeResult;
@@ -72,10 +73,17 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
         ServerCapabilities capabilities = new ServerCapabilities();
         capabilities.setTextDocumentSync(TextDocumentSyncKind.Incremental);
         capabilities.setDefinitionProvider(true);
+        capabilities.setTypeDefinitionProvider(true);
         capabilities.setReferencesProvider(true);
         capabilities.setImplementationProvider(true);
         capabilities.setWorkspaceSymbolProvider(true);
         capabilities.setDocumentSymbolProvider(true);
+        capabilities.setDocumentHighlightProvider(true);
+        capabilities.setSelectionRangeProvider(true);
+        capabilities.setFoldingRangeProvider(true);
+        capabilities.setCallHierarchyProvider(true);
+        capabilities.setTypeHierarchyProvider(true);
+        capabilities.setCodeLensProvider(new CodeLensOptions(false));
         capabilities.setRenameProvider(new RenameOptions(true));
         capabilities.setHoverProvider(true);
         capabilities.setInlayHintProvider(true);
@@ -126,7 +134,9 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
                 + context.getWorkspaceId() + " (" + context.getBuildTool()
                 + ", modules=" + context.getModules().size() + ")");
         workspaceIndex.updateWorkspace(context);
+        compilerEngine.invalidateWorkspaceCache();
         globalClassIndex.reindexWorkspaceAsync(workspaceIndex);
+        compilerEngine.prewarmWorkspaceAsync(context);
         textDocumentService.recheckOpenDocuments();
     }
 
@@ -135,6 +145,7 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
         if (params != null && params.getWorkspaceId() != null) {
             System.err.println("[kb-java-server] Received kb/removeWorkspace: " + params.getWorkspaceId());
             workspaceIndex.removeWorkspace(params.getWorkspaceId());
+            compilerEngine.invalidateWorkspaceCache();
             globalClassIndex.reindexWorkspaceAsync(workspaceIndex);
             textDocumentService.recheckOpenDocuments();
         }

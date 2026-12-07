@@ -131,7 +131,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
     outputChannel,
     workspaceChangedEmitter,
     statusBarItem,
-    javaWatcher
+    javaWatcher,
+    vscode.commands.registerCommand('kb.java.runMain', (fileUri: string, mainClass: string) => {
+      const fsPath = vscode.Uri.parse(fileUri).fsPath;
+      const ws = Array.from(pendingWorkspaces.values()).find((w) =>
+        fsPath.startsWith(path.resolve(w.projectRoot))
+      );
+      const term = vscode.window.createTerminal({
+        name: `KB Run: ${mainClass}`,
+        cwd: ws ? ws.projectRoot : path.dirname(fsPath),
+      });
+      term.show(true);
+      if (ws && ws.buildTool === 'gradle') {
+        const exe = fs.existsSync(path.join(ws.projectRoot, 'gradlew')) ? './gradlew' : 'gradle';
+        term.sendText(`${exe} run -PmainClass=${mainClass}`);
+      } else if (ws && ws.buildTool === 'maven') {
+        const exe = fs.existsSync(path.join(ws.projectRoot, 'mvnw')) ? './mvnw' : 'mvn';
+        term.sendText(`${exe} compile exec:java -Dexec.mainClass=${mainClass}`);
+      } else {
+        term.sendText(`java "${fsPath}"`);
+      }
+    })
   );
 
   await client.start();

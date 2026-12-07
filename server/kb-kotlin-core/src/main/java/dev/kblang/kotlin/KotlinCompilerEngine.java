@@ -105,7 +105,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 /**
@@ -164,6 +166,12 @@ public class KotlinCompilerEngine {
     private final Map<String, WorkspaceContext> workspaces = new ConcurrentHashMap<>();
     private final Map<URI, String> openDocuments = new ConcurrentHashMap<>();
     private final KotlinGlobalIndex globalIndex = new KotlinGlobalIndex();
+    private final AtomicLong stateRevision = new AtomicLong(1);
+    private final Object compileLock = new Object();
+    private volatile CachedKotlinSnapshot cachedSnapshot;
+
+    private record CachedKotlinSnapshot(long revision, URI targetUri, Session session) {
+    }
 
     public KotlinGlobalIndex getGlobalIndex() {
         return globalIndex;
@@ -180,19 +188,33 @@ public class KotlinCompilerEngine {
     public void updateWorkspace(WorkspaceContext context) {
         if (context != null && context.getWorkspaceId() != null) {
             workspaces.put(context.getWorkspaceId(), context);
+            stateRevision.incrementAndGet();
+            cachedSnapshot = null;
             globalIndex.reindexAsync(workspaces.values());
+            CompletableFuture.runAsync(() -> {
+                Path kts = Path.of(context.getProjectRoot(), "build.gradle.kts");
+                if (Files.isRegularFile(kts)) {
+                    try {
+                        analyze(normalizeUri(kts.toUri()));
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
         }
     }
 
     public void removeWorkspace(String workspaceId) {
         if (workspaceId != null) {
             workspaces.remove(workspaceId);
+            stateRevision.incrementAndGet();
+            cachedSnapshot = null;
             globalIndex.reindexAsync(workspaces.values());
         }
     }
 
     public void openDocument(URI uri, String content) {
         openDocuments.put(normalizeUri(uri), content);
+        stateRevision.incrementAndGet();
     }
 
     public void applyIncrementalChanges(URI uri, List<TextDocumentContentChangeEvent> changes) {
@@ -216,10 +238,12 @@ public class KotlinCompilerEngine {
             }
         }
         openDocuments.put(normalized, text);
+        stateRevision.incrementAndGet();
     }
 
     public void closeDocument(URI uri) {
         openDocuments.remove(normalizeUri(uri));
+        stateRevision.incrementAndGet();
     }
 
     public List<Diagnostic> diagnose(URI fileUri) {
@@ -425,15 +449,19 @@ public class KotlinCompilerEngine {
                         new Position(position.getLine() + session.lineOffset(), position.getCharacter()));
                 PsiElement leaf = offset > 0 ? target.findElementAt(Math.max(0, offset - 1)) : null;
 
-                // Context 5: Dot-qualified member completion via BindingContext
-                KtDotQualifiedExpression dotExpr = PsiTreeUtil.getParentOfType(leaf, KtDotQualifiedExpression.class, false);
-                if (dotExpr != null && dotExpr.getReceiverExpression() != null) {
-                    KotlinType receiverType = session.bindingContext().getType(dotExpr.getReceiverExpression());
-                    if (receiverType != null) {
-                        addMemberScopeCompletions(receiverType.getMemberScope(), lowerPrefix, seen, items);
-                        if (!items.isEmpty()) {
-                            return items;
+                // Context 5: Dot-qualified member completion + IDEA postfix completion via BindingContext
+                int dotIdx = before.lastIndexOf('.');
+                if (dotIdx > 0) {
+                    KtDotQualifiedExpression dotExpr = PsiTreeUtil.getParentOfType(leaf, KtDotQualifiedExpression.class, false);
+                    if (dotExpr != null && dotExpr.getReceiverExpression() != null) {
+                        KotlinType receiverType = session.bindingContext().getType(dotExpr.getReceiverExpression());
+                        if (receiverType != null) {
+                            addMemberScopeCompletions(receiverType.getMemberScope(), lowerPrefix, seen, items);
                         }
+                    }
+                    items.addAll(KotlinPostfixProvider.provide(line, position.getLine(), dotIdx, prefix));
+                    if (!items.isEmpty()) {
+                        return items;
                     }
                 }
 
@@ -936,6 +964,28 @@ public class KotlinCompilerEngine {
     }
 
     private Session analyze(URI targetUri) {
+        long rev = stateRevision.get();
+        CachedKotlinSnapshot snap = this.cachedSnapshot;
+        if (snap != null && snap.revision() == rev && snap.targetUri().equals(targetUri)) {
+            return snap.session();
+        }
+        synchronized (compileLock) {
+            rev = stateRevision.get();
+            snap = this.cachedSnapshot;
+            if (snap != null && snap.revision() == rev && snap.targetUri().equals(targetUri)) {
+                return snap.session();
+            }
+            Session fresh = analyzeFresh(targetUri);
+            CachedKotlinSnapshot prev = this.cachedSnapshot;
+            this.cachedSnapshot = new CachedKotlinSnapshot(rev, targetUri, fresh);
+            if (prev != null) {
+                Disposer.dispose(prev.session().disposable());
+            }
+            return fresh;
+        }
+    }
+
+    private Session analyzeFresh(URI targetUri) {
         Disposable disposable = Disposer.newDisposable();
         WorkspaceContext ws = findWorkspaceForFile(Path.of(targetUri)).orElse(null);
 
@@ -1512,6 +1562,12 @@ public class KotlinCompilerEngine {
         return new TextEdit(new Range(pos, pos), prefix + "import " + fqn + "\n");
     }
 
+    Optional<Location> resolveExternalDescriptorLocationPublic(DeclarationDescriptor descriptor, URI normalized) {
+        return resolveExternalDescriptorLocation(
+                descriptor,
+                collectClasspath(findWorkspaceForFile(Path.of(normalized)).orElse(null)));
+    }
+
     static Position offsetToPositionPublic(String text, int offset) {
         return offsetToPosition(text, offset);
     }
@@ -1537,7 +1593,7 @@ public class KotlinCompilerEngine {
     ) implements AutoCloseable {
         @Override
         public void close() {
-            Disposer.dispose(disposable);
+            // Disposable lifecycle is managed by CachedKotlinSnapshot for millisecond response
         }
     }
 }

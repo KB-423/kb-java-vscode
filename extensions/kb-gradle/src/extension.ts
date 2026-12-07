@@ -280,6 +280,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('kb.gradle.openBuildFile', (node: GradleNode) =>
       openBuildFile(node)
     ),
+    vscode.commands.registerCommand('kb.kotlin.runMain', (fileUri: string) => {
+      const fsPath = vscode.Uri.parse(fileUri).fsPath;
+      const term = vscode.window.createTerminal({
+        name: `KB Kotlin Run`,
+        cwd: path.dirname(fsPath),
+      });
+      term.show(true);
+      term.sendText(`kotlinc "${fsPath}" -include-runtime -d /tmp/kb_kt_run.jar && java -jar /tmp/kb_kt_run.jar`);
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('kb.gradle.projectPaths')) {
         void importAllGradleFolders(context, output, treeProvider);

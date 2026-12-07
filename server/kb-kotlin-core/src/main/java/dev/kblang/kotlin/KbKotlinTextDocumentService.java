@@ -1,7 +1,15 @@
 package dev.kblang.kotlin;
 
+import org.eclipse.lsp4j.CallHierarchyIncomingCall;
+import org.eclipse.lsp4j.CallHierarchyIncomingCallsParams;
+import org.eclipse.lsp4j.CallHierarchyItem;
+import org.eclipse.lsp4j.CallHierarchyOutgoingCall;
+import org.eclipse.lsp4j.CallHierarchyOutgoingCallsParams;
+import org.eclipse.lsp4j.CallHierarchyPrepareParams;
 import org.eclipse.lsp4j.CodeAction;
 import org.eclipse.lsp4j.CodeActionParams;
+import org.eclipse.lsp4j.CodeLens;
+import org.eclipse.lsp4j.CodeLensParams;
 import org.eclipse.lsp4j.Command;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionList;
@@ -13,9 +21,13 @@ import org.eclipse.lsp4j.DidCloseTextDocumentParams;
 import org.eclipse.lsp4j.DidOpenTextDocumentParams;
 import org.eclipse.lsp4j.DidSaveTextDocumentParams;
 import org.eclipse.lsp4j.DocumentFormattingParams;
+import org.eclipse.lsp4j.DocumentHighlight;
+import org.eclipse.lsp4j.DocumentHighlightParams;
 import org.eclipse.lsp4j.DocumentRangeFormattingParams;
 import org.eclipse.lsp4j.DocumentSymbol;
 import org.eclipse.lsp4j.DocumentSymbolParams;
+import org.eclipse.lsp4j.FoldingRange;
+import org.eclipse.lsp4j.FoldingRangeRequestParams;
 import org.eclipse.lsp4j.Hover;
 import org.eclipse.lsp4j.HoverParams;
 import org.eclipse.lsp4j.ImplementationParams;
@@ -30,12 +42,19 @@ import org.eclipse.lsp4j.PublishDiagnosticsParams;
 import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.ReferenceParams;
 import org.eclipse.lsp4j.RenameParams;
+import org.eclipse.lsp4j.SelectionRange;
+import org.eclipse.lsp4j.SelectionRangeParams;
 import org.eclipse.lsp4j.SemanticTokens;
 import org.eclipse.lsp4j.SemanticTokensParams;
 import org.eclipse.lsp4j.SignatureHelp;
 import org.eclipse.lsp4j.SignatureHelpParams;
 import org.eclipse.lsp4j.SymbolInformation;
 import org.eclipse.lsp4j.TextEdit;
+import org.eclipse.lsp4j.TypeDefinitionParams;
+import org.eclipse.lsp4j.TypeHierarchyItem;
+import org.eclipse.lsp4j.TypeHierarchyPrepareParams;
+import org.eclipse.lsp4j.TypeHierarchySubtypesParams;
+import org.eclipse.lsp4j.TypeHierarchySupertypesParams;
 import org.eclipse.lsp4j.WorkspaceEdit;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.lsp4j.jsonrpc.messages.Either3;
@@ -269,6 +288,95 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
     @Override
     public CompletableFuture<List<Either<Command, CodeAction>>> codeAction(CodeActionParams params) {
         return CompletableFuture.supplyAsync(() -> KotlinCodeActionProvider.provide(engine, params));
+    }
+
+    @Override
+    public CompletableFuture<List<? extends DocumentHighlight>> documentHighlight(DocumentHighlightParams params) {
+        return CompletableFuture.supplyAsync(() -> {
+            String rawUri = params.getTextDocument().getUri();
+            if (!rawUri.startsWith("file:")) return List.of();
+            return KotlinIdeaFeatures.documentHighlight(engine, URI.create(rawUri), params.getPosition());
+        });
+    }
+
+    @Override
+    public CompletableFuture<List<SelectionRange>> selectionRange(SelectionRangeParams params) {
+        return CompletableFuture.supplyAsync(() -> {
+            String rawUri = params.getTextDocument().getUri();
+            if (!rawUri.startsWith("file:")) return List.of();
+            return KotlinIdeaFeatures.selectionRange(engine, URI.create(rawUri), params.getPositions());
+        });
+    }
+
+    @Override
+    public CompletableFuture<List<FoldingRange>> foldingRange(FoldingRangeRequestParams params) {
+        return CompletableFuture.supplyAsync(() -> {
+            String rawUri = params.getTextDocument().getUri();
+            if (!rawUri.startsWith("file:")) return List.of();
+            return KotlinIdeaFeatures.foldingRange(engine, URI.create(rawUri));
+        });
+    }
+
+    @Override
+    public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> typeDefinition(
+            TypeDefinitionParams params
+    ) {
+        return CompletableFuture.supplyAsync(() -> {
+            String rawUri = params.getTextDocument().getUri();
+            if (!rawUri.startsWith("file:")) return Either.forLeft(List.of());
+            return Either.forLeft(KotlinIdeaFeatures.typeDefinition(engine, URI.create(rawUri), params.getPosition()));
+        });
+    }
+
+    @Override
+    public CompletableFuture<List<CallHierarchyItem>> prepareCallHierarchy(CallHierarchyPrepareParams params) {
+        return CompletableFuture.supplyAsync(() -> {
+            String rawUri = params.getTextDocument().getUri();
+            if (!rawUri.startsWith("file:")) return List.of();
+            return KotlinIdeaFeatures.prepareCallHierarchy(engine, URI.create(rawUri), params.getPosition());
+        });
+    }
+
+    @Override
+    public CompletableFuture<List<CallHierarchyIncomingCall>> callHierarchyIncomingCalls(
+            CallHierarchyIncomingCallsParams params
+    ) {
+        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.incomingCalls(engine, params.getItem()));
+    }
+
+    @Override
+    public CompletableFuture<List<CallHierarchyOutgoingCall>> callHierarchyOutgoingCalls(
+            CallHierarchyOutgoingCallsParams params
+    ) {
+        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.outgoingCalls(engine, params.getItem()));
+    }
+
+    @Override
+    public CompletableFuture<List<TypeHierarchyItem>> prepareTypeHierarchy(TypeHierarchyPrepareParams params) {
+        return CompletableFuture.supplyAsync(() -> {
+            String rawUri = params.getTextDocument().getUri();
+            if (!rawUri.startsWith("file:")) return List.of();
+            return KotlinIdeaFeatures.prepareTypeHierarchy(engine, URI.create(rawUri), params.getPosition());
+        });
+    }
+
+    @Override
+    public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySupertypes(TypeHierarchySupertypesParams params) {
+        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.supertypes(engine, params.getItem()));
+    }
+
+    @Override
+    public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySubtypes(TypeHierarchySubtypesParams params) {
+        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.subtypes(engine, params.getItem()));
+    }
+
+    @Override
+    public CompletableFuture<List<? extends CodeLens>> codeLens(CodeLensParams params) {
+        return CompletableFuture.supplyAsync(() -> {
+            String rawUri = params.getTextDocument().getUri();
+            if (!rawUri.startsWith("file:")) return List.of();
+            return KotlinIdeaFeatures.codeLens(engine, URI.create(rawUri));
+        });
     }
 
     public void recheckOpenDocuments() {

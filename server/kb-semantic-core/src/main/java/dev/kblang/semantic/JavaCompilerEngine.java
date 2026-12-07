@@ -73,7 +73,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Compiler-backed semantic engine powered by the JDK Compiler Tree API ({@code javac}).
@@ -86,6 +88,13 @@ public class JavaCompilerEngine {
     private final GlobalClassIndex globalClassIndex;
     private final Map<URI, String> openDocuments = new ConcurrentHashMap<>();
     private final Map<Path, Boolean> jarHasProcessorCache = new ConcurrentHashMap<>();
+    private final Map<String, StandardJavaFileManager> workspaceFileManagers = new ConcurrentHashMap<>();
+    private final AtomicLong stateRevision = new AtomicLong(1);
+    private final Object compileLock = new Object();
+    private volatile CachedSnapshot cachedSnapshot;
+
+    private record CachedSnapshot(long revision, String workspaceKey, URI targetUri, AnalysisSession session) {
+    }
 
     public JavaCompilerEngine(
             WorkspaceIndex workspaceIndex,
@@ -109,12 +118,39 @@ public class JavaCompilerEngine {
         return jarSourceResolver;
     }
 
+    public void invalidateWorkspaceCache() {
+        stateRevision.incrementAndGet();
+        cachedSnapshot = null;
+        for (StandardJavaFileManager fm : workspaceFileManagers.values()) {
+            try {
+                fm.close();
+            } catch (IOException ignored) {
+            }
+        }
+        workspaceFileManagers.clear();
+    }
+
+    public void prewarmWorkspaceAsync(WorkspaceContext context) {
+        if (context == null) return;
+        CompletableFuture.runAsync(() -> {
+            List<Path> files = workspaceIndex.collectAllJavaSourceFiles(context);
+            if (!files.isEmpty()) {
+                try {
+                    getOrCreateSession(normalizeUri(files.get(0).toUri()), context);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
     public void openDocument(URI uri, String content) {
         openDocuments.put(normalizeUri(uri), content);
+        stateRevision.incrementAndGet();
     }
 
     public void updateDocument(URI uri, String content) {
         openDocuments.put(normalizeUri(uri), content);
+        stateRevision.incrementAndGet();
     }
 
     public void applyIncrementalChanges(URI uri, List<TextDocumentContentChangeEvent> changes) {
@@ -138,6 +174,7 @@ public class JavaCompilerEngine {
             }
         }
         openDocuments.put(normalized, text);
+        stateRevision.incrementAndGet();
     }
 
     private static int positionToStringOffset(String text, Position pos) {
@@ -161,6 +198,7 @@ public class JavaCompilerEngine {
 
     public void closeDocument(URI uri) {
         openDocuments.remove(normalizeUri(uri));
+        stateRevision.incrementAndGet();
     }
 
     public Map<URI, List<org.eclipse.lsp4j.Diagnostic>> diagnose(URI fileUri) {
@@ -645,11 +683,19 @@ public class JavaCompilerEngine {
             return completeAnnotations(normalizedUri, source, prefix);
         }
 
-        // Check for member completion: <expr>.<prefix>
+        // Check for member completion & IDEA postfix completion: <expr>.<prefix>
         int dotIdx = findMemberDotIndex(beforeCursor);
         if (dotIdx > 0) {
             String prefix = beforeCursor.substring(dotIdx + 1);
-            return completeMembers(normalizedUri, source, lineIdx, dotIdx, prefix);
+            List<CompletionItem> members = completeMembers(normalizedUri, source, lineIdx, dotIdx, prefix);
+            List<CompletionItem> postfix = PostfixCompletionProvider.provide(lineText, lineIdx, dotIdx, prefix);
+            if (postfix.isEmpty()) {
+                return members;
+            }
+            List<CompletionItem> combined = new ArrayList<>(members.size() + postfix.size());
+            combined.addAll(members);
+            combined.addAll(postfix);
+            return combined;
         }
 
         // IDEA-style type-driven variable name suggestions + scope/class/keyword completion
@@ -890,18 +936,57 @@ public class JavaCompilerEngine {
     }
 
     private AnalysisSession createSession(URI targetUri, WorkspaceContext workspace) throws IOException {
+        return getOrCreateSession(targetUri, workspace);
+    }
+
+    private AnalysisSession getOrCreateSession(URI targetUri, WorkspaceContext workspace) throws IOException {
+        long rev = stateRevision.get();
+        String wsKey = workspace != null && workspace.getWorkspaceId() != null
+                ? workspace.getWorkspaceId()
+                : targetUri.toString();
+
+        CachedSnapshot snap = this.cachedSnapshot;
+        if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
+            if (workspace != null || snap.targetUri().equals(targetUri)) {
+                return snap.session();
+            }
+        }
+
+        synchronized (compileLock) {
+            rev = stateRevision.get();
+            snap = this.cachedSnapshot;
+            if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
+                if (workspace != null || snap.targetUri().equals(targetUri)) {
+                    return snap.session();
+                }
+            }
+            AnalysisSession fresh = createSessionFresh(targetUri, workspace, wsKey);
+            this.cachedSnapshot = new CachedSnapshot(rev, wsKey, targetUri, fresh);
+            return fresh;
+        }
+    }
+
+    private AnalysisSession createSessionFresh(URI targetUri, WorkspaceContext workspace, String wsKey) throws IOException {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
             throw new IllegalStateException("System JavaCompiler not available (requires JDK, not JRE)");
         }
 
         DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-        StandardJavaFileManager fileManager = compiler.getStandardFileManager(diagnostics, null, StandardCharsets.UTF_8);
-
-        List<Path> classpath = workspace != null ? workspaceIndex.collectClasspath(workspace) : List.of();
-        if (!classpath.isEmpty()) {
-            List<File> cpFiles = classpath.stream().map(Path::toFile).toList();
-            fileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
+        StandardJavaFileManager fileManager = workspaceFileManagers.get(wsKey);
+        if (fileManager == null) {
+            fileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
+            List<Path> classpath = workspace != null ? workspaceIndex.collectClasspath(workspace) : List.of();
+            if (!classpath.isEmpty()) {
+                List<File> cpFiles = classpath.stream().map(Path::toFile).toList();
+                fileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
+            }
+            List<Path> processorPath = workspace != null ? workspaceIndex.collectAnnotationProcessorPath(workspace) : List.of();
+            if (hasAnnotationProcessors(processorPath)) {
+                fileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH,
+                        processorPath.stream().map(Path::toFile).toList());
+            }
+            workspaceFileManagers.put(wsKey, fileManager);
         }
 
         List<JavaFileObject> compilationUnits = new ArrayList<>();
@@ -1849,6 +1934,60 @@ public class JavaCompilerEngine {
         return uri;
     }
 
+    Optional<Location> resolveExternalLocationPublic(AnalysisSession session, Element element) throws IOException {
+        return resolveExternalLocation(session, element);
+    }
+
+    static URI normalizeUriPublic(URI uri) {
+        return normalizeUri(uri);
+    }
+
+    static CompilationUnitTree findUnitPublic(Iterable<? extends CompilationUnitTree> units, URI normalizedUri) {
+        return findUnit(units, normalizedUri);
+    }
+
+    static long toOffsetPublic(CompilationUnitTree unit, Position position) {
+        return toOffset(unit, position);
+    }
+
+    static TreePath findDeepestNodeAtOffsetPublic(CompilationUnitTree unit, SourcePositions positions, long offset) {
+        return findDeepestNodeAtOffset(unit, positions, offset);
+    }
+
+    static Element resolveElementPublic(Trees trees, TreePath path) {
+        return resolveElement(trees, path);
+    }
+
+    static Element findElementAtPublic(AnalysisSession session, URI normalizedUri, Position position) {
+        return findElementAt(session, normalizedUri, position);
+    }
+
+    static Range toRangePublic(CompilationUnitTree unit, Tree tree, SourcePositions positions, LineMap lm) {
+        return toRange(unit, tree, positions, lm);
+    }
+
+    static Range findMemberIdentifierRangePublic(
+            CompilationUnitTree unit,
+            MemberSelectTree node,
+            SourcePositions positions,
+            LineMap lm,
+            String sourceText,
+            String name
+    ) {
+        return findMemberIdentifierRange(unit, node, positions, lm, sourceText, name);
+    }
+
+    static Range findDeclNameRangePublic(
+            CompilationUnitTree unit,
+            Tree node,
+            SourcePositions positions,
+            LineMap lm,
+            String sourceText,
+            String name
+    ) {
+        return findDeclNameRange(unit, node, positions, lm, sourceText, name);
+    }
+
     record AnalysisSession(
             StandardJavaFileManager fileManager,
             DiagnosticCollector<JavaFileObject> diagnostics,
@@ -1862,8 +2001,8 @@ public class JavaCompilerEngine {
         }
 
         @Override
-        public void close() throws IOException {
-            fileManager.close();
+        public void close() {
+            // FileManager is cached per workspace for millisecond response
         }
     }
 }
