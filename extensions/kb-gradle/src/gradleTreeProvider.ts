@@ -8,6 +8,16 @@ export interface BuildTaskInfo {
   description?: string;
 }
 
+export interface DependencyInfo {
+  groupId: string;
+  artifactId: string;
+  version: string;
+  scope?: string;
+  jarPath?: string;
+  sourceJarPath?: string;
+  children?: DependencyInfo[];
+}
+
 export interface ModuleInfo {
   name: string;
   rootDir: string;
@@ -17,6 +27,7 @@ export interface ModuleInfo {
   classpath: string[];
   sourceJars: string[];
   tasks?: BuildTaskInfo[];
+  dependencies?: DependencyInfo[];
   outputDir?: string;
 }
 
@@ -26,6 +37,8 @@ export interface WorkspaceContext {
   buildTool: string;
   targetJavaVersion?: string;
   modules: ModuleInfo[];
+  fromCache?: boolean;
+  importDurationMs?: number;
 }
 
 export type GradleNode =
@@ -35,6 +48,7 @@ export type GradleNode =
   | { kind: 'taskGroup'; context: WorkspaceContext; module: ModuleInfo; group: string; tasks: BuildTaskInfo[]; isRoot?: boolean }
   | { kind: 'task'; context: WorkspaceContext; module: ModuleInfo; task: BuildTaskInfo; isRoot?: boolean }
   | { kind: 'depsFolder'; module: ModuleInfo }
+  | { kind: 'depNode'; dep: DependencyInfo }
   | { kind: 'dep'; jarPath: string }
   | { kind: 'sourcesFolder'; module: ModuleInfo }
   | { kind: 'sourceRoot'; dirPath: string; isTest: boolean };
@@ -71,7 +85,7 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           path.basename(element.context.projectRoot),
           vscode.TreeItemCollapsibleState.Expanded
         );
-        item.description = this.offlineMode ? 'Gradle (Offline)' : 'Gradle';
+        item.description = this.offlineMode ? 'Gradle (--offline)' : 'Gradle';
         item.tooltip = element.context.projectRoot;
         item.iconPath = new vscode.ThemeIcon('project');
         item.contextValue = 'gradleWorkspace';
@@ -82,7 +96,8 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           element.module.name,
           vscode.TreeItemCollapsibleState.Collapsed
         );
-        item.description = `${element.module.classpath.length} deps`;
+        const depCount = element.module.dependencies?.length || element.module.classpath.length;
+        item.description = `${depCount} deps`;
         item.tooltip = element.module.rootDir;
         item.iconPath = new vscode.ThemeIcon('symbol-module');
         item.contextValue = 'gradleModule';
@@ -114,9 +129,20 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         return item;
       }
       case 'depsFolder': {
+        const count = element.module.dependencies?.length || element.module.classpath.length;
         const item = new vscode.TreeItem('Dependencies', vscode.TreeItemCollapsibleState.Collapsed);
-        item.description = `${element.module.classpath.length}`;
+        item.description = `${count}`;
         item.iconPath = new vscode.ThemeIcon('library');
+        return item;
+      }
+      case 'depNode': {
+        const label = element.dep.groupId
+          ? `${element.dep.groupId}:${element.dep.artifactId}:${element.dep.version}`
+          : element.dep.artifactId;
+        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+        item.description = element.dep.scope ? `[${element.dep.scope}]` : '';
+        item.tooltip = element.dep.jarPath || label;
+        item.iconPath = new vscode.ThemeIcon(element.dep.sourceJarPath ? 'file-code' : 'file-zip');
         return item;
       }
       case 'dep': {
@@ -159,24 +185,16 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           element.context.modules.find((m) => path.resolve(m.rootDir) === rootNorm) ??
           element.context.modules[0];
         const children: GradleNode[] = [];
-        if (rootModule) {
+        if (rootModule && rootModule.tasks && rootModule.tasks.length > 0) {
           children.push({
             kind: 'tasksFolder',
             context: element.context,
             module: rootModule,
             isRoot: true,
           });
-          if (rootModule.classpath.length > 0) {
-            children.push({ kind: 'depsFolder', module: rootModule });
-          }
-          if (rootModule.sourceRoots.length + rootModule.testSourceRoots.length > 0) {
-            children.push({ kind: 'sourcesFolder', module: rootModule });
-          }
         }
-        for (const mod of element.context.modules) {
-          if (path.resolve(mod.rootDir) !== rootNorm) {
-            children.push({ kind: 'module', context: element.context, module: mod });
-          }
+        for (const module of element.context.modules) {
+          children.push({ kind: 'module', context: element.context, module });
         }
         return children;
       }
@@ -187,21 +205,22 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           { kind: 'sourcesFolder', module: element.module },
         ];
       case 'tasksFolder': {
-        const grouped = new Map<string, BuildTaskInfo[]>();
-        for (const task of element.module.tasks ?? []) {
-          const g = task.group || 'other';
-          const list = grouped.get(g) ?? [];
-          list.push(task);
-          grouped.set(g, list);
+        const tasks = element.module.tasks ?? [];
+        const groups = new Map<string, BuildTaskInfo[]>();
+        for (const t of tasks) {
+          const g = t.group || 'other';
+          const list = groups.get(g) ?? [];
+          list.push(t);
+          groups.set(g, list);
         }
-        return Array.from(grouped.entries())
+        return Array.from(groups.entries())
           .sort(([a], [b]) => a.localeCompare(b))
-          .map(([group, tasks]) => ({
+          .map(([group, groupTasks]) => ({
             kind: 'taskGroup',
             context: element.context,
             module: element.module,
             group,
-            tasks: tasks.sort((a, b) => a.name.localeCompare(b.name)),
+            tasks: groupTasks.sort((a, b) => a.name.localeCompare(b.name)),
             isRoot: element.isRoot,
           }));
       }
@@ -213,20 +232,20 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           task,
           isRoot: element.isRoot,
         }));
-      case 'depsFolder':
+      case 'depsFolder': {
+        if (element.module.dependencies && element.module.dependencies.length > 0) {
+          return element.module.dependencies.map((dep) => ({ kind: 'depNode', dep }));
+        }
         return element.module.classpath.map((jarPath) => ({ kind: 'dep', jarPath }));
+      }
       case 'sourcesFolder':
         return [
-          ...element.module.sourceRoots.map((dirPath) => ({
-            kind: 'sourceRoot' as const,
-            dirPath,
-            isTest: false,
-          })),
-          ...element.module.testSourceRoots.map((dirPath) => ({
-            kind: 'sourceRoot' as const,
-            dirPath,
-            isTest: true,
-          })),
+          ...element.module.sourceRoots.map(
+            (dirPath): GradleNode => ({ kind: 'sourceRoot', dirPath, isTest: false })
+          ),
+          ...element.module.testSourceRoots.map(
+            (dirPath): GradleNode => ({ kind: 'sourceRoot', dirPath, isTest: true })
+          ),
         ];
       default:
         return [];

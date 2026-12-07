@@ -15,6 +15,11 @@ public class WorkspaceContext {
     private String targetJavaVersion;
     private List<ModuleInfo> modules = new ArrayList<>();
     private List<String> scriptClasspath = new ArrayList<>();
+    private List<String> availableProfiles = new ArrayList<>();
+    private List<String> activeProfiles = new ArrayList<>();
+    private String effectiveLocalRepository;
+    private boolean fromCache;
+    private long importDurationMs;
 
     public WorkspaceContext() {
     }
@@ -71,6 +76,46 @@ public class WorkspaceContext {
 
     public void setScriptClasspath(List<String> scriptClasspath) {
         this.scriptClasspath = scriptClasspath != null ? scriptClasspath : new ArrayList<>();
+    }
+
+    public List<String> getAvailableProfiles() {
+        return availableProfiles;
+    }
+
+    public void setAvailableProfiles(List<String> availableProfiles) {
+        this.availableProfiles = availableProfiles != null ? availableProfiles : new ArrayList<>();
+    }
+
+    public List<String> getActiveProfiles() {
+        return activeProfiles;
+    }
+
+    public void setActiveProfiles(List<String> activeProfiles) {
+        this.activeProfiles = activeProfiles != null ? activeProfiles : new ArrayList<>();
+    }
+
+    public String getEffectiveLocalRepository() {
+        return effectiveLocalRepository;
+    }
+
+    public void setEffectiveLocalRepository(String effectiveLocalRepository) {
+        this.effectiveLocalRepository = effectiveLocalRepository;
+    }
+
+    public boolean isFromCache() {
+        return fromCache;
+    }
+
+    public void setFromCache(boolean fromCache) {
+        this.fromCache = fromCache;
+    }
+
+    public long getImportDurationMs() {
+        return importDurationMs;
+    }
+
+    public void setImportDurationMs(long importDurationMs) {
+        this.importDurationMs = importDurationMs;
     }
 
     @Override

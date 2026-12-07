@@ -28,8 +28,9 @@ public class GradleServerImpl implements BuildAnalyzerRpc {
                         "Not a Gradle project: " + rootDir, null));
             }
             System.err.println("[kb-gradle-server] Importing project: " + rootDir);
-            WorkspaceContext ctx = importer.importProject(rootDir);
-            System.err.println("[kb-gradle-server] Imported " + ctx.getModules().size() + " module(s)");
+            WorkspaceContext ctx = importer.importProject(rootDir, params);
+            System.err.println("[kb-gradle-server] Imported " + ctx.getModules().size() + " module(s)"
+                    + (ctx.isFromCache() ? " [cache]" : "") + " in " + ctx.getImportDurationMs() + "ms");
             return ctx;
         });
     }

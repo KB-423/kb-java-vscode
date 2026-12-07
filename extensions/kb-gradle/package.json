@@ -67,13 +67,23 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "kb.gradle.executeTask",
+        "title": "Execute Gradle Task...",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "kb.gradle.stopBuild",
+        "title": "Stop Running Gradle Build",
+        "icon": "$(debug-stop)"
+      },
+      {
         "command": "kb.gradle.runTask",
         "title": "Run Gradle Task",
         "icon": "$(play)"
       },
       {
         "command": "kb.gradle.toggleOffline",
-        "title": "Toggle Offline Mode",
+        "title": "Toggle Offline Mode (--offline)",
         "icon": "$(cloud-offline)"
       },
       {
@@ -85,19 +95,29 @@
     "menus": {
       "view/title": [
         {
-          "command": "kb.gradle.linkProject",
-          "when": "view == kbGradleProjects",
-          "group": "navigation"
-        },
-        {
           "command": "kb.gradle.refreshWorkspace",
           "when": "view == kbGradleProjects",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "kb.gradle.executeTask",
+          "when": "view == kbGradleProjects",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kb.gradle.stopBuild",
+          "when": "view == kbGradleProjects && kb.gradle.buildRunning",
+          "group": "navigation@3"
         },
         {
           "command": "kb.gradle.toggleOffline",
           "when": "view == kbGradleProjects",
-          "group": "navigation"
+          "group": "navigation@4"
+        },
+        {
+          "command": "kb.gradle.linkProject",
+          "when": "view == kbGradleProjects",
+          "group": "navigation@5"
         }
       ],
       "view/item/context": [
@@ -124,6 +144,31 @@
           "default": [],
           "description": "List of Gradle project directories (relative to workspace root or absolute). When empty, only workspace roots are checked."
         },
+        "kb.gradle.javaHome": {
+          "type": "string",
+          "default": "",
+          "description": "Path to JDK (JAVA_HOME) used for both Gradle Tooling API import and task execution."
+        },
+        "kb.gradle.gradleHome": {
+          "type": "string",
+          "default": "",
+          "description": "Path to custom Gradle installation directory (GRADLE_HOME) used for both import and task execution."
+        },
+        "kb.gradle.gradleUserHome": {
+          "type": "string",
+          "default": "",
+          "description": "Path to custom GRADLE_USER_HOME directory for caches and wrapper distributions."
+        },
+        "kb.gradle.vmOptions": {
+          "type": "string",
+          "default": "",
+          "description": "JVM options for Gradle Daemon and task execution (e.g. -Xmx2g)."
+        },
+        "kb.gradle.offline": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run Gradle import and tasks in offline mode (--offline)."
+        },
         "kb.gradle.serverPath": {
           "type": "string",
           "default": "kb-gradle-server",
@@ -149,5 +194,10 @@
   "dependencies": {
     "vscode-jsonrpc": "^8.2.0",
     "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.5.0"
   }
 }

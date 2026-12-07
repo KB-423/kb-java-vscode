@@ -1,12 +1,16 @@
 package dev.kblang.maven;
 
 import dev.kblang.api.BuildTaskInfo;
+import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.ProjectImporter;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.cache.WorkspaceSnapshotCache;
+import dev.kblang.api.rpc.ImportProjectParams;
 import org.apache.maven.model.Dependency;
 import org.apache.maven.model.Model;
 import org.apache.maven.model.Parent;
+import org.apache.maven.model.Profile;
 import org.apache.maven.model.Repository;
 import org.apache.maven.model.building.DefaultModelBuilder;
 import org.apache.maven.model.building.DefaultModelBuilderFactory;
@@ -24,6 +28,7 @@ import org.eclipse.aether.artifact.Artifact;
 import org.eclipse.aether.artifact.DefaultArtifact;
 import org.eclipse.aether.collection.CollectRequest;
 import org.eclipse.aether.graph.DependencyFilter;
+import org.eclipse.aether.graph.DependencyNode;
 import org.eclipse.aether.repository.LocalRepository;
 import org.eclipse.aether.repository.RemoteRepository;
 import org.eclipse.aether.resolution.ArtifactRequest;
@@ -38,10 +43,12 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 
@@ -67,25 +74,67 @@ public class MavenProjectImporter implements ProjectImporter {
 
     @Override
     public WorkspaceContext importProject(Path rootDir) throws Exception {
+        return importProject(rootDir, new ImportProjectParams(rootDir.toString()));
+    }
+
+    @Override
+    public WorkspaceContext importProject(Path rootDir, ImportProjectParams params) throws Exception {
+        long startMs = System.currentTimeMillis();
         Path normalizedRoot = rootDir.toAbsolutePath().normalize();
+
+        Optional<WorkspaceContext> cached = WorkspaceSnapshotCache.tryLoad(getBuildTool(), normalizedRoot, params);
+        if (cached.isPresent()) {
+            WorkspaceContext ctx = cached.get();
+            ctx.setImportDurationMs(System.currentTimeMillis() - startMs);
+            return ctx;
+        }
+
         WorkspaceContext context = new WorkspaceContext(
                 normalizedRoot.toString(),
                 normalizedRoot.toString(),
                 getBuildTool()
         );
 
+        Path settingsPath = resolveSettingsPath(params);
+        MavenSettingsParser.ParsedSettings settings = MavenSettingsParser.parse(settingsPath);
+
         RepositorySystem repoSystem = new RepositorySystemSupplier().get();
         DefaultRepositorySystemSession session = MavenRepositorySystemUtils.newSession();
-        Path localRepoDir = resolveLocalRepoDir();
+        boolean offline = (params != null && params.isOffline()) || settings.offline;
+        session.setOffline(offline);
+
+        Path localRepoDir = resolveLocalRepoDir(params, settings);
+        context.setEffectiveLocalRepository(localRepoDir.toString());
         session.setLocalRepositoryManager(
                 repoSystem.newLocalRepositoryManager(session, new LocalRepository(localRepoDir.toFile()))
         );
 
+        List<String> activeProfiles = (params != null && params.getProfiles() != null && !params.getProfiles().isEmpty())
+                ? new ArrayList<>(params.getProfiles())
+                : new ArrayList<>(settings.activeProfiles);
+
         DefaultModelBuilder modelBuilder = new DefaultModelBuilderFactory().newInstance();
         Set<Path> visitedPoms = new LinkedHashSet<>();
         Map<Path, Model> resolvedModels = new LinkedHashMap<>();
+        Set<String> availableProfiles = new LinkedHashSet<>();
 
-        collectModuleModels(normalizedRoot.resolve("pom.xml"), repoSystem, session, modelBuilder, visitedPoms, resolvedModels);
+        List<RemoteRepository> baseRemoteRepos = MavenSettingsParser.applyMirrors(List.of(MAVEN_CENTRAL), settings);
+        collectModuleModels(
+                normalizedRoot.resolve("pom.xml"),
+                repoSystem,
+                session,
+                modelBuilder,
+                baseRemoteRepos,
+                activeProfiles,
+                availableProfiles,
+                visitedPoms,
+                resolvedModels
+        );
+
+        context.getAvailableProfiles().addAll(availableProfiles);
+        context.getActiveProfiles().addAll(activeProfiles);
+
+        boolean downloadSources = params != null && params.isDownloadSources();
 
         for (Map.Entry<Path, Model> entry : resolvedModels.entrySet()) {
             Path moduleDir = entry.getKey().getParent();
@@ -103,10 +152,20 @@ public class MavenProjectImporter implements ProjectImporter {
                 continue;
             }
 
-            ModuleInfo moduleInfo = buildModuleInfo(moduleDir, model, repoSystem, session, resolvedModels);
+            ModuleInfo moduleInfo = buildModuleInfo(
+                    moduleDir,
+                    model,
+                    repoSystem,
+                    session,
+                    settings,
+                    resolvedModels,
+                    downloadSources
+            );
             context.getModules().add(moduleInfo);
         }
 
+        context.setImportDurationMs(System.currentTimeMillis() - startMs);
+        WorkspaceSnapshotCache.save(getBuildTool(), normalizedRoot, params, context);
         return context;
     }
 
@@ -115,6 +174,9 @@ public class MavenProjectImporter implements ProjectImporter {
             RepositorySystem repoSystem,
             DefaultRepositorySystemSession session,
             DefaultModelBuilder modelBuilder,
+            List<RemoteRepository> baseRemoteRepos,
+            List<String> activeProfiles,
+            Set<String> availableProfiles,
             Set<Path> visitedPoms,
             Map<Path, Model> resolvedModels
     ) throws Exception {
@@ -129,15 +191,43 @@ public class MavenProjectImporter implements ProjectImporter {
         request.setProcessPlugins(false);
         request.setTwoPhaseBuilding(false);
         request.setSystemProperties(System.getProperties());
-        request.setModelResolver(new AetherModelResolver(repoSystem, session, List.of(MAVEN_CENTRAL)));
+        if (!activeProfiles.isEmpty()) {
+            request.setActiveProfileIds(activeProfiles);
+        }
+        request.setModelResolver(new AetherModelResolver(repoSystem, session, baseRemoteRepos));
 
         ModelBuildingResult result = modelBuilder.build(request);
+        Model rawModel = result.getRawModel();
+        if (rawModel != null && rawModel.getProfiles() != null) {
+            for (Profile p : rawModel.getProfiles()) {
+                if (p.getId() != null && !p.getId().isBlank()) {
+                    availableProfiles.add(p.getId().trim());
+                }
+            }
+        }
         Model effectiveModel = result.getEffectiveModel();
+        if (effectiveModel.getProfiles() != null) {
+            for (Profile p : effectiveModel.getProfiles()) {
+                if (p.getId() != null && !p.getId().isBlank()) {
+                    availableProfiles.add(p.getId().trim());
+                }
+            }
+        }
         resolvedModels.put(normalizedPom, effectiveModel);
 
         for (String subModule : effectiveModel.getModules()) {
             Path subPom = normalizedPom.getParent().resolve(subModule).resolve("pom.xml");
-            collectModuleModels(subPom, repoSystem, session, modelBuilder, visitedPoms, resolvedModels);
+            collectModuleModels(
+                    subPom,
+                    repoSystem,
+                    session,
+                    modelBuilder,
+                    baseRemoteRepos,
+                    activeProfiles,
+                    availableProfiles,
+                    visitedPoms,
+                    resolvedModels
+            );
         }
     }
 
@@ -146,7 +236,9 @@ public class MavenProjectImporter implements ProjectImporter {
             Model model,
             RepositorySystem repoSystem,
             DefaultRepositorySystemSession session,
-            Map<Path, Model> reactorModels
+            MavenSettingsParser.ParsedSettings settings,
+            Map<Path, Model> reactorModels,
+            boolean downloadSources
     ) {
         String name = model.getArtifactId() != null ? model.getArtifactId() : moduleDir.getFileName().toString();
         ModuleInfo info = new ModuleInfo(name, moduleDir.toString());
@@ -174,7 +266,9 @@ public class MavenProjectImporter implements ProjectImporter {
             info.setOutputDir(moduleDir.resolve("target/classes").toString());
         }
 
-        List<RemoteRepository> remoteRepos = buildRemoteRepositories(model);
+        List<RemoteRepository> remoteRepos = MavenSettingsParser.applyMirrors(
+                buildRemoteRepositories(model), settings
+        );
         Set<String> reactorCoords = new LinkedHashSet<>();
         for (Model reactorModel : reactorModels.values()) {
             reactorCoords.add(reactorModel.getGroupId() + ":" + reactorModel.getArtifactId());
@@ -203,6 +297,7 @@ public class MavenProjectImporter implements ProjectImporter {
 
         Set<String> classpath = new LinkedHashSet<>();
         Set<String> sourceJars = new LinkedHashSet<>();
+        Map<String, String> resolvedSourceMap = new HashMap<>();
 
         if (!aetherDeps.isEmpty()) {
             try {
@@ -219,9 +314,24 @@ public class MavenProjectImporter implements ProjectImporter {
                 for (ArtifactResult artifactResult : depResult.getArtifactResults()) {
                     Artifact resolved = artifactResult.getArtifact();
                     if (resolved != null && resolved.getFile() != null && resolved.getFile().exists()) {
-                        classpath.add(resolved.getFile().toPath().toAbsolutePath().normalize().toString());
-                        resolveSourcesJar(repoSystem, session, remoteRepos, resolved)
-                                .ifPresent(sourceJars::add);
+                        String jarPath = resolved.getFile().toPath().toAbsolutePath().normalize().toString();
+                        classpath.add(jarPath);
+                        Optional<String> srcOpt = resolveSourcesJar(
+                                repoSystem, session, remoteRepos, resolved, downloadSources
+                        );
+                        if (srcOpt.isPresent()) {
+                            sourceJars.add(srcOpt.get());
+                            resolvedSourceMap.put(jarPath, srcOpt.get());
+                        }
+                    }
+                }
+
+                if (depResult.getRoot() != null) {
+                    for (DependencyNode child : depResult.getRoot().getChildren()) {
+                        DependencyInfo depInfo = convertDependencyNode(child, resolvedSourceMap, 0);
+                        if (depInfo != null) {
+                            info.getDependencies().add(depInfo);
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -239,6 +349,41 @@ public class MavenProjectImporter implements ProjectImporter {
         return info;
     }
 
+    private static DependencyInfo convertDependencyNode(
+            DependencyNode node,
+            Map<String, String> resolvedSourceMap,
+            int depth
+    ) {
+        if (node == null || node.getDependency() == null || node.getDependency().getArtifact() == null) {
+            return null;
+        }
+        Artifact a = node.getDependency().getArtifact();
+        String jarPath = (a.getFile() != null && a.getFile().exists())
+                ? a.getFile().toPath().toAbsolutePath().normalize().toString()
+                : null;
+        String srcPath = jarPath != null ? resolvedSourceMap.get(jarPath) : null;
+
+        DependencyInfo info = new DependencyInfo(
+                a.getGroupId(),
+                a.getArtifactId(),
+                a.getVersion(),
+                node.getDependency().getScope(),
+                jarPath,
+                srcPath
+        );
+
+        // Limit recursive tree depth to avoid cyclic or oversized JSON payloads
+        if (depth < 4) {
+            for (DependencyNode child : node.getChildren()) {
+                DependencyInfo childInfo = convertDependencyNode(child, resolvedSourceMap, depth + 1);
+                if (childInfo != null) {
+                    info.getChildren().add(childInfo);
+                }
+            }
+        }
+        return info;
+    }
+
     private static List<BuildTaskInfo> standardMavenLifecycle() {
         return List.of(
                 new BuildTaskInfo("clean", "clean", "lifecycle", "Remove files generated by the previous build"),
@@ -252,13 +397,14 @@ public class MavenProjectImporter implements ProjectImporter {
         );
     }
 
-    private java.util.Optional<String> resolveSourcesJar(
+    private Optional<String> resolveSourcesJar(
             RepositorySystem repoSystem,
             DefaultRepositorySystemSession session,
             List<RemoteRepository> remoteRepos,
-            Artifact binArtifact
+            Artifact binArtifact,
+            boolean downloadRemote
     ) {
-        // Fast local check in ~/.m2 alongside the binary JAR first.
+        // Fast local check alongside the binary JAR first.
         File binFile = binArtifact.getFile();
         if (binFile != null) {
             String binName = binFile.getName();
@@ -266,9 +412,12 @@ public class MavenProjectImporter implements ProjectImporter {
                 File siblingSources = new File(binFile.getParentFile(),
                         binName.substring(0, binName.length() - 4) + "-sources.jar");
                 if (siblingSources.exists()) {
-                    return java.util.Optional.of(siblingSources.toPath().toAbsolutePath().normalize().toString());
+                    return Optional.of(siblingSources.toPath().toAbsolutePath().normalize().toString());
                 }
             }
+        }
+        if (!downloadRemote || session.isOffline()) {
+            return Optional.empty();
         }
         try {
             Artifact sourcesArtifact = new DefaultArtifact(
@@ -281,12 +430,12 @@ public class MavenProjectImporter implements ProjectImporter {
             ArtifactRequest req = new ArtifactRequest(sourcesArtifact, remoteRepos, null);
             ArtifactResult res = repoSystem.resolveArtifact(session, req);
             if (res.isResolved() && res.getArtifact().getFile() != null && res.getArtifact().getFile().exists()) {
-                return java.util.Optional.of(res.getArtifact().getFile().toPath().toAbsolutePath().normalize().toString());
+                return Optional.of(res.getArtifact().getFile().toPath().toAbsolutePath().normalize().toString());
             }
         } catch (Exception ignored) {
             // Missing sources.jar is normal; Vineflower handles fallback decompilation.
         }
-        return java.util.Optional.empty();
+        return Optional.empty();
     }
 
     private static List<RemoteRepository> buildRemoteRepositories(Model model) {
@@ -329,7 +478,23 @@ public class MavenProjectImporter implements ProjectImporter {
         return null;
     }
 
-    private static Path resolveLocalRepoDir() {
+    private static Path resolveSettingsPath(ImportProjectParams params) {
+        if (params != null && params.getUserSettingsFile() != null && !params.getUserSettingsFile().isBlank()) {
+            return Path.of(params.getUserSettingsFile().trim()).toAbsolutePath().normalize();
+        }
+        return Path.of(System.getProperty("user.home"), ".m2", "settings.xml").toAbsolutePath().normalize();
+    }
+
+    private static Path resolveLocalRepoDir(
+            ImportProjectParams params,
+            MavenSettingsParser.ParsedSettings settings
+    ) {
+        if (params != null && params.getLocalRepository() != null && !params.getLocalRepository().isBlank()) {
+            return Path.of(params.getLocalRepository().trim()).toAbsolutePath().normalize();
+        }
+        if (settings != null && settings.localRepository != null && !settings.localRepository.isBlank()) {
+            return Path.of(settings.localRepository).toAbsolutePath().normalize();
+        }
         String custom = System.getProperty("maven.repo.local");
         if (custom != null && !custom.isBlank()) {
             return Path.of(custom).toAbsolutePath().normalize();
@@ -343,7 +508,7 @@ public class MavenProjectImporter implements ProjectImporter {
     }
 
     private static void addIfExists(Set<String> target, Path dir) {
-        if (Files.isDirectory(dir)) {
+        if (dir != null && Files.isDirectory(dir)) {
             target.add(dir.toAbsolutePath().normalize().toString());
         }
     }

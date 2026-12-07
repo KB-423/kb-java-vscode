@@ -13,10 +13,20 @@ interface KbJavaExtensionApi {
   removeWorkspace(workspaceId: string): void;
 }
 
+interface GradleImportParams {
+  rootDir: string;
+  forceRefresh?: boolean;
+  javaHome?: string;
+  gradleHome?: string;
+  gradleUserHome?: string;
+  vmOptions?: string;
+  offline?: boolean;
+}
+
 const GRADLE_FILES = ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'];
 let serverProcess: cp.ChildProcess | undefined;
 let rpcConnection: rpc.MessageConnection | undefined;
-let gradleTerminal: vscode.Terminal | undefined;
+let activeBuildProcess: cp.ChildProcess | undefined;
 let kotlinClient: LanguageClient | undefined;
 let kotlinClientReady = false;
 const pendingKotlinWorkspaces = new Map<string, WorkspaceContext>();
@@ -25,9 +35,13 @@ function isGradleFolder(folderPath: string): boolean {
   return GRADLE_FILES.some((f) => fs.existsSync(path.join(folderPath, f)));
 }
 
+function getGradleConfig(): vscode.WorkspaceConfiguration {
+  return vscode.workspace.getConfiguration('kb.gradle');
+}
+
 function resolveConfiguredProjectDirs(): string[] {
   const folders = vscode.workspace.workspaceFolders ?? [];
-  const cfg = vscode.workspace.getConfiguration('kb.gradle');
+  const cfg = getGradleConfig();
   const configuredPaths = cfg.get<string[]>('projectPaths', []);
   const resolved = new Set<string>();
 
@@ -62,7 +76,7 @@ function resolveConfiguredProjectDirs(): string[] {
 }
 
 function resolveServerPath(context: vscode.ExtensionContext): string {
-  const cfg = vscode.workspace.getConfiguration('kb.gradle');
+  const cfg = getGradleConfig();
   const configured = cfg.get<string>('serverPath', 'kb-gradle-server');
   if (configured && path.isAbsolute(configured) && fs.existsSync(configured)) {
     return configured;
@@ -93,7 +107,7 @@ async function getConnection(
     return rpcConnection;
   }
 
-  const cfg = vscode.workspace.getConfiguration('kb.gradle');
+  const cfg = getGradleConfig();
   const socketPort = cfg.get<number>('socketPort', 0);
 
   if (socketPort > 0) {
@@ -133,26 +147,172 @@ async function getConnection(
   return rpcConnection;
 }
 
-function getGradleTerminal(cwd: string): vscode.Terminal {
-  if (gradleTerminal && gradleTerminal.exitStatus === undefined) {
-    return gradleTerminal;
+function resolveGradleExecutable(projectRoot: string): string {
+  const cfg = getGradleConfig();
+  const gradleHome = cfg.get<string>('gradleHome', '').trim();
+  const binName = process.platform === 'win32' ? 'gradle.bat' : 'gradle';
+  if (gradleHome) {
+    const customBin = path.join(gradleHome, 'bin', binName);
+    if (fs.existsSync(customBin)) {
+      return customBin;
+    }
   }
-  gradleTerminal = vscode.window.createTerminal({ name: 'KB Gradle', cwd });
-  return gradleTerminal;
+  const wrapperName = process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
+  const wrapperPath = path.join(projectRoot, wrapperName);
+  if (fs.existsSync(wrapperPath)) {
+    return wrapperPath;
+  }
+  return binName;
 }
 
-function runGradleTask(node: GradleNode | undefined, treeProvider: GradleTreeProvider): void {
+function buildGradleEnv(): NodeJS.ProcessEnv {
+  const cfg = getGradleConfig();
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const javaHome = cfg.get<string>('javaHome', '').trim();
+  const gradleHome = cfg.get<string>('gradleHome', '').trim();
+  const gradleUserHome = cfg.get<string>('gradleUserHome', '').trim();
+
+  if (javaHome) {
+    env.JAVA_HOME = javaHome;
+    env.PATH = `${path.join(javaHome, 'bin')}${path.delimiter}${env.PATH ?? ''}`;
+  }
+  if (gradleHome) {
+    env.GRADLE_HOME = gradleHome;
+    env.PATH = `${path.join(gradleHome, 'bin')}${path.delimiter}${env.PATH ?? ''}`;
+  }
+  if (gradleUserHome) {
+    env.GRADLE_USER_HOME = gradleUserHome;
+  }
+  return env;
+}
+
+function runGradleCommand(
+  projectRoot: string,
+  taskArgs: string[],
+  output: vscode.OutputChannel,
+  treeProvider: GradleTreeProvider
+): void {
+  if (activeBuildProcess) {
+    void vscode.window.showWarningMessage(
+      'KB Gradle: A build is already running. Stop it first before starting another.'
+    );
+    output.show(true);
+    return;
+  }
+
+  const cfg = getGradleConfig();
+  const exe = resolveGradleExecutable(projectRoot);
+  const args = [...taskArgs, '--console=plain'];
+
+  const javaHome = cfg.get<string>('javaHome', '').trim();
+  if (javaHome) {
+    args.push(`-Dorg.gradle.java.home=${javaHome}`);
+  }
+  const gradleUserHome = cfg.get<string>('gradleUserHome', '').trim();
+  if (gradleUserHome) {
+    args.push('--gradle-user-home', gradleUserHome);
+  }
+  const vmOptions = cfg.get<string>('vmOptions', '').trim();
+  if (vmOptions) {
+    args.push(`-Dorg.gradle.jvmargs=${vmOptions}`);
+  }
+  if (treeProvider.isOfflineMode() || cfg.get<boolean>('offline', false)) {
+    args.push('--offline');
+  }
+
+  output.show(true);
+  output.appendLine(`\n[KB Gradle] > ${exe} ${args.join(' ')} (cwd: ${projectRoot})`);
+  const startedAt = Date.now();
+
+  const child = cp.spawn(exe, args, {
+    cwd: projectRoot,
+    env: buildGradleEnv(),
+    shell: process.platform === 'win32',
+  });
+  activeBuildProcess = child;
+  void vscode.commands.executeCommand('setContext', 'kb.gradle.buildRunning', true);
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    output.append(chunk.toString('utf8'));
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    output.append(chunk.toString('utf8'));
+  });
+  child.on('error', (err) => {
+    output.appendLine(`[KB Gradle] Failed to start process: ${err.message}`);
+    activeBuildProcess = undefined;
+    void vscode.commands.executeCommand('setContext', 'kb.gradle.buildRunning', false);
+  });
+  child.on('exit', (code, signal) => {
+    const elapsedMs = Date.now() - startedAt;
+    if (signal) {
+      output.appendLine(`\n[KB Gradle] Build cancelled (signal ${signal}) after ${elapsedMs}ms.`);
+    } else {
+      output.appendLine(`\n[KB Gradle] Build finished with exit code ${code} (${elapsedMs}ms).`);
+    }
+    activeBuildProcess = undefined;
+    void vscode.commands.executeCommand('setContext', 'kb.gradle.buildRunning', false);
+  });
+}
+
+function runGradleTask(
+  node: GradleNode | undefined,
+  output: vscode.OutputChannel,
+  treeProvider: GradleTreeProvider
+): void {
   if (!node || node.kind !== 'task') {
     return;
   }
   const root = node.context.projectRoot;
-  const hasWrapper = fs.existsSync(path.join(root, 'gradlew'));
-  const exe = hasWrapper ? './gradlew' : 'gradle';
-  const offlineFlag = treeProvider.isOfflineMode() ? ' --offline' : '';
   const targetTask = node.isRoot ? node.task.name : node.task.path;
-  const term = getGradleTerminal(root);
-  term.show(true);
-  term.sendText(`${exe} ${targetTask}${offlineFlag}`);
+  runGradleCommand(root, [targetTask], output, treeProvider);
+}
+
+async function executeCustomTask(
+  output: vscode.OutputChannel,
+  treeProvider: GradleTreeProvider
+): Promise<void> {
+  const workspaces = treeProvider.getWorkspaces();
+  if (workspaces.length === 0) {
+    void vscode.window.showWarningMessage('No Gradle project loaded.');
+    return;
+  }
+
+  let targetRoot = workspaces[0].projectRoot;
+  if (workspaces.length > 1) {
+    const picked = await vscode.window.showQuickPick(
+      workspaces.map((w) => ({ label: path.basename(w.projectRoot), description: w.projectRoot, root: w.projectRoot })),
+      { placeHolder: 'Select Gradle project' }
+    );
+    if (!picked) {
+      return;
+    }
+    targetRoot = picked.root;
+  }
+
+  const input = await vscode.window.showInputBox({
+    prompt: 'Enter Gradle tasks / arguments (e.g. clean build -x test)',
+    placeHolder: 'build',
+  });
+  if (!input || !input.trim()) {
+    return;
+  }
+  const tokens = input.trim().split(/\s+/);
+  runGradleCommand(targetRoot, tokens, output, treeProvider);
+}
+
+function stopRunningBuild(output: vscode.OutputChannel): void {
+  if (!activeBuildProcess) {
+    return;
+  }
+  const proc = activeBuildProcess;
+  output.appendLine('\n[KB Gradle] Stopping running build...');
+  proc.kill('SIGTERM');
+  setTimeout(() => {
+    if (activeBuildProcess === proc && !proc.killed) {
+      proc.kill('SIGKILL');
+    }
+  }, 2000);
 }
 
 async function openBuildFile(node: GradleNode | undefined): Promise<void> {
@@ -199,19 +359,20 @@ async function linkGradleProject(
     }
   }
 
-  const cfg = vscode.workspace.getConfiguration('kb.gradle');
+  const cfg = getGradleConfig();
   const current = cfg.get<string[]>('projectPaths', []);
   if (!current.includes(storedPath)) {
     const updated = [...current, storedPath];
     await cfg.update('projectPaths', updated, vscode.ConfigurationTarget.Workspace);
   }
-  await importAllGradleFolders(context, output, treeProvider);
+  await importAllGradleFolders(context, output, treeProvider, { forceRefresh: true });
 }
 
 async function importAllGradleFolders(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
-  treeProvider: GradleTreeProvider
+  treeProvider: GradleTreeProvider,
+  options: { forceRefresh?: boolean } = {}
 ): Promise<void> {
   const gradleDirs = resolveConfiguredProjectDirs();
   if (gradleDirs.length === 0) {
@@ -227,21 +388,39 @@ async function importAllGradleFolders(
   const javaApi = await javaExt.activate();
   const conn = await getConnection(context, output);
 
+  const cfg = getGradleConfig();
+  const javaHome = cfg.get<string>('javaHome', '').trim();
+  const gradleHome = cfg.get<string>('gradleHome', '').trim();
+  const gradleUserHome = cfg.get<string>('gradleUserHome', '').trim();
+  const vmOptions = cfg.get<string>('vmOptions', '').trim();
+  const offline = cfg.get<boolean>('offline', false);
+
+  treeProvider.setOfflineMode(offline);
+
   const imported: WorkspaceContext[] = [];
   for (const dir of gradleDirs) {
     try {
-      output.appendLine(`Importing Gradle project: ${dir}`);
-      const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', {
+      const params: GradleImportParams = {
         rootDir: dir,
-      });
+        forceRefresh: options.forceRefresh ?? false,
+        javaHome: javaHome || undefined,
+        gradleHome: gradleHome || undefined,
+        gradleUserHome: gradleUserHome || undefined,
+        vmOptions: vmOptions || undefined,
+        offline,
+      };
+      output.appendLine(`Importing Gradle project: ${dir}`);
+      const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
       imported.push(wsCtx);
       javaApi.updateWorkspace(wsCtx);
       pendingKotlinWorkspaces.set(wsCtx.workspaceId, wsCtx);
       if (kotlinClient && kotlinClientReady) {
         kotlinClient.sendNotification('kb/updateWorkspace', wsCtx);
       }
+      const cacheTag = wsCtx.fromCache ? ' [snapshot cache]' : '';
+      const durationTag = wsCtx.importDurationMs !== undefined ? ` in ${wsCtx.importDurationMs}ms` : '';
       output.appendLine(
-        `Synced Gradle project (${wsCtx.modules.length} module(s)) to kb-java.`
+        `Synced Gradle project (${wsCtx.modules.length} module(s))${cacheTag}${durationTag} to kb-java.`
       );
     } catch (err) {
       output.appendLine(`Failed to import ${dir}: ${String(err)}`);
@@ -265,16 +444,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       linkGradleProject(context, output, treeProvider)
     ),
     vscode.commands.registerCommand('kb.gradle.refreshWorkspace', () =>
-      importAllGradleFolders(context, output, treeProvider)
+      importAllGradleFolders(context, output, treeProvider, { forceRefresh: true })
+    ),
+    vscode.commands.registerCommand('kb.gradle.executeTask', () =>
+      executeCustomTask(output, treeProvider)
+    ),
+    vscode.commands.registerCommand('kb.gradle.stopBuild', () =>
+      stopRunningBuild(output)
     ),
     vscode.commands.registerCommand('kb.gradle.runTask', (node: GradleNode) =>
-      runGradleTask(node, treeProvider)
+      runGradleTask(node, output, treeProvider)
     ),
-    vscode.commands.registerCommand('kb.gradle.toggleOffline', () => {
-      const next = !treeProvider.isOfflineMode();
+    vscode.commands.registerCommand('kb.gradle.toggleOffline', async () => {
+      const cfg = getGradleConfig();
+      const next = !cfg.get<boolean>('offline', false);
+      await cfg.update('offline', next, vscode.ConfigurationTarget.Workspace);
       treeProvider.setOfflineMode(next);
       void vscode.window.showInformationMessage(
-        `KB Gradle: Offline mode ${next ? 'enabled' : 'disabled'}`
+        `KB Gradle: Offline mode (--offline) ${next ? 'enabled' : 'disabled'}`
       );
     }),
     vscode.commands.registerCommand('kb.gradle.openBuildFile', (node: GradleNode) =>
@@ -282,29 +469,39 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ),
     vscode.commands.registerCommand('kb.kotlin.runMain', (fileUri: string) => {
       const fsPath = vscode.Uri.parse(fileUri).fsPath;
-      const term = vscode.window.createTerminal({
-        name: `KB Kotlin Run`,
-        cwd: path.dirname(fsPath),
-      });
-      term.show(true);
-      term.sendText(`kotlinc "${fsPath}" -include-runtime -d /tmp/kb_kt_run.jar && java -jar /tmp/kb_kt_run.jar`);
+      output.show(true);
+      output.appendLine(`\n[KB Kotlin] Running ${fsPath}...`);
+      const child = cp.spawn(
+        'bash',
+        ['-lc', `kotlinc "${fsPath}" -include-runtime -d /tmp/kb_kt_run.jar && java -jar /tmp/kb_kt_run.jar`],
+        { cwd: path.dirname(fsPath), env: buildGradleEnv() }
+      );
+      child.stdout?.on('data', (c: Buffer) => output.append(c.toString('utf8')));
+      child.stderr?.on('data', (c: Buffer) => output.append(c.toString('utf8')));
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('kb.gradle.projectPaths')) {
+      if (
+        e.affectsConfiguration('kb.gradle.projectPaths') ||
+        e.affectsConfiguration('kb.gradle.javaHome') ||
+        e.affectsConfiguration('kb.gradle.gradleHome') ||
+        e.affectsConfiguration('kb.gradle.gradleUserHome') ||
+        e.affectsConfiguration('kb.gradle.vmOptions') ||
+        e.affectsConfiguration('kb.gradle.offline')
+      ) {
         void importAllGradleFolders(context, output, treeProvider);
       }
     })
   );
 
   const watcher = vscode.workspace.createFileSystemWatcher(
-    '**/{build.gradle,build.gradle.kts,settings.gradle,settings.gradle.kts}'
+    '**/{build.gradle,build.gradle.kts,settings.gradle,settings.gradle.kts,gradle.properties}'
   );
   watcher.onDidChange(() => void importAllGradleFolders(context, output, treeProvider));
   watcher.onDidCreate(() => void importAllGradleFolders(context, output, treeProvider));
   context.subscriptions.push(watcher);
 
   // Start kb-kotlin-server for full .kt / .gradle.kts LSP semantics
-  const kotlinCfg = vscode.workspace.getConfiguration('kb.gradle');
+  const kotlinCfg = getGradleConfig();
   const configuredKotlin = kotlinCfg.get<string>('kotlinServerPath', 'kb-kotlin-server');
   const devKotlin = path.resolve(
     context.extensionPath, '..', '..', 'server', 'kb-kotlin-core',
@@ -331,6 +528,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 }
 
 export async function deactivate(): Promise<void> {
+  activeBuildProcess?.kill('SIGTERM');
+  activeBuildProcess = undefined;
   kotlinClientReady = false;
   if (kotlinClient) {
     await kotlinClient.stop();

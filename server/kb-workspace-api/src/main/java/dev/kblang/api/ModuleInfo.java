@@ -17,6 +17,7 @@ public class ModuleInfo {
     private List<String> sourceJars = new ArrayList<>();
     private List<String> annotationProcessorPath = new ArrayList<>();
     private List<BuildTaskInfo> tasks = new ArrayList<>();
+    private List<DependencyInfo> dependencies = new ArrayList<>();
     private String outputDir;
 
     public ModuleInfo() {
@@ -97,6 +98,14 @@ public class ModuleInfo {
 
     public void setTasks(List<BuildTaskInfo> tasks) {
         this.tasks = tasks != null ? tasks : new ArrayList<>();
+    }
+
+    public List<DependencyInfo> getDependencies() {
+        return dependencies;
+    }
+
+    public void setDependencies(List<DependencyInfo> dependencies) {
+        this.dependencies = dependencies != null ? dependencies : new ArrayList<>();
     }
 
     public String getOutputDir() {

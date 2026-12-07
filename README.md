@@ -1,38 +1,143 @@
 # kb-lang-platform
 
-分布式 Java 语言平台与 VS Code 扩展套件（`1 个 Java 核心 + Gradle / Maven 独立插件`），遵循 `clangd` 独立后端分发风格。
+面向 VS Code 的分布式 Java / Kotlin / KTS 语言平台与构建工具套件（`Java/Kotlin 语义核心 + Gradle / Maven 独立插件`），采用类似 `clangd` 的独立后端进程架构，围绕**毫秒级 LSP 响应**与 **IntelliJ IDEA 级 Maven / Gradle 工具链体验**设计。
 
 详细架构与通信契约见 [docs/architecture.md](docs/architecture.md)。
 
+---
+
 ## 目录结构
 
-- `server/`：Gradle 多模块后端（Java 21 LTS 字节码）
-  - `kb-workspace-api`：共享契约（`WorkspaceContext`、`ProjectImporter`、`BuildAnalyzerRpc`、`RpcServerRunner`）
-  - `kb-semantic-core`：`kb-java-server`（LSP4J + `javac` Compiler Tree API + Vineflower 反编译）
-  - `kb-plugin-gradle`：`kb-gradle-server`（Gradle Tooling API + JSON-RPC）
-  - `kb-plugin-maven`：`kb-maven-server`（Maven Resolver + `maven-model-builder` + JSON-RPC）
-- `extensions/`：三个独立 VS Code TypeScript 扩展
-  - `kb-java`：Java LSP 客户端、Extension Bus API、`kb-jar://` 虚拟文档提供器
-  - `kb-gradle`：Gradle 项目分析客户端
-  - `kb-maven`：Maven 项目分析客户端
+- `server/`：Gradle 多模块后端（JDK 8+ 目标项目支持，后端本身基于 Java 21 LTS）
+  - `kb-workspace-api`：共享契约（`WorkspaceContext`、`ModuleInfo`、`DependencyInfo`、`BuildAnalyzerRpc`、`WorkspaceSnapshotCache`）
+  - `kb-semantic-core`：`kb-java-server`（LSP4J + `javac` Compiler Tree API + Vineflower JAR 反编译 + 内存级快照索引）
+  - `kb-kotlin-core`：`kb-kotlin-server`（Kotlin / `.gradle.kts` 语义分析、语法高亮、补全与跳转）
+  - `kb-plugin-gradle`：`kb-gradle-server`（Gradle Tooling API + JSON-RPC + 严格指纹缓存）
+  - `kb-plugin-maven`：`kb-maven-server`（Maven Resolver / Aether + `maven-model-builder` + `settings.xml` 解析 + 严格指纹缓存）
+- `extensions/`：三个独立 VS Code 扩展
+  - `kb-java`：Java LSP 客户端、Workspace Bus API、`kb-jar://` 虚拟只读源码/反编译文档提供器
+  - `kb-gradle`：Gradle 工具窗口、内置 Kotlin/KTS 语言支持与 `kb-kotlin-server` 客户端
+  - `kb-maven`：Maven 工具窗口与插件托管构建客户端
 
-## 构建与测试
+---
 
-### 后端
+## 核心功能与能力
+
+### 1. Java & Kotlin / `.gradle.kts` 语义能力
+- **毫秒级响应**：通过热 `StandardJavaFileManager` 与内存级编译器快照缓存（`CachedSnapshot` / `CachedKotlinSnapshot`），二次 Hover/跳转响应控制在毫秒级。
+- **全功能代码导航与补全**：
+  - 实时诊断、类型/成员/局部变量与 Postfix 代码补全（`.var`、`.sout`、`.null`、`.notnull`、`.return` 等）
+  - Hover 文档、参数提示（Inlay Hints）、签名帮助（Signature Help）
+  - 跳转定义（Go to Definition，精准高亮标识符名称）、查找引用（Find References）、接口实现跳转（Go to Implementation）
+  - 重命名重构（Rename）、文档大纲（Outline）、工作区符号搜索、语义高亮（Semantic Tokens）
+  - CodeLens 运行入口（Java / Kotlin `main` 方法一键运行）
+- **第三方 JAR 源码与反编译**：优先定位 `-sources.jar`，缺失时通过内置 Vineflower 自动反编译并以 `kb-jar://` 只读虚拟文档打开。
+
+### 2. Maven 插件（`kb-maven` + `kb-maven-server`）
+- **插件托管执行 & Output 面板流式日志**：所有 Goal 直接由插件拉起 `mvn`/`mvnw` 子进程执行，实时 stdout/stderr 输出到 VS Code **`KB Maven`** Output 面板，不占用底部 Terminal。
+- **构建控制**：工具栏支持 **Execute Maven Goal...**（输入任意 Goal/参数）与 **Stop Running Maven Build**（构建运行中一键终止）。
+- **环境与配置文件挂载（导入 & 执行双生效）**：
+  - 支持指定 `JAVA_HOME`、`MAVEN_HOME`、自定义 `settings.xml` 与本地仓库路径。
+  - 自动解析 `settings.xml` 中的 `<localRepository>`、`<mirrors>`（如国内镜像）、`<offline>` 与 `<activeProfiles>`。
+- **Profiles 管理**：自动读取 `pom.xml` 中的 `<profiles>`，支持在侧边栏一键勾选/取消激活状态，并同步作用于依赖解析与 Goal 执行。
+- **极速本地导入与按需下载源码**：导入阶段仅做本地解析（不再被缺失 `-sources.jar` 的远程请求阻塞），需要时可通过侧边栏 **Download Sources** 按钮按需拉取源码包。
+- **IDEA 风格侧边栏**：根级全局 Lifecycle、模块级 Lifecycle、依赖树（`groupId:artifactId:version [scope]`）、Source Roots、一键切换 `-o` 离线模式与 `-DskipTests`。
+
+### 3. Gradle 插件（`kb-gradle` + `kb-gradle-server`）
+- **插件托管执行 & Output 面板流式日志**：由插件直接拉起 `gradle`/`gradlew` 执行 Task，纯文本实时输出到 **`KB Gradle`** Output 面板，支持 **Execute Gradle Task...** 与 **Stop Running Gradle Build**。
+- **环境配置双生效**：支持指定 `JAVA_HOME`、`GRADLE_HOME`、`GRADLE_USER_HOME`、JVM 参数（`vmOptions`）与 `--offline` 离线模式，同时作用于 Gradle Tooling API 导入与任务执行。
+- **Kotlin / `.gradle.kts` 开箱即用**：内置 `kotlin` 语言关联与语法高亮，自动注入 Gradle API / Kotlin DSL 脚本 classpath。
+- **IDEA 风格侧边栏**：根级全局 Tasks（按 group 分组）、子模块 Tasks、依赖树（`group:artifact:version [scope]`）、Source Roots、多项目路径配置与一键 Link。
+
+### 4. 严格指纹磁盘快照缓存（对齐 IDEA）
+- Maven 与 Gradle 导入后的 `WorkspaceContext`（模块、源码根目录、任务、完整传递依赖 classpath）自动缓存至 `~/.cache/kb-lang/snapshots/`（不污染项目 Git 仓库）。
+- 缓存校验**所有构建文件**（`pom.xml`、`build.gradle*`、`settings.gradle*`、`gradle.properties`、`gradle-wrapper.properties`、`libs.versions.toml`）、外部配置文件（`settings.xml` / `~/.gradle/gradle.properties`）以及**所有插件环境配置与激活 Profiles** 的 SHA-256 指纹；任一变化立即失效并重新导入。
+
+---
+
+## 怎么使用
+
+### 1. 构建后端与安装扩展
 ```bash
+# 1. 编译测试后端并生成可执行分发包
 cd server
 ./gradlew test installDist
+
+# 2. 将后端加入 PATH（或软链到 ~/.local/bin）
+ln -sf "$(pwd)/kb-semantic-core/build/install/kb-java-server/bin/kb-java-server" ~/.local/bin/
+ln -sf "$(pwd)/kb-kotlin-core/build/install/kb-kotlin-server/bin/kb-kotlin-server" ~/.local/bin/
+ln -sf "$(pwd)/kb-plugin-gradle/build/install/kb-gradle-server/bin/kb-gradle-server" ~/.local/bin/
+ln -sf "$(pwd)/kb-plugin-maven/build/install/kb-maven-server/bin/kb-maven-server" ~/.local/bin/
+
+# 3. 编译并打包安装 VS Code 扩展
+cd ../extensions
+for ext in kb-java kb-gradle kb-maven; do
+  (cd "$ext" && npm install && npm run build && npx -y @vscode/vsce package --no-dependencies --allow-missing-repository && code --install-extension "./${ext}-0.1.0.vsix" --force)
+done
 ```
-构建产物位于：
-- `server/kb-semantic-core/build/install/kb-java-server/bin/kb-java-server`
-- `server/kb-plugin-gradle/build/install/kb-gradle-server/bin/kb-gradle-server`
-- `server/kb-plugin-maven/build/install/kb-maven-server/bin/kb-maven-server`
 
-所有后端均支持 `--stdio`（默认）和 `--socket <port>`（调试/跨编辑器复用）。
+### 2. 日常使用
+- **打开项目**：用 VS Code 打开包含 `pom.xml` 或 `build.gradle(.kts)` 的项目根目录，插件会自动导入并同步 classpath 给 Java / Kotlin LSP；若项目位于子目录，可在侧边栏点击 `+`（Link Project）或配置 `projectPaths`。
+- **执行构建**：
+  - 点击侧边栏任务节点直接运行，或点击顶部终端图标 **Execute Goal / Task...** 输入任意命令（如 `clean package -DskipTests`、`clean build`）。
+  - 查看下方 **输出（Output）** 面板中的 `KB Maven` / `KB Gradle` 通道获取实时日志；构建期间可点击停止图标随时取消。
+- **切换环境 / 仓库 / Profiles**：在 VS Code 设置中修改对应配置后会自动触发重新导入并刷新缓存；Maven Profiles 可直接在侧边栏 `Profiles` 节点下点击切换。
 
-### 前端扩展
-```bash
-cd extensions
-npm install
-npm run build
+---
+
+## 配置变量参考
+
+### KB Java（`kb.java.*`）
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `kb.java.serverPath` | `string` | `"kb-java-server"` | `kb-java-server` 可执行文件路径 |
+| `kb.java.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-java-server --socket` 实例（`0` 表示使用 stdio） |
+| `kb.java.inlayHints.parameterNames` | `"literals" \| "none"` | `"literals"` | 方法与构造器调用的参数名 Inlay Hints 开关 |
+
+### KB Maven（`kb.maven.*`）
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `kb.maven.projectPaths` | `string[]` | `[]` | Maven 项目目录列表（支持相对工作区或绝对路径）；为空时自动检测工作区根目录 |
+| `kb.maven.javaHome` | `string` | `""` | 指定 JDK 路径（`JAVA_HOME`），同时用于依赖导入与 Goal 执行 |
+| `kb.maven.mavenHome` | `string` | `""` | 指定自定义 Maven 安装目录（`MAVEN_HOME`），执行时优先于 `mvnw` / 全局 `mvn` |
+| `kb.maven.userSettingsFile` | `string` | `""` | 挂载自定义 `settings.xml` 路径（导入与执行均生效，对应 `-s` 参数与镜像/仓库解析） |
+| `kb.maven.localRepository` | `string` | `""` | 指定本地仓库路径；为空时自动读取 `settings.xml` 中的 `<localRepository>`，再回退 `~/.m2/repository` |
+| `kb.maven.offline` | `boolean` | `false` | 离线模式（`-o`），同时作用于导入与 Goal 执行 |
+| `kb.maven.skipTests` | `boolean` | `false` | 执行 Goal 时自动附加 `-DskipTests` |
+| `kb.maven.activeProfiles` | `string[]` | `[]` | 激活的 Maven Profile ID 列表（导入与执行均生效，可在侧边栏点击切换） |
+| `kb.maven.serverPath` | `string` | `"kb-maven-server"` | `kb-maven-server` 可执行文件路径 |
+| `kb.maven.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-maven-server --socket` 实例（`0` 表示使用 stdio） |
+
+### KB Gradle（`kb.gradle.*`）
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `kb.gradle.projectPaths` | `string[]` | `[]` | Gradle 项目目录列表（支持相对工作区或绝对路径）；为空时自动检测工作区根目录 |
+| `kb.gradle.javaHome` | `string` | `""` | 指定 JDK 路径（`JAVA_HOME`），同时作用于 Gradle Tooling API 导入与 Task 执行 |
+| `kb.gradle.gradleHome` | `string` | `""` | 指定自定义 Gradle 安装目录（`GRADLE_HOME`），同时用于导入与 Task 执行 |
+| `kb.gradle.gradleUserHome` | `string` | `""` | 挂载自定义 `GRADLE_USER_HOME` 缓存与 Wrapper 分发目录 |
+| `kb.gradle.vmOptions` | `string` | `""` | Gradle Daemon 与任务执行的 JVM 参数（例如 `"-Xmx2g -Dfile.encoding=UTF-8"`） |
+| `kb.gradle.offline` | `boolean` | `false` | 离线模式（`--offline`），同时作用于导入与 Task 执行 |
+| `kb.gradle.serverPath` | `string` | `"kb-gradle-server"` | `kb-gradle-server` 可执行文件路径 |
+| `kb.gradle.kotlinServerPath` | `string` | `"kb-kotlin-server"` | `kb-kotlin-server` 可执行文件路径（用于 `.kt` 与 `.gradle.kts` LSP） |
+| `kb.gradle.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-gradle-server --socket` 实例（`0` 表示使用 stdio） |
+
+### `.vscode/settings.json` 配置示例
+
+```json
+{
+  "kb.maven.javaHome": "/usr/lib/jvm/java-17-openjdk",
+  "kb.maven.mavenHome": "/opt/apache-maven-3.9.9",
+  "kb.maven.userSettingsFile": "/home/user/.m2/settings-work.xml",
+  "kb.maven.localRepository": "/data/maven-repo",
+  "kb.maven.activeProfiles": ["dev"],
+  "kb.maven.skipTests": true,
+
+  "kb.gradle.javaHome": "/usr/lib/jvm/java-21-openjdk",
+  "kb.gradle.gradleUserHome": "/data/gradle-cache",
+  "kb.gradle.vmOptions": "-Xmx2g",
+  "kb.gradle.projectPaths": ["server"]
+}
 ```

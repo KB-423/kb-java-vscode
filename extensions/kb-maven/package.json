@@ -47,6 +47,26 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "kb.maven.executeGoal",
+        "title": "Execute Maven Goal...",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "kb.maven.stopBuild",
+        "title": "Stop Running Maven Build",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "kb.maven.downloadSources",
+        "title": "Download Sources",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "kb.maven.toggleOffline",
+        "title": "Toggle Offline Mode (-o)",
+        "icon": "$(cloud-offline)"
+      },
+      {
         "command": "kb.maven.runGoal",
         "title": "Run Maven Goal",
         "icon": "$(play)"
@@ -57,6 +77,11 @@
         "icon": "$(debug-step-over)"
       },
       {
+        "command": "kb.maven.toggleProfile",
+        "title": "Toggle Maven Profile",
+        "icon": "$(check)"
+      },
+      {
         "command": "kb.maven.openPom",
         "title": "Open pom.xml",
         "icon": "$(go-to-file)"
@@ -65,25 +90,50 @@
     "menus": {
       "view/title": [
         {
-          "command": "kb.maven.linkProject",
-          "when": "view == kbMavenProjects",
-          "group": "navigation"
-        },
-        {
           "command": "kb.maven.refreshWorkspace",
           "when": "view == kbMavenProjects",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "kb.maven.executeGoal",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kb.maven.stopBuild",
+          "when": "view == kbMavenProjects && kb.maven.buildRunning",
+          "group": "navigation@3"
+        },
+        {
+          "command": "kb.maven.downloadSources",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@4"
+        },
+        {
+          "command": "kb.maven.toggleOffline",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@5"
         },
         {
           "command": "kb.maven.toggleSkipTests",
           "when": "view == kbMavenProjects",
-          "group": "navigation"
+          "group": "navigation@6"
+        },
+        {
+          "command": "kb.maven.linkProject",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@7"
         }
       ],
       "view/item/context": [
         {
           "command": "kb.maven.runGoal",
           "when": "view == kbMavenProjects && viewItem == mavenGoal",
+          "group": "inline"
+        },
+        {
+          "command": "kb.maven.toggleProfile",
+          "when": "view == kbMavenProjects && viewItem == mavenProfile",
           "group": "inline"
         },
         {
@@ -104,6 +154,44 @@
           "default": [],
           "description": "List of Maven project directories (relative to workspace root or absolute). When empty, only workspace roots are checked."
         },
+        "kb.maven.javaHome": {
+          "type": "string",
+          "default": "",
+          "description": "Path to JDK (JAVA_HOME) used for Maven dependency import and goal execution."
+        },
+        "kb.maven.mavenHome": {
+          "type": "string",
+          "default": "",
+          "description": "Path to custom Maven installation directory (MAVEN_HOME) used for goal execution."
+        },
+        "kb.maven.userSettingsFile": {
+          "type": "string",
+          "default": "",
+          "description": "Path to custom Maven settings.xml file mounted for both dependency import and goal execution."
+        },
+        "kb.maven.localRepository": {
+          "type": "string",
+          "default": "",
+          "description": "Path to custom Maven local repository. When empty, reads <localRepository> from settings.xml or defaults to ~/.m2/repository."
+        },
+        "kb.maven.offline": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run Maven import and goals in offline mode (-o)."
+        },
+        "kb.maven.skipTests": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass -DskipTests when running Maven goals."
+        },
+        "kb.maven.activeProfiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Active Maven profile IDs applied to both dependency import and goal execution."
+        },
         "kb.maven.serverPath": {
           "type": "string",
           "default": "kb-maven-server",
@@ -123,5 +211,10 @@
   },
   "dependencies": {
     "vscode-jsonrpc": "^8.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.5.0"
   }
 }

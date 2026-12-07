@@ -1,10 +1,14 @@
 package dev.kblang.gradle;
 
 import dev.kblang.api.BuildTaskInfo;
+import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.ProjectImporter;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.cache.WorkspaceSnapshotCache;
+import dev.kblang.api.rpc.ImportProjectParams;
 import org.gradle.tooling.GradleConnector;
+import org.gradle.tooling.ModelBuilder;
 import org.gradle.tooling.ProjectConnection;
 import org.gradle.tooling.model.GradleTask;
 import org.gradle.tooling.model.idea.IdeaContentRoot;
@@ -17,7 +21,10 @@ import org.gradle.tooling.model.idea.IdeaSourceDirectory;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -43,7 +50,21 @@ public class GradleProjectImporter implements ProjectImporter {
 
     @Override
     public WorkspaceContext importProject(Path rootDir) {
+        return importProject(rootDir, new ImportProjectParams(rootDir.toString()));
+    }
+
+    @Override
+    public WorkspaceContext importProject(Path rootDir, ImportProjectParams params) {
+        long startMs = System.currentTimeMillis();
         Path normalizedRoot = rootDir.toAbsolutePath().normalize();
+
+        Optional<WorkspaceContext> cached = WorkspaceSnapshotCache.tryLoad(getBuildTool(), normalizedRoot, params);
+        if (cached.isPresent()) {
+            WorkspaceContext ctx = cached.get();
+            ctx.setImportDurationMs(System.currentTimeMillis() - startMs);
+            return ctx;
+        }
+
         WorkspaceContext context = new WorkspaceContext(
                 normalizedRoot.toString(),
                 normalizedRoot.toString(),
@@ -53,8 +74,42 @@ public class GradleProjectImporter implements ProjectImporter {
         GradleConnector connector = GradleConnector.newConnector()
                 .forProjectDirectory(normalizedRoot.toFile());
 
+        if (params != null && params.getGradleHome() != null && !params.getGradleHome().isBlank()) {
+            Path gradleHome = Path.of(params.getGradleHome().trim()).toAbsolutePath().normalize();
+            if (Files.isDirectory(gradleHome)) {
+                connector.useInstallation(gradleHome.toFile());
+            }
+        }
+        if (params != null && params.getGradleUserHome() != null && !params.getGradleUserHome().isBlank()) {
+            Path gradleUserHome = Path.of(params.getGradleUserHome().trim()).toAbsolutePath().normalize();
+            connector.useGradleUserHomeDir(gradleUserHome.toFile());
+        }
+
         try (ProjectConnection connection = connector.connect()) {
-            IdeaProject ideaProject = connection.model(IdeaProject.class).get();
+            ModelBuilder<IdeaProject> modelBuilder = connection.model(IdeaProject.class);
+
+            if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
+                Path javaHome = Path.of(params.getJavaHome().trim()).toAbsolutePath().normalize();
+                if (Files.isDirectory(javaHome)) {
+                    modelBuilder.setJavaHome(javaHome.toFile());
+                }
+            }
+            if (params != null && params.getVmOptions() != null && !params.getVmOptions().isBlank()) {
+                List<String> jvmArgs = new ArrayList<>();
+                for (String arg : params.getVmOptions().trim().split("\\s+")) {
+                    if (!arg.isBlank()) {
+                        jvmArgs.add(arg);
+                    }
+                }
+                if (!jvmArgs.isEmpty()) {
+                    modelBuilder.setJvmArguments(jvmArgs);
+                }
+            }
+            if (params != null && params.isOffline()) {
+                modelBuilder.withArguments("--offline");
+            }
+
+            IdeaProject ideaProject = modelBuilder.get();
 
             if (ideaProject.getJavaLanguageSettings() != null
                     && ideaProject.getJavaLanguageSettings().getTargetBytecodeVersion() != null) {
@@ -69,24 +124,40 @@ public class GradleProjectImporter implements ProjectImporter {
             }
         }
 
-        context.getScriptClasspath().addAll(discoverGradleScriptClasspath(normalizedRoot));
+        context.getScriptClasspath().addAll(discoverGradleScriptClasspath(normalizedRoot, params));
+        context.setImportDurationMs(System.currentTimeMillis() - startMs);
+        WorkspaceSnapshotCache.save(getBuildTool(), normalizedRoot, params, context);
         return context;
     }
 
-    private static Set<String> discoverGradleScriptClasspath(Path rootDir) {
+    private static Set<String> discoverGradleScriptClasspath(Path rootDir, ImportProjectParams params) {
         Set<String> jars = new LinkedHashSet<>();
+
+        // If explicit gradleHome is configured, collect its lib/*.jar first
+        if (params != null && params.getGradleHome() != null && !params.getGradleHome().isBlank()) {
+            Path libDir = Path.of(params.getGradleHome().trim()).toAbsolutePath().normalize().resolve("lib");
+            if (Files.isDirectory(libDir)) {
+                try (var stream = Files.walk(libDir, 2)) {
+                    stream.filter(Files::isRegularFile)
+                            .filter(p -> p.getFileName().toString().endsWith(".jar"))
+                            .forEach(p -> jars.add(p.toAbsolutePath().normalize().toString()));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
         String gradleVersion = readWrapperGradleVersion(rootDir);
-        Path gradleHome = Path.of(System.getProperty("user.home"), ".gradle");
+        Path gradleUserHome = resolveGradleUserHome(params);
 
         // 1. Generated Gradle API JAR (contains Project, JavaCompile, Kotlin DSL extensions, etc.)
         if (gradleVersion != null) {
-            Path genApi = gradleHome.resolve("caches").resolve(gradleVersion)
+            Path genApi = gradleUserHome.resolve("caches").resolve(gradleVersion)
                     .resolve("generated-gradle-jars").resolve("gradle-api-" + gradleVersion + ".jar");
             if (Files.isRegularFile(genApi)) {
                 jars.add(genApi.toAbsolutePath().normalize().toString());
             }
             // 2. Gradle distribution lib/*.jar (gradle-kotlin-dsl, gradle-core-api, kotlin-stdlib, etc.)
-            Path distsDir = gradleHome.resolve("wrapper/dists");
+            Path distsDir = gradleUserHome.resolve("wrapper/dists");
             if (Files.isDirectory(distsDir)) {
                 try (var stream = Files.walk(distsDir, 5)) {
                     stream.filter(Files::isRegularFile)
@@ -99,6 +170,17 @@ public class GradleProjectImporter implements ProjectImporter {
             }
         }
         return jars;
+    }
+
+    private static Path resolveGradleUserHome(ImportProjectParams params) {
+        if (params != null && params.getGradleUserHome() != null && !params.getGradleUserHome().isBlank()) {
+            return Path.of(params.getGradleUserHome().trim()).toAbsolutePath().normalize();
+        }
+        String env = System.getenv("GRADLE_USER_HOME");
+        if (env != null && !env.isBlank()) {
+            return Path.of(env.trim()).toAbsolutePath().normalize();
+        }
+        return Path.of(System.getProperty("user.home"), ".gradle");
     }
 
     private static String readWrapperGradleVersion(Path rootDir) {
@@ -145,6 +227,7 @@ public class GradleProjectImporter implements ProjectImporter {
         Set<String> resourceRoots = new LinkedHashSet<>();
         Set<String> classpath = new LinkedHashSet<>();
         Set<String> sourceJars = new LinkedHashSet<>();
+        List<DependencyInfo> dependencies = new ArrayList<>();
 
         for (IdeaContentRoot contentRoot : ideaModule.getContentRoots()) {
             for (IdeaSourceDirectory dir : contentRoot.getSourceDirectories()) {
@@ -164,12 +247,25 @@ public class GradleProjectImporter implements ProjectImporter {
         for (IdeaDependency dep : ideaModule.getDependencies()) {
             if (dep instanceof IdeaSingleEntryLibraryDependency libDep) {
                 File bin = libDep.getFile();
+                String binPath = null;
                 if (bin != null && bin.exists()) {
-                    classpath.add(bin.toPath().toAbsolutePath().normalize().toString());
+                    binPath = bin.toPath().toAbsolutePath().normalize().toString();
+                    classpath.add(binPath);
                 }
                 File src = libDep.getSource();
+                String srcPath = null;
                 if (src != null && src.exists()) {
-                    sourceJars.add(src.toPath().toAbsolutePath().normalize().toString());
+                    srcPath = src.toPath().toAbsolutePath().normalize().toString();
+                    sourceJars.add(srcPath);
+                }
+                if (binPath != null) {
+                    String group = libDep.getGradleModuleVersion() != null ? libDep.getGradleModuleVersion().getGroup() : "";
+                    String artifact = libDep.getGradleModuleVersion() != null
+                            ? libDep.getGradleModuleVersion().getName()
+                            : bin.getName();
+                    String version = libDep.getGradleModuleVersion() != null ? libDep.getGradleModuleVersion().getVersion() : "";
+                    String scope = libDep.getScope() != null ? libDep.getScope().getScope() : "COMPILE";
+                    dependencies.add(new DependencyInfo(group, artifact, version, scope, binPath, srcPath));
                 }
             }
         }
@@ -185,6 +281,7 @@ public class GradleProjectImporter implements ProjectImporter {
         moduleInfo.getResourceRoots().addAll(resourceRoots);
         moduleInfo.getClasspath().addAll(classpath);
         moduleInfo.getSourceJars().addAll(sourceJars);
+        moduleInfo.getDependencies().addAll(dependencies);
 
         if (ideaModule.getGradleProject() != null) {
             for (GradleTask task : ideaModule.getGradleProject().getTasks()) {

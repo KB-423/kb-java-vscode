@@ -1,5 +1,7 @@
 package dev.kblang.api;
 
+import dev.kblang.api.rpc.ImportProjectParams;
+
 import java.nio.file.Path;
 
 /**
@@ -20,4 +22,11 @@ public interface ProjectImporter {
      * Imports the project at {@code rootDir} and resolves source roots and classpath JARs.
      */
     WorkspaceContext importProject(Path rootDir) throws Exception;
+
+    /**
+     * Imports the project at {@code rootDir} using explicit configuration and environment options.
+     */
+    default WorkspaceContext importProject(Path rootDir, ImportProjectParams params) throws Exception {
+        return importProject(rootDir);
+    }
 }

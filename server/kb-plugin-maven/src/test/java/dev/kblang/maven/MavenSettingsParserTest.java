@@ -1,0 +1,48 @@
+package dev.kblang.maven;
+
+import org.eclipse.aether.repository.RemoteRepository;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class MavenSettingsParserTest {
+
+    @Test
+    void parsesLocalRepoMirrorsAndActiveProfiles(@TempDir Path tempDir) throws Exception {
+        Path settingsFile = tempDir.resolve("settings.xml");
+        Files.writeString(settingsFile, """
+                <settings>
+                  <localRepository>/data/m2/repo</localRepository>
+                  <offline>true</offline>
+                  <mirrors>
+                    <mirror>
+                      <id>aliyunmaven</id>
+                      <mirrorOf>*</mirrorOf>
+                      <url>https://maven.aliyun.com/repository/public</url>
+                    </mirror>
+                  </mirrors>
+                  <activeProfiles>
+                    <activeProfile>local-dev</activeProfile>
+                  </activeProfiles>
+                </settings>
+                """);
+
+        MavenSettingsParser.ParsedSettings parsed = MavenSettingsParser.parse(settingsFile);
+        assertEquals("/data/m2/repo", parsed.localRepository);
+        assertTrue(parsed.offline);
+        assertEquals(List.of("local-dev"), parsed.activeProfiles);
+        assertEquals(1, parsed.mirrors.size());
+
+        RemoteRepository central = new RemoteRepository.Builder(
+                "central", "default", "https://repo.maven.apache.org/maven2/"
+        ).build();
+        List<RemoteRepository> effective = MavenSettingsParser.applyMirrors(List.of(central), parsed);
+        assertEquals(1, effective.size());
+        assertEquals("https://maven.aliyun.com/repository/public", effective.get(0).getUrl());
+    }
+}

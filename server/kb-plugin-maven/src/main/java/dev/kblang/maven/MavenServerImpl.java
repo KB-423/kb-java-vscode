@@ -30,8 +30,9 @@ public class MavenServerImpl implements BuildAnalyzerRpc {
             }
             try {
                 System.err.println("[kb-maven-server] Importing project: " + rootDir);
-                WorkspaceContext ctx = importer.importProject(rootDir);
-                System.err.println("[kb-maven-server] Imported " + ctx.getModules().size() + " module(s)");
+                WorkspaceContext ctx = importer.importProject(rootDir, params);
+                System.err.println("[kb-maven-server] Imported " + ctx.getModules().size() + " module(s)"
+                        + (ctx.isFromCache() ? " [cache]" : "") + " in " + ctx.getImportDurationMs() + "ms");
                 return ctx;
             } catch (Exception e) {
                 throw new CompletionException(new ResponseErrorException(new ResponseError(
