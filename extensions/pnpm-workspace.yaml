@@ -1,0 +1,4 @@
+packages:
+  - "kb-java"
+  - "kb-gradle"
+  - "kb-maven"

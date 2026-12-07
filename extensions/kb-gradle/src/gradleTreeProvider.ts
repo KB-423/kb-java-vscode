@@ -1,0 +1,235 @@
+import * as path from 'path';
+import * as vscode from 'vscode';
+
+export interface BuildTaskInfo {
+  name: string;
+  path: string;
+  group: string;
+  description?: string;
+}
+
+export interface ModuleInfo {
+  name: string;
+  rootDir: string;
+  sourceRoots: string[];
+  testSourceRoots: string[];
+  resourceRoots: string[];
+  classpath: string[];
+  sourceJars: string[];
+  tasks?: BuildTaskInfo[];
+  outputDir?: string;
+}
+
+export interface WorkspaceContext {
+  workspaceId: string;
+  projectRoot: string;
+  buildTool: string;
+  targetJavaVersion?: string;
+  modules: ModuleInfo[];
+}
+
+export type GradleNode =
+  | { kind: 'workspace'; context: WorkspaceContext }
+  | { kind: 'module'; context: WorkspaceContext; module: ModuleInfo }
+  | { kind: 'tasksFolder'; context: WorkspaceContext; module: ModuleInfo; isRoot?: boolean }
+  | { kind: 'taskGroup'; context: WorkspaceContext; module: ModuleInfo; group: string; tasks: BuildTaskInfo[]; isRoot?: boolean }
+  | { kind: 'task'; context: WorkspaceContext; module: ModuleInfo; task: BuildTaskInfo; isRoot?: boolean }
+  | { kind: 'depsFolder'; module: ModuleInfo }
+  | { kind: 'dep'; jarPath: string }
+  | { kind: 'sourcesFolder'; module: ModuleInfo }
+  | { kind: 'sourceRoot'; dirPath: string; isTest: boolean };
+
+export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
+  private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<GradleNode | undefined>();
+  readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
+
+  private workspaces: WorkspaceContext[] = [];
+  private offlineMode = false;
+
+  setWorkspaces(contexts: WorkspaceContext[]): void {
+    this.workspaces = contexts;
+    this.onDidChangeTreeDataEmitter.fire(undefined);
+  }
+
+  getWorkspaces(): WorkspaceContext[] {
+    return this.workspaces;
+  }
+
+  setOfflineMode(offline: boolean): void {
+    this.offlineMode = offline;
+    this.onDidChangeTreeDataEmitter.fire(undefined);
+  }
+
+  isOfflineMode(): boolean {
+    return this.offlineMode;
+  }
+
+  getTreeItem(element: GradleNode): vscode.TreeItem {
+    switch (element.kind) {
+      case 'workspace': {
+        const item = new vscode.TreeItem(
+          path.basename(element.context.projectRoot),
+          vscode.TreeItemCollapsibleState.Expanded
+        );
+        item.description = this.offlineMode ? 'Gradle (Offline)' : 'Gradle';
+        item.tooltip = element.context.projectRoot;
+        item.iconPath = new vscode.ThemeIcon('project');
+        item.contextValue = 'gradleWorkspace';
+        return item;
+      }
+      case 'module': {
+        const item = new vscode.TreeItem(
+          element.module.name,
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.module.classpath.length} deps`;
+        item.tooltip = element.module.rootDir;
+        item.iconPath = new vscode.ThemeIcon('symbol-module');
+        item.contextValue = 'gradleModule';
+        return item;
+      }
+      case 'tasksFolder': {
+        const label = element.isRoot ? 'Tasks (Global)' : 'Tasks';
+        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
+        item.iconPath = new vscode.ThemeIcon('checklist');
+        return item;
+      }
+      case 'taskGroup': {
+        const item = new vscode.TreeItem(element.group, vscode.TreeItemCollapsibleState.Collapsed);
+        item.description = `${element.tasks.length}`;
+        item.iconPath = new vscode.ThemeIcon('folder');
+        return item;
+      }
+      case 'task': {
+        const item = new vscode.TreeItem(element.task.name, vscode.TreeItemCollapsibleState.None);
+        item.description = element.isRoot ? element.task.name : element.task.path;
+        item.tooltip = element.task.description || element.task.path;
+        item.iconPath = new vscode.ThemeIcon('gear');
+        item.contextValue = 'gradleTask';
+        item.command = {
+          command: 'kb.gradle.runTask',
+          title: 'Run Gradle Task',
+          arguments: [element],
+        };
+        return item;
+      }
+      case 'depsFolder': {
+        const item = new vscode.TreeItem('Dependencies', vscode.TreeItemCollapsibleState.Collapsed);
+        item.description = `${element.module.classpath.length}`;
+        item.iconPath = new vscode.ThemeIcon('library');
+        return item;
+      }
+      case 'dep': {
+        const item = new vscode.TreeItem(
+          path.basename(element.jarPath),
+          vscode.TreeItemCollapsibleState.None
+        );
+        item.tooltip = element.jarPath;
+        item.iconPath = new vscode.ThemeIcon('file-zip');
+        return item;
+      }
+      case 'sourcesFolder': {
+        const count = element.module.sourceRoots.length + element.module.testSourceRoots.length;
+        const item = new vscode.TreeItem('Source Roots', vscode.TreeItemCollapsibleState.Collapsed);
+        item.description = `${count}`;
+        item.iconPath = new vscode.ThemeIcon('folder-opened');
+        return item;
+      }
+      case 'sourceRoot': {
+        const item = new vscode.TreeItem(
+          path.basename(element.dirPath),
+          vscode.TreeItemCollapsibleState.None
+        );
+        item.description = element.isTest ? 'test' : 'main';
+        item.tooltip = element.dirPath;
+        item.iconPath = new vscode.ThemeIcon(element.isTest ? 'beaker' : 'code');
+        return item;
+      }
+    }
+  }
+
+  getChildren(element?: GradleNode): GradleNode[] {
+    if (!element) {
+      return this.workspaces.map((context) => ({ kind: 'workspace', context }));
+    }
+    switch (element.kind) {
+      case 'workspace': {
+        const rootNorm = path.resolve(element.context.projectRoot);
+        const rootModule =
+          element.context.modules.find((m) => path.resolve(m.rootDir) === rootNorm) ??
+          element.context.modules[0];
+        const children: GradleNode[] = [];
+        if (rootModule) {
+          children.push({
+            kind: 'tasksFolder',
+            context: element.context,
+            module: rootModule,
+            isRoot: true,
+          });
+          if (rootModule.classpath.length > 0) {
+            children.push({ kind: 'depsFolder', module: rootModule });
+          }
+          if (rootModule.sourceRoots.length + rootModule.testSourceRoots.length > 0) {
+            children.push({ kind: 'sourcesFolder', module: rootModule });
+          }
+        }
+        for (const mod of element.context.modules) {
+          if (path.resolve(mod.rootDir) !== rootNorm) {
+            children.push({ kind: 'module', context: element.context, module: mod });
+          }
+        }
+        return children;
+      }
+      case 'module':
+        return [
+          { kind: 'tasksFolder', context: element.context, module: element.module },
+          { kind: 'depsFolder', module: element.module },
+          { kind: 'sourcesFolder', module: element.module },
+        ];
+      case 'tasksFolder': {
+        const grouped = new Map<string, BuildTaskInfo[]>();
+        for (const task of element.module.tasks ?? []) {
+          const g = task.group || 'other';
+          const list = grouped.get(g) ?? [];
+          list.push(task);
+          grouped.set(g, list);
+        }
+        return Array.from(grouped.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([group, tasks]) => ({
+            kind: 'taskGroup',
+            context: element.context,
+            module: element.module,
+            group,
+            tasks: tasks.sort((a, b) => a.name.localeCompare(b.name)),
+            isRoot: element.isRoot,
+          }));
+      }
+      case 'taskGroup':
+        return element.tasks.map((task) => ({
+          kind: 'task',
+          context: element.context,
+          module: element.module,
+          task,
+          isRoot: element.isRoot,
+        }));
+      case 'depsFolder':
+        return element.module.classpath.map((jarPath) => ({ kind: 'dep', jarPath }));
+      case 'sourcesFolder':
+        return [
+          ...element.module.sourceRoots.map((dirPath) => ({
+            kind: 'sourceRoot' as const,
+            dirPath,
+            isTest: false,
+          })),
+          ...element.module.testSourceRoots.map((dirPath) => ({
+            kind: 'sourceRoot' as const,
+            dirPath,
+            isTest: true,
+          })),
+        ];
+      default:
+        return [];
+    }
+  }
+}

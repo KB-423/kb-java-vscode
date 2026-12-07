@@ -1,0 +1,47 @@
+{
+  "name": "kb-java",
+  "displayName": "KB Java Language Support",
+  "description": "Lightweight Java LSP client and workspace bus powered by kb-java-server",
+  "version": "0.1.0",
+  "publisher": "kb-lang",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:java"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "KB Java",
+      "properties": {
+        "kb.java.serverPath": {
+          "type": "string",
+          "default": "kb-java-server",
+          "description": "Path to the kb-java-server executable (clangd-style standalone distribution)."
+        },
+        "kb.java.socketPort": {
+          "type": "number",
+          "default": 0,
+          "description": "Optional TCP port to connect to a running kb-java-server --socket instance (0 uses stdio)."
+        },
+        "kb.java.inlayHints.parameterNames": {
+          "type": "string",
+          "enum": ["literals", "none"],
+          "default": "literals",
+          "description": "Enable/disable parameter name inlay hints for method and constructor calls."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

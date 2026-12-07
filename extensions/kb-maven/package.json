@@ -1,0 +1,127 @@
+{
+  "name": "kb-maven",
+  "displayName": "KB Maven Support",
+  "description": "Maven project analyzer client and IDEA-style Maven tool window for kb-java",
+  "version": "0.1.0",
+  "publisher": "kb-lang",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/pom.xml"
+  ],
+  "extensionDependencies": [
+    "kb-lang.kb-java"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "kb-maven",
+          "title": "KB Maven",
+          "icon": "resources/maven.svg"
+        }
+      ]
+    },
+    "views": {
+      "kb-maven": [
+        {
+          "id": "kbMavenProjects",
+          "name": "Maven Projects"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "kb.maven.linkProject",
+        "title": "Link Maven Project",
+        "icon": "$(add)"
+      },
+      {
+        "command": "kb.maven.refreshWorkspace",
+        "title": "Reload All Maven Projects",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "kb.maven.runGoal",
+        "title": "Run Maven Goal",
+        "icon": "$(play)"
+      },
+      {
+        "command": "kb.maven.toggleSkipTests",
+        "title": "Toggle Skip Tests (-DskipTests)",
+        "icon": "$(debug-step-over)"
+      },
+      {
+        "command": "kb.maven.openPom",
+        "title": "Open pom.xml",
+        "icon": "$(go-to-file)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "kb.maven.linkProject",
+          "when": "view == kbMavenProjects",
+          "group": "navigation"
+        },
+        {
+          "command": "kb.maven.refreshWorkspace",
+          "when": "view == kbMavenProjects",
+          "group": "navigation"
+        },
+        {
+          "command": "kb.maven.toggleSkipTests",
+          "when": "view == kbMavenProjects",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "kb.maven.runGoal",
+          "when": "view == kbMavenProjects && viewItem == mavenGoal",
+          "group": "inline"
+        },
+        {
+          "command": "kb.maven.openPom",
+          "when": "view == kbMavenProjects && (viewItem == mavenModule || viewItem == mavenWorkspace)",
+          "group": "inline"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "KB Maven",
+      "properties": {
+        "kb.maven.projectPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "List of Maven project directories (relative to workspace root or absolute). When empty, only workspace roots are checked."
+        },
+        "kb.maven.serverPath": {
+          "type": "string",
+          "default": "kb-maven-server",
+          "description": "Path to the kb-maven-server executable."
+        },
+        "kb.maven.socketPort": {
+          "type": "number",
+          "default": 0,
+          "description": "Optional TCP port to connect to a running kb-maven-server --socket instance (0 uses stdio)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "vscode-jsonrpc": "^8.2.0"
+  }
+}

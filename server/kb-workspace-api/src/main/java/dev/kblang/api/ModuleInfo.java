@@ -1,0 +1,128 @@
+package dev.kblang.api;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Represents a single module (or subproject) within a Java workspace.
+ */
+public class ModuleInfo {
+    private String name;
+    private String rootDir;
+    private List<String> sourceRoots = new ArrayList<>();
+    private List<String> testSourceRoots = new ArrayList<>();
+    private List<String> resourceRoots = new ArrayList<>();
+    private List<String> classpath = new ArrayList<>();
+    private List<String> sourceJars = new ArrayList<>();
+    private List<String> annotationProcessorPath = new ArrayList<>();
+    private List<BuildTaskInfo> tasks = new ArrayList<>();
+    private String outputDir;
+
+    public ModuleInfo() {
+    }
+
+    public ModuleInfo(String name, String rootDir) {
+        this.name = name;
+        this.rootDir = rootDir;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public void setName(String name) {
+        this.name = name;
+    }
+
+    public String getRootDir() {
+        return rootDir;
+    }
+
+    public void setRootDir(String rootDir) {
+        this.rootDir = rootDir;
+    }
+
+    public List<String> getSourceRoots() {
+        return sourceRoots;
+    }
+
+    public void setSourceRoots(List<String> sourceRoots) {
+        this.sourceRoots = sourceRoots != null ? sourceRoots : new ArrayList<>();
+    }
+
+    public List<String> getTestSourceRoots() {
+        return testSourceRoots;
+    }
+
+    public void setTestSourceRoots(List<String> testSourceRoots) {
+        this.testSourceRoots = testSourceRoots != null ? testSourceRoots : new ArrayList<>();
+    }
+
+    public List<String> getResourceRoots() {
+        return resourceRoots;
+    }
+
+    public void setResourceRoots(List<String> resourceRoots) {
+        this.resourceRoots = resourceRoots != null ? resourceRoots : new ArrayList<>();
+    }
+
+    public List<String> getClasspath() {
+        return classpath;
+    }
+
+    public void setClasspath(List<String> classpath) {
+        this.classpath = classpath != null ? classpath : new ArrayList<>();
+    }
+
+    public List<String> getSourceJars() {
+        return sourceJars;
+    }
+
+    public void setSourceJars(List<String> sourceJars) {
+        this.sourceJars = sourceJars != null ? sourceJars : new ArrayList<>();
+    }
+
+    public List<String> getAnnotationProcessorPath() {
+        return annotationProcessorPath;
+    }
+
+    public void setAnnotationProcessorPath(List<String> annotationProcessorPath) {
+        this.annotationProcessorPath = annotationProcessorPath != null ? annotationProcessorPath : new ArrayList<>();
+    }
+
+    public List<BuildTaskInfo> getTasks() {
+        return tasks;
+    }
+
+    public void setTasks(List<BuildTaskInfo> tasks) {
+        this.tasks = tasks != null ? tasks : new ArrayList<>();
+    }
+
+    public String getOutputDir() {
+        return outputDir;
+    }
+
+    public void setOutputDir(String outputDir) {
+        this.outputDir = outputDir;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof ModuleInfo that)) return false;
+        return Objects.equals(name, that.name)
+                && Objects.equals(rootDir, that.rootDir)
+                && Objects.equals(sourceRoots, that.sourceRoots)
+                && Objects.equals(testSourceRoots, that.testSourceRoots)
+                && Objects.equals(resourceRoots, that.resourceRoots)
+                && Objects.equals(classpath, that.classpath)
+                && Objects.equals(sourceJars, that.sourceJars)
+                && Objects.equals(outputDir, that.outputDir);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(name, rootDir, sourceRoots, testSourceRoots, resourceRoots, classpath, sourceJars, outputDir);
+    }
+}

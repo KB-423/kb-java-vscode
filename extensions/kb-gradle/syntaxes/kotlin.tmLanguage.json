@@ -1,0 +1,124 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Kotlin",
+  "scopeName": "source.kotlin",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#annotations" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#types" },
+    { "include": "#functions" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.kotlin",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.documentation.kotlin",
+          "begin": "/\\*\\*",
+          "end": "\\*/"
+        },
+        {
+          "name": "comment.block.kotlin",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.kotlin",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            { "include": "#string-interpolation" }
+          ]
+        },
+        {
+          "name": "string.quoted.double.kotlin",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.kotlin", "match": "\\\\." },
+            { "include": "#string-interpolation" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.kotlin",
+          "match": "'([^'\\\\]|\\\\.)'"
+        }
+      ]
+    },
+    "string-interpolation": {
+      "patterns": [
+        {
+          "name": "variable.other.interpolated.kotlin",
+          "match": "\\$\\{[^{}]+\\}|\\$[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "annotations": {
+      "patterns": [
+        {
+          "name": "storage.type.annotation.kotlin",
+          "match": "@[A-Za-z_][A-Za-z0-9_.]*"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.kotlin",
+          "match": "\\b(if|else|when|for|while|do|return|break|continue|throw|try|catch|finally|in|is|as)\\b"
+        },
+        {
+          "name": "keyword.other.kotlin",
+          "match": "\\b(package|import|class|interface|object|fun|val|var|typealias|constructor|init|by|where|companion|data|sealed|enum|annotation|inner|inline|noinline|crossinline|reified|suspend|operator|infix|tailrec|external|override|open|final|abstract|private|protected|public|internal|lateinit|const|vararg|out|it|this|super)\\b"
+        },
+        {
+          "name": "support.function.gradle.kotlin",
+          "match": "\\b(plugins|repositories|dependencies|subprojects|allprojects|application|java|tasks|implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly|annotationProcessor|mavenCentral|google|gradlePluginPortal|mavenLocal|maven|project|include|id|version|apply|toolchain|languageVersion)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.kotlin",
+          "match": "\\b(true|false|null)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.kotlin",
+          "match": "\\b(0x[0-9a-fA-F_]+|0b[01_]+|[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?[fFdDlLuU]?)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.kotlin",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.kotlin",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\(|<[^>]*>\\s*\\(|\\{)"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# Gradle
+server/.gradle/
+server/**/build/
+
+# Node / VS Code extensions
+extensions/node_modules/
+extensions/**/node_modules/
+extensions/**/dist/
+extensions/**/*.vsix
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store

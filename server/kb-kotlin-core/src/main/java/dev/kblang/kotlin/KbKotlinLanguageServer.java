@@ -1,0 +1,107 @@
+package dev.kblang.kotlin;
+
+import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.rpc.RemoveWorkspaceParams;
+import org.eclipse.lsp4j.CodeActionKind;
+import org.eclipse.lsp4j.CodeActionOptions;
+import org.eclipse.lsp4j.CompletionOptions;
+import org.eclipse.lsp4j.InitializeParams;
+import org.eclipse.lsp4j.InitializeResult;
+import org.eclipse.lsp4j.RenameOptions;
+import org.eclipse.lsp4j.SemanticTokensWithRegistrationOptions;
+import org.eclipse.lsp4j.ServerCapabilities;
+import org.eclipse.lsp4j.SignatureHelpOptions;
+import org.eclipse.lsp4j.TextDocumentSyncKind;
+import org.eclipse.lsp4j.jsonrpc.services.JsonNotification;
+import org.eclipse.lsp4j.services.LanguageClient;
+import org.eclipse.lsp4j.services.LanguageClientAware;
+import org.eclipse.lsp4j.services.LanguageServer;
+import org.eclipse.lsp4j.services.TextDocumentService;
+import org.eclipse.lsp4j.services.WorkspaceService;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+/**
+ * Standalone Kotlin &amp; Gradle KTS LSP server ({@code kb-kotlin-server}).
+ */
+public class KbKotlinLanguageServer implements LanguageServer, LanguageClientAware {
+    private final KotlinCompilerEngine engine;
+    private final KbKotlinTextDocumentService textDocumentService;
+    private final KbKotlinWorkspaceService workspaceService;
+    private int exitCode = 0;
+
+    public KbKotlinLanguageServer() {
+        this.engine = new KotlinCompilerEngine();
+        this.textDocumentService = new KbKotlinTextDocumentService(engine);
+        this.workspaceService = new KbKotlinWorkspaceService(engine, textDocumentService);
+    }
+
+    @Override
+    public CompletableFuture<InitializeResult> initialize(InitializeParams params) {
+        ServerCapabilities capabilities = new ServerCapabilities();
+        capabilities.setTextDocumentSync(TextDocumentSyncKind.Incremental);
+        capabilities.setDefinitionProvider(true);
+        capabilities.setReferencesProvider(true);
+        capabilities.setImplementationProvider(true);
+        capabilities.setWorkspaceSymbolProvider(true);
+        capabilities.setRenameProvider(new RenameOptions(true));
+        capabilities.setHoverProvider(true);
+        capabilities.setInlayHintProvider(true);
+        capabilities.setDocumentSymbolProvider(true);
+        capabilities.setDocumentFormattingProvider(true);
+        capabilities.setDocumentRangeFormattingProvider(true);
+        capabilities.setCompletionProvider(new CompletionOptions(false, List.of(".", "@", ":")));
+        capabilities.setSignatureHelpProvider(new SignatureHelpOptions(List.of("(", ",")));
+        capabilities.setCodeActionProvider(new CodeActionOptions(
+                List.of(CodeActionKind.QuickFix, CodeActionKind.SourceOrganizeImports)));
+        capabilities.setSemanticTokensProvider(
+                new SemanticTokensWithRegistrationOptions(KotlinCompilerEngine.SEMANTIC_LEGEND, true));
+        return CompletableFuture.completedFuture(new InitializeResult(capabilities));
+    }
+
+    @Override
+    public CompletableFuture<Object> shutdown() {
+        this.exitCode = 0;
+        return CompletableFuture.completedFuture(null);
+    }
+
+    @Override
+    public void exit() {
+        System.exit(exitCode);
+    }
+
+    @Override
+    public TextDocumentService getTextDocumentService() {
+        return textDocumentService;
+    }
+
+    @Override
+    public WorkspaceService getWorkspaceService() {
+        return workspaceService;
+    }
+
+    @Override
+    public void connect(LanguageClient client) {
+        textDocumentService.setClient(client);
+    }
+
+    @JsonNotification("kb/updateWorkspace")
+    public void updateWorkspace(WorkspaceContext context) {
+        if (context == null || context.getWorkspaceId() == null) {
+            return;
+        }
+        System.err.println("[kb-kotlin-server] Received kb/updateWorkspace: " + context.getWorkspaceId()
+                + " (scriptClasspath=" + (context.getScriptClasspath() != null ? context.getScriptClasspath().size() : 0) + ")");
+        engine.updateWorkspace(context);
+        textDocumentService.recheckOpenDocuments();
+    }
+
+    @JsonNotification("kb/removeWorkspace")
+    public void removeWorkspace(RemoveWorkspaceParams params) {
+        if (params != null && params.getWorkspaceId() != null) {
+            engine.removeWorkspace(params.getWorkspaceId());
+            textDocumentService.recheckOpenDocuments();
+        }
+    }
+}

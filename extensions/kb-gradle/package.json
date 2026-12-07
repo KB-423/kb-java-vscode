@@ -1,0 +1,153 @@
+{
+  "name": "kb-gradle",
+  "displayName": "KB Gradle Support",
+  "description": "Gradle project analyzer client, built-in Kotlin/KTS language support, and IDEA-style Gradle tool window for kb-java",
+  "version": "0.1.0",
+  "publisher": "kb-lang",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:kotlin",
+    "workspaceContains:**/build.gradle",
+    "workspaceContains:**/build.gradle.kts",
+    "workspaceContains:**/settings.gradle",
+    "workspaceContains:**/settings.gradle.kts"
+  ],
+  "extensionDependencies": [
+    "kb-lang.kb-java"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "kotlin",
+        "aliases": ["Kotlin", "kotlin", "Gradle Kotlin DSL"],
+        "extensions": [".kt", ".kts", ".gradle.kts"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "kotlin",
+        "scopeName": "source.kotlin",
+        "path": "./syntaxes/kotlin.tmLanguage.json"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "kb-gradle",
+          "title": "KB Gradle",
+          "icon": "resources/gradle.svg"
+        }
+      ]
+    },
+    "views": {
+      "kb-gradle": [
+        {
+          "id": "kbGradleProjects",
+          "name": "Gradle Projects"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "kb.gradle.linkProject",
+        "title": "Link Gradle Project",
+        "icon": "$(add)"
+      },
+      {
+        "command": "kb.gradle.refreshWorkspace",
+        "title": "Reload All Gradle Projects",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "kb.gradle.runTask",
+        "title": "Run Gradle Task",
+        "icon": "$(play)"
+      },
+      {
+        "command": "kb.gradle.toggleOffline",
+        "title": "Toggle Offline Mode",
+        "icon": "$(cloud-offline)"
+      },
+      {
+        "command": "kb.gradle.openBuildFile",
+        "title": "Open Build Script",
+        "icon": "$(go-to-file)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "kb.gradle.linkProject",
+          "when": "view == kbGradleProjects",
+          "group": "navigation"
+        },
+        {
+          "command": "kb.gradle.refreshWorkspace",
+          "when": "view == kbGradleProjects",
+          "group": "navigation"
+        },
+        {
+          "command": "kb.gradle.toggleOffline",
+          "when": "view == kbGradleProjects",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "kb.gradle.runTask",
+          "when": "view == kbGradleProjects && viewItem == gradleTask",
+          "group": "inline"
+        },
+        {
+          "command": "kb.gradle.openBuildFile",
+          "when": "view == kbGradleProjects && (viewItem == gradleModule || viewItem == gradleWorkspace)",
+          "group": "inline"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "KB Gradle",
+      "properties": {
+        "kb.gradle.projectPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "List of Gradle project directories (relative to workspace root or absolute). When empty, only workspace roots are checked."
+        },
+        "kb.gradle.serverPath": {
+          "type": "string",
+          "default": "kb-gradle-server",
+          "description": "Path to the kb-gradle-server executable."
+        },
+        "kb.gradle.socketPort": {
+          "type": "number",
+          "default": 0,
+          "description": "Optional TCP port to connect to a running kb-gradle-server --socket instance (0 uses stdio)."
+        },
+        "kb.gradle.kotlinServerPath": {
+          "type": "string",
+          "default": "kb-kotlin-server",
+          "description": "Path to the kb-kotlin-server executable for .kt and .gradle.kts LSP."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "vscode-jsonrpc": "^8.2.0",
+    "vscode-languageclient": "^9.0.1"
+  }
+}
