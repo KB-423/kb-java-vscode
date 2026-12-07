@@ -4,6 +4,7 @@
   "description": "Maven project analyzer client and IDEA-style Maven tool window for kb-java",
   "version": "0.1.0",
   "publisher": "kb-lang",
+  "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.90.0"
   },

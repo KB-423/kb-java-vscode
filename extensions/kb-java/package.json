@@ -4,6 +4,7 @@
   "description": "Lightweight Java LSP client and workspace bus powered by kb-java-server",
   "version": "0.1.0",
   "publisher": "kb-lang",
+  "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.90.0"
   },
