@@ -29,6 +29,8 @@ import org.eclipse.lsp4j.services.WorkspaceService;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Core Java LSP server ({@code kb-java-server}) exposing full IDE capabilities
@@ -41,6 +43,12 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
     private final JavaCompilerEngine compilerEngine;
     private final KbJavaTextDocumentService textDocumentService;
     private final KbJavaWorkspaceService workspaceService;
+    private final KbJavaDebugServer debugServer;
+    private final ExecutorService jarResolverExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "kb-java-jar-resolver");
+        t.setDaemon(true);
+        return t;
+    });
     private int exitCode = 0;
 
     public KbJavaLanguageServer() {
@@ -50,6 +58,7 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
         this.compilerEngine = new JavaCompilerEngine(workspaceIndex, jarSourceResolver, globalClassIndex);
         this.textDocumentService = new KbJavaTextDocumentService(compilerEngine);
         this.workspaceService = new KbJavaWorkspaceService(compilerEngine, textDocumentService);
+        this.debugServer = new KbJavaDebugServer(workspaceIndex, globalClassIndex, jarSourceResolver, compilerEngine);
     }
 
     public WorkspaceIndex getWorkspaceIndex() {
@@ -102,6 +111,8 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
     @Override
     public CompletableFuture<Object> shutdown() {
         this.exitCode = 0;
+        textDocumentService.shutdown();
+        jarResolverExecutor.shutdownNow();
         return CompletableFuture.completedFuture(null);
     }
 
@@ -151,6 +162,38 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
         }
     }
 
+    @JsonNotification("kb/recheckWorkspace")
+    public void recheckWorkspace() {
+        compilerEngine.invalidateSessionCache();
+        globalClassIndex.reindexWorkspaceAsync(workspaceIndex);
+        textDocumentService.recheckOpenDocuments();
+    }
+
+    @JsonRequest("kb/compileWorkspace")
+    public CompletableFuture<JavaCompilerEngine.CompileWorkspaceResult> compileWorkspace(
+            java.util.Map<String, Object> params
+    ) {
+        return CompletableFuture.supplyAsync(() -> {
+            String wsId = params != null && params.get("workspaceId") != null
+                    ? String.valueOf(params.get("workspaceId"))
+                    : null;
+            return compilerEngine.compileWorkspaceIncremental(wsId);
+        }, jarResolverExecutor);
+    }
+
+    @JsonRequest("kb/startDebugSession")
+    public CompletableFuture<Integer> startDebugSession() {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return debugServer.startDebugSession();
+            } catch (Exception e) {
+                throw new CompletionException(new ResponseErrorException(new ResponseError(
+                        ResponseErrorCode.InternalError,
+                        "Failed to start Java debug session: " + e.getMessage(), null)));
+            }
+        }, jarResolverExecutor);
+    }
+
     @JsonRequest("kb/resolveJarEntry")
     public CompletableFuture<ResolveJarEntryResult> resolveJarEntry(ResolveJarEntryParams params) {
         return CompletableFuture.supplyAsync(() -> {
@@ -165,6 +208,6 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
                         ResponseErrorCode.InternalError,
                         "Failed to resolve JAR entry: " + e.getMessage(), null)));
             }
-        });
+        }, jarResolverExecutor);
     }
 }

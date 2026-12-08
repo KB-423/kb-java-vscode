@@ -22,8 +22,10 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -57,13 +59,17 @@ public class GradleProjectImporter implements ProjectImporter {
     public WorkspaceContext importProject(Path rootDir, ImportProjectParams params) {
         long startMs = System.currentTimeMillis();
         Path normalizedRoot = rootDir.toAbsolutePath().normalize();
+        logImportConfiguration(normalizedRoot, params);
 
         Optional<WorkspaceContext> cached = WorkspaceSnapshotCache.tryLoad(getBuildTool(), normalizedRoot, params);
         if (cached.isPresent()) {
             WorkspaceContext ctx = cached.get();
             ctx.setImportDurationMs(System.currentTimeMillis() - startMs);
+            System.err.println("[kb-gradle-server] Snapshot cache hit for " + normalizedRoot
+                    + " in " + ctx.getImportDurationMs() + "ms");
             return ctx;
         }
+        System.err.println("[kb-gradle-server] Snapshot cache miss; querying Gradle Tooling API");
 
         WorkspaceContext context = new WorkspaceContext(
                 normalizedRoot.toString(),
@@ -87,6 +93,20 @@ public class GradleProjectImporter implements ProjectImporter {
 
         try (ProjectConnection connection = connector.connect()) {
             ModelBuilder<IdeaProject> modelBuilder = connection.model(IdeaProject.class);
+            modelBuilder.setStandardOutput(System.err);
+            modelBuilder.setStandardError(System.err);
+            modelBuilder.setColorOutput(false);
+            modelBuilder.addProgressListener((org.gradle.tooling.ProgressListener) progress -> {
+                String description = progress.getDescription();
+                if (description != null && !description.isBlank()) {
+                    System.err.println("[kb-gradle-server] Gradle progress: " + description);
+                }
+            });
+            modelBuilder.addProgressListener(
+                    progress -> System.err.println(
+                            "[kb-gradle-server] Gradle download: " + progress.getDisplayName()),
+                    org.gradle.tooling.events.OperationType.FILE_DOWNLOAD
+            );
 
             if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
                 Path javaHome = Path.of(params.getJavaHome().trim()).toAbsolutePath().normalize();
@@ -110,6 +130,8 @@ public class GradleProjectImporter implements ProjectImporter {
             }
 
             IdeaProject ideaProject = modelBuilder.get();
+            System.err.println("[kb-gradle-server] Gradle model received: "
+                    + ideaProject.getModules().size() + " module(s)");
 
             if (ideaProject.getJavaLanguageSettings() != null
                     && ideaProject.getJavaLanguageSettings().getTargetBytecodeVersion() != null) {
@@ -127,7 +149,28 @@ public class GradleProjectImporter implements ProjectImporter {
         context.getScriptClasspath().addAll(discoverGradleScriptClasspath(normalizedRoot, params));
         context.setImportDurationMs(System.currentTimeMillis() - startMs);
         WorkspaceSnapshotCache.save(getBuildTool(), normalizedRoot, params, context);
+        System.err.println("[kb-gradle-server] Import complete: " + context.getModules().size()
+                + " module(s), scriptClasspath=" + context.getScriptClasspath().size()
+                + ", " + context.getImportDurationMs() + "ms");
         return context;
+    }
+
+    private static void logImportConfiguration(Path rootDir, ImportProjectParams params) {
+        System.err.println("[kb-gradle-server] Import request root=" + rootDir);
+        if (params == null) {
+            System.err.println("[kb-gradle-server] Import options: <defaults>");
+            return;
+        }
+        System.err.println("[kb-gradle-server] Import options: javaHome=" + option(params.getJavaHome())
+                + ", gradleHome=" + option(params.getGradleHome())
+                + ", gradleUserHome=" + option(params.getGradleUserHome())
+                + ", vmOptions=" + option(params.getVmOptions())
+                + ", offline=" + params.isOffline()
+                + ", forceRefresh=" + params.isForceRefresh());
+    }
+
+    private static String option(String value) {
+        return value == null || value.isBlank() ? "<empty>" : value;
     }
 
     private static Set<String> discoverGradleScriptClasspath(Path rootDir, ImportProjectParams params) {
@@ -141,7 +184,9 @@ public class GradleProjectImporter implements ProjectImporter {
                     stream.filter(Files::isRegularFile)
                             .filter(p -> p.getFileName().toString().endsWith(".jar"))
                             .forEach(p -> jars.add(p.toAbsolutePath().normalize().toString()));
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    System.err.println("[kb-gradle-server] Warning: cannot scan configured Gradle lib directory "
+                            + libDir + ": " + e.getMessage());
                 }
             }
         }
@@ -165,7 +210,9 @@ public class GradleProjectImporter implements ProjectImporter {
                             .filter(p -> p.getFileName().toString().endsWith(".jar"))
                             .filter(p -> p.getParent() != null && "lib".equals(p.getParent().getFileName().toString()))
                             .forEach(p -> jars.add(p.toAbsolutePath().normalize().toString()));
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    System.err.println("[kb-gradle-server] Warning: cannot scan Gradle wrapper distributions "
+                            + distsDir + ": " + e.getMessage());
                 }
             }
         }
@@ -202,7 +249,8 @@ public class GradleProjectImporter implements ProjectImporter {
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            System.err.println("[kb-gradle-server] Warning: cannot read " + props + ": " + e.getMessage());
         }
         return null;
     }
@@ -226,8 +274,10 @@ public class GradleProjectImporter implements ProjectImporter {
         Set<String> testSourceRoots = new LinkedHashSet<>();
         Set<String> resourceRoots = new LinkedHashSet<>();
         Set<String> classpath = new LinkedHashSet<>();
+        Set<String> runtimeClasspath = new LinkedHashSet<>();
         Set<String> sourceJars = new LinkedHashSet<>();
         List<DependencyInfo> dependencies = new ArrayList<>();
+        Map<String, Set<String>> scopesByPath = new LinkedHashMap<>();
 
         for (IdeaContentRoot contentRoot : ideaModule.getContentRoots()) {
             for (IdeaSourceDirectory dir : contentRoot.getSourceDirectories()) {
@@ -248,9 +298,12 @@ public class GradleProjectImporter implements ProjectImporter {
             if (dep instanceof IdeaSingleEntryLibraryDependency libDep) {
                 File bin = libDep.getFile();
                 String binPath = null;
+                String scope = libDep.getScope() != null
+                        ? libDep.getScope().getScope().toUpperCase(java.util.Locale.ROOT)
+                        : "COMPILE";
                 if (bin != null && bin.exists()) {
                     binPath = bin.toPath().toAbsolutePath().normalize().toString();
-                    classpath.add(binPath);
+                    scopesByPath.computeIfAbsent(binPath, ignored -> new LinkedHashSet<>()).add(scope);
                 }
                 File src = libDep.getSource();
                 String srcPath = null;
@@ -264,9 +317,19 @@ public class GradleProjectImporter implements ProjectImporter {
                             ? libDep.getGradleModuleVersion().getName()
                             : bin.getName();
                     String version = libDep.getGradleModuleVersion() != null ? libDep.getGradleModuleVersion().getVersion() : "";
-                    String scope = libDep.getScope() != null ? libDep.getScope().getScope() : "COMPILE";
                     dependencies.add(new DependencyInfo(group, artifact, version, scope, binPath, srcPath));
                 }
+            }
+        }
+
+        for (Map.Entry<String, Set<String>> entry : scopesByPath.entrySet()) {
+            Set<String> scopes = entry.getValue();
+            boolean compileScoped = scopes.contains("COMPILE") || scopes.contains("PROVIDED");
+            if (compileScoped || (scopes.contains("TEST") && !scopes.contains("RUNTIME"))) {
+                classpath.add(entry.getKey());
+            }
+            if (compileScoped || scopes.contains("RUNTIME")) {
+                runtimeClasspath.add(entry.getKey());
             }
         }
 
@@ -278,8 +341,16 @@ public class GradleProjectImporter implements ProjectImporter {
 
         moduleInfo.getSourceRoots().addAll(sourceRoots);
         moduleInfo.getTestSourceRoots().addAll(testSourceRoots);
+        Path moduleRootPath = Path.of(moduleRoot);
+        moduleInfo.getGeneratedSourceRoots().add(
+                moduleRootPath.resolve("build/generated/sources/annotationProcessor/java/main").toAbsolutePath().normalize().toString()
+        );
+        moduleInfo.getGeneratedSourceRoots().add(
+                moduleRootPath.resolve("build/generated/sources/annotationProcessor/java/test").toAbsolutePath().normalize().toString()
+        );
         moduleInfo.getResourceRoots().addAll(resourceRoots);
         moduleInfo.getClasspath().addAll(classpath);
+        moduleInfo.getRuntimeClasspath().addAll(runtimeClasspath);
         moduleInfo.getSourceJars().addAll(sourceJars);
         moduleInfo.getDependencies().addAll(dependencies);
 

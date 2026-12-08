@@ -29,10 +29,11 @@ import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -43,12 +44,21 @@ import java.util.jar.JarFile;
  */
 public class JarSourceResolver {
     public static final String SCHEME = "kb-jar";
+    public static final String CLASS_SCHEME = "kb-class";
 
     private final WorkspaceIndex workspaceIndex;
     private final Map<String, ResolveJarEntryResult> cache = new ConcurrentHashMap<>();
+    private final Set<String> sourceMissCache = ConcurrentHashMap.newKeySet();
+    private final Map<String, Map<String, Range>> symbolRangeCache = new ConcurrentHashMap<>();
 
     public JarSourceResolver(WorkspaceIndex workspaceIndex) {
         this.workspaceIndex = workspaceIndex;
+    }
+
+    public void clearCache() {
+        cache.clear();
+        sourceMissCache.clear();
+        symbolRangeCache.clear();
     }
 
     /**
@@ -71,15 +81,30 @@ public class JarSourceResolver {
         return SCHEME + "://jrt/" + moduleName + "/" + entry;
     }
 
+    /**
+     * Builds a canonical read-only URI for a local {@code .class} file.
+     */
+    public static String toClassUri(Path classFile) {
+        String normalized = classFile.toAbsolutePath().normalize().toString().replace('\\', '/');
+        if (!normalized.startsWith("/")) {
+            normalized = "/" + normalized;
+        }
+        return CLASS_SCHEME + "://" + normalized;
+    }
+
     public ResolveJarEntryResult resolve(String rawUri) throws IOException {
-        String uri = normalizeKbJarUri(rawUri);
+        String uri = rawUri != null && rawUri.startsWith(CLASS_SCHEME + ":")
+                ? rawUri
+                : normalizeKbJarUri(rawUri);
         ResolveJarEntryResult cached = cache.get(uri);
         if (cached != null) {
             return cached;
         }
 
         ResolveJarEntryResult result;
-        if (uri.startsWith(SCHEME + "://jrt/")) {
+        if (uri.startsWith(CLASS_SCHEME + ":")) {
+            result = resolveLocalClassUri(uri);
+        } else if (uri.startsWith(SCHEME + "://jrt/")) {
             result = resolveJrtUri(uri);
         } else if (uri.startsWith(SCHEME + "://")) {
             result = resolveJarFileUri(uri);
@@ -89,6 +114,22 @@ public class JarSourceResolver {
 
         cache.put(uri, result);
         return result;
+    }
+
+    private ResolveJarEntryResult resolveLocalClassUri(String uri) throws IOException {
+        String pathText = URI.create(uri).getPath();
+        if (pathText == null || pathText.isBlank()) {
+            throw new IllegalArgumentException("Invalid class URI: " + uri);
+        }
+        if (pathText.matches("^/[A-Za-z]:/.*")) {
+            pathText = pathText.substring(1);
+        }
+        Path classFile = Path.of(pathText).toAbsolutePath().normalize();
+        if (!Files.isRegularFile(classFile)) {
+            throw new IOException("Class file not found: " + classFile);
+        }
+        String decompiled = decompileClassBytes(classFile.getFileName().toString(), Files.readAllBytes(classFile));
+        return new ResolveJarEntryResult(decompiled, true, "vineflower");
     }
 
     private static String normalizeKbJarUri(String rawUri) {
@@ -109,29 +150,81 @@ public class JarSourceResolver {
     }
 
     /**
+     * Resolves only from real sources ({@code -sources.jar}, JDK {@code src.zip}, or embedded {@code .java}).
+     * Never triggers Vineflower bytecode decompilation and caches misses so repeated hovers do zero disk I/O.
+     */
+    public Optional<ResolveJarEntryResult> resolveFromSourcesOnly(String rawUri) {
+        String uri = normalizeKbJarUri(rawUri);
+        ResolveJarEntryResult cached = cache.get(uri);
+        if (cached != null) {
+            return cached.isDecompiled() ? Optional.empty() : Optional.of(cached);
+        }
+        if (sourceMissCache.contains(uri)) {
+            return Optional.empty();
+        }
+        try {
+            Optional<ResolveJarEntryResult> found;
+            if (uri.startsWith(SCHEME + "://jrt/")) {
+                found = resolveJrtFromSourcesOnly(uri);
+            } else if (uri.startsWith(SCHEME + "://")) {
+                found = resolveJarFileFromSourcesOnly(uri);
+            } else {
+                return Optional.empty();
+            }
+            if (found.isPresent()) {
+                cache.put(uri, found.get());
+                return found;
+            }
+            sourceMissCache.add(uri);
+            return Optional.empty();
+        } catch (Exception e) {
+            sourceMissCache.add(uri);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Fast symbol location for {@code Ctrl+Hover} / {@code goToDefinition}:
+     * uses cached content (including previously decompiled classes) or real source JARs,
+     * and returns {@code 0:0} without triggering Vineflower decompilation when no source is cached/available.
+     */
+    public Range locateSymbolFast(String rawUri, String targetSymbolName) {
+        String uri = normalizeKbJarUri(rawUri);
+        ResolveJarEntryResult cached = cache.get(uri);
+        if (cached != null) {
+            return lookupCachedSymbolRange(uri, cached.getContent(), targetSymbolName);
+        }
+        Optional<ResolveJarEntryResult> src = resolveFromSourcesOnly(uri);
+        if (src.isPresent()) {
+            return lookupCachedSymbolRange(uri, src.get().getContent(), targetSymbolName);
+        }
+        return new Range(new Position(0, 0), new Position(0, 0));
+    }
+
+    /**
      * Resolves the source for {@code uri} and finds the 0-based LSP {@link Range} for the requested symbol.
      */
     public Range resolveAndLocateSymbol(String uri, String targetSymbolName) {
         try {
-            ResolveJarEntryResult resolved = resolve(uri);
-            return findSymbolRange(resolved.getContent(), targetSymbolName);
+            String normalized = normalizeKbJarUri(uri);
+            ResolveJarEntryResult resolved = resolve(normalized);
+            return lookupCachedSymbolRange(normalized, resolved.getContent(), targetSymbolName);
         } catch (Exception e) {
             System.err.println("[kb-java-server] Failed to locate symbol in " + uri + ": " + e.getMessage());
             return new Range(new Position(0, 0), new Position(0, 0));
         }
     }
 
-    private ResolveJarEntryResult resolveJrtUri(String uri) throws IOException {
+    private Optional<ResolveJarEntryResult> resolveJrtFromSourcesOnly(String uri) throws IOException {
         String rest = uri.substring((SCHEME + "://jrt/").length());
         int slashIdx = rest.indexOf('/');
         if (slashIdx <= 0) {
-            throw new IllegalArgumentException("Invalid jrt URI: " + uri);
+            return Optional.empty();
         }
         String moduleName = rest.substring(0, slashIdx);
         String entryPath = rest.substring(slashIdx + 1);
         String javaEntryPath = toTopLevelJavaPath(entryPath);
 
-        // 1. Try JDK src.zip
         Optional<Path> srcZip = findJdkSrcZip();
         if (srcZip.isPresent()) {
             try (JarFile jar = new JarFile(srcZip.get().toFile())) {
@@ -142,13 +235,32 @@ public class JarSourceResolver {
                 if (entry != null) {
                     try (InputStream is = jar.getInputStream(entry)) {
                         String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-                        return new ResolveJarEntryResult(content, false, "src-zip");
+                        return Optional.of(new ResolveJarEntryResult(content, false, "src-zip"));
                     }
                 }
             }
         }
+        return Optional.empty();
+    }
 
-        // 2. Fallback: decompile from jrt:/modules/<module>/<entryPath>
+    private ResolveJarEntryResult resolveJrtUri(String uri) throws IOException {
+        if (!sourceMissCache.contains(uri)) {
+            Optional<ResolveJarEntryResult> fromSrc = resolveJrtFromSourcesOnly(uri);
+            if (fromSrc.isPresent()) {
+                return fromSrc.get();
+            }
+            sourceMissCache.add(uri);
+        }
+
+        String rest = uri.substring((SCHEME + "://jrt/").length());
+        int slashIdx = rest.indexOf('/');
+        if (slashIdx <= 0) {
+            throw new IllegalArgumentException("Invalid jrt URI: " + uri);
+        }
+        String moduleName = rest.substring(0, slashIdx);
+        String entryPath = rest.substring(slashIdx + 1);
+
+        // Fallback: decompile from jrt:/modules/<module>/<entryPath>
         String classEntryPath = entryPath.endsWith(".java")
                 ? entryPath.substring(0, entryPath.length() - 5) + ".class"
                 : entryPath;
@@ -162,11 +274,11 @@ public class JarSourceResolver {
         return new ResolveJarEntryResult(decompiled, true, "vineflower");
     }
 
-    private ResolveJarEntryResult resolveJarFileUri(String uri) throws IOException {
+    private Optional<ResolveJarEntryResult> resolveJarFileFromSourcesOnly(String uri) throws IOException {
         String withoutScheme = uri.substring((SCHEME + "://").length());
         int bangIdx = withoutScheme.indexOf("!/");
         if (bangIdx <= 0) {
-            throw new IllegalArgumentException("Invalid kb-jar URI (missing !/): " + uri);
+            return Optional.empty();
         }
         String jarPathStr = withoutScheme.substring(0, bangIdx);
         String entryPath = withoutScheme.substring(bangIdx + 2);
@@ -178,7 +290,7 @@ public class JarSourceResolver {
         if (sourceJar.isPresent()) {
             Optional<String> fromSrcJar = readEntryFromJar(sourceJar.get(), javaEntryPath);
             if (fromSrcJar.isPresent()) {
-                return new ResolveJarEntryResult(fromSrcJar.get(), false, "sources-jar");
+                return Optional.of(new ResolveJarEntryResult(fromSrcJar.get(), false, "sources-jar"));
             }
         }
 
@@ -186,17 +298,38 @@ public class JarSourceResolver {
         for (Path knownSrcJar : workspaceIndex.getAllKnownSourceJars()) {
             Optional<String> fromKnown = readEntryFromJar(knownSrcJar, javaEntryPath);
             if (fromKnown.isPresent()) {
-                return new ResolveJarEntryResult(fromKnown.get(), false, "sources-jar");
+                return Optional.of(new ResolveJarEntryResult(fromKnown.get(), false, "sources-jar"));
             }
         }
 
         // 3. Try .java directly inside the JAR
         Optional<String> directJava = readEntryFromJar(jarPath, javaEntryPath);
         if (directJava.isPresent()) {
-            return new ResolveJarEntryResult(directJava.get(), false, "sources-jar");
+            return Optional.of(new ResolveJarEntryResult(directJava.get(), false, "sources-jar"));
         }
 
-        // 4. Fallback: decompile .class with Vineflower
+        return Optional.empty();
+    }
+
+    private ResolveJarEntryResult resolveJarFileUri(String uri) throws IOException {
+        if (!sourceMissCache.contains(uri)) {
+            Optional<ResolveJarEntryResult> fromSrc = resolveJarFileFromSourcesOnly(uri);
+            if (fromSrc.isPresent()) {
+                return fromSrc.get();
+            }
+            sourceMissCache.add(uri);
+        }
+
+        String withoutScheme = uri.substring((SCHEME + "://").length());
+        int bangIdx = withoutScheme.indexOf("!/");
+        if (bangIdx <= 0) {
+            throw new IllegalArgumentException("Invalid kb-jar URI (missing !/): " + uri);
+        }
+        String jarPathStr = withoutScheme.substring(0, bangIdx);
+        String entryPath = withoutScheme.substring(bangIdx + 2);
+        Path jarPath = Path.of(jarPathStr).toAbsolutePath().normalize();
+
+        // Fallback: decompile .class with Vineflower
         String classEntryPath = entryPath.endsWith(".java")
                 ? entryPath.substring(0, entryPath.length() - 5) + ".class"
                 : entryPath;
@@ -305,13 +438,19 @@ public class JarSourceResolver {
         }
     }
 
-    private static Range findSymbolRange(String sourceContent, String symbolName) {
+    private Range lookupCachedSymbolRange(String normalizedUri, String sourceContent, String symbolName) {
         if (symbolName == null || symbolName.isBlank()) {
             return new Range(new Position(0, 0), new Position(0, 0));
         }
+        Map<String, Range> index = symbolRangeCache.computeIfAbsent(normalizedUri, k -> indexSymbolRanges(sourceContent));
+        return index.getOrDefault(symbolName, new Range(new Position(0, 0), new Position(0, 0)));
+    }
+
+    private static Map<String, Range> indexSymbolRanges(String sourceContent) {
+        Map<String, Range> index = new HashMap<>();
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        if (compiler == null) {
-            return new Range(new Position(0, 0), new Position(0, 0));
+        if (compiler == null || sourceContent == null || sourceContent.isBlank()) {
+            return index;
         }
 
         JavaFileObject fileObj = new SimpleJavaFileObject(
@@ -328,57 +467,51 @@ public class JarSourceResolver {
             Trees trees = Trees.instance(task);
             SourcePositions positions = trees.getSourcePositions();
 
-            List<Range> matches = new ArrayList<>();
             for (CompilationUnitTree unit : units) {
                 LineMap lineMap = unit.getLineMap();
                 new TreeScanner<Void, Void>() {
                     @Override
                     public Void visitClass(ClassTree node, Void unused) {
-                        if (symbolName.equals(node.getSimpleName().toString())) {
-                            addRange(unit, node, positions, lineMap, matches);
-                        }
+                        recordRange(index, node.getSimpleName().toString(), unit, node, positions, lineMap);
                         return super.visitClass(node, unused);
                     }
 
                     @Override
                     public Void visitMethod(MethodTree node, Void unused) {
-                        if (symbolName.equals(node.getName().toString())) {
-                            addRange(unit, node, positions, lineMap, matches);
-                        }
+                        recordRange(index, node.getName().toString(), unit, node, positions, lineMap);
                         return super.visitMethod(node, unused);
                     }
 
                     @Override
                     public Void visitVariable(VariableTree node, Void unused) {
-                        if (symbolName.equals(node.getName().toString())) {
-                            addRange(unit, node, positions, lineMap, matches);
-                        }
+                        recordRange(index, node.getName().toString(), unit, node, positions, lineMap);
                         return super.visitVariable(node, unused);
                     }
                 }.scan(unit, null);
             }
-            if (!matches.isEmpty()) {
-                return matches.get(0);
-            }
         } catch (Exception ignored) {
-            // Fallback below
+            // Fallback to partial/empty index
         }
-        return new Range(new Position(0, 0), new Position(0, 0));
+        return index;
     }
 
-    private static void addRange(
+    private static void recordRange(
+            Map<String, Range> index,
+            String name,
             CompilationUnitTree unit,
             Tree node,
             SourcePositions positions,
-            LineMap lineMap,
-            List<Range> out
+            LineMap lineMap
     ) {
+        if (name == null || name.isEmpty() || index.containsKey(name)) {
+            return;
+        }
         long start = positions.getStartPosition(unit, node);
         if (start >= 0) {
             int line = (int) lineMap.getLineNumber(start) - 1;
             int col = (int) lineMap.getColumnNumber(start) - 1;
             Position pos = new Position(Math.max(0, line), Math.max(0, col));
-            out.add(new Range(pos, pos));
+            index.put(name, new Range(pos, pos));
         }
     }
 

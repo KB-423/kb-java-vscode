@@ -12,8 +12,10 @@ public class ModuleInfo {
     private String rootDir;
     private List<String> sourceRoots = new ArrayList<>();
     private List<String> testSourceRoots = new ArrayList<>();
+    private List<String> generatedSourceRoots = new ArrayList<>();
     private List<String> resourceRoots = new ArrayList<>();
     private List<String> classpath = new ArrayList<>();
+    private List<String> runtimeClasspath = new ArrayList<>();
     private List<String> sourceJars = new ArrayList<>();
     private List<String> annotationProcessorPath = new ArrayList<>();
     private List<BuildTaskInfo> tasks = new ArrayList<>();
@@ -60,6 +62,14 @@ public class ModuleInfo {
         this.testSourceRoots = testSourceRoots != null ? testSourceRoots : new ArrayList<>();
     }
 
+    public List<String> getGeneratedSourceRoots() {
+        return generatedSourceRoots;
+    }
+
+    public void setGeneratedSourceRoots(List<String> generatedSourceRoots) {
+        this.generatedSourceRoots = generatedSourceRoots != null ? generatedSourceRoots : new ArrayList<>();
+    }
+
     public List<String> getResourceRoots() {
         return resourceRoots;
     }
@@ -74,6 +84,14 @@ public class ModuleInfo {
 
     public void setClasspath(List<String> classpath) {
         this.classpath = classpath != null ? classpath : new ArrayList<>();
+    }
+
+    public List<String> getRuntimeClasspath() {
+        return runtimeClasspath;
+    }
+
+    public void setRuntimeClasspath(List<String> runtimeClasspath) {
+        this.runtimeClasspath = runtimeClasspath != null ? runtimeClasspath : new ArrayList<>();
     }
 
     public List<String> getSourceJars() {
@@ -126,12 +144,23 @@ public class ModuleInfo {
                 && Objects.equals(testSourceRoots, that.testSourceRoots)
                 && Objects.equals(resourceRoots, that.resourceRoots)
                 && Objects.equals(classpath, that.classpath)
+                && Objects.equals(runtimeClasspath, that.runtimeClasspath)
                 && Objects.equals(sourceJars, that.sourceJars)
                 && Objects.equals(outputDir, that.outputDir);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(name, rootDir, sourceRoots, testSourceRoots, resourceRoots, classpath, sourceJars, outputDir);
+        return Objects.hash(
+                name,
+                rootDir,
+                sourceRoots,
+                testSourceRoots,
+                resourceRoots,
+                classpath,
+                runtimeClasspath,
+                sourceJars,
+                outputDir
+        );
     }
 }

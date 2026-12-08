@@ -10,8 +10,10 @@ import dev.kblang.api.rpc.ImportProjectParams;
 import org.apache.maven.model.Dependency;
 import org.apache.maven.model.Model;
 import org.apache.maven.model.Parent;
+import org.apache.maven.model.Plugin;
 import org.apache.maven.model.Profile;
 import org.apache.maven.model.Repository;
+import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.apache.maven.model.building.DefaultModelBuilder;
 import org.apache.maven.model.building.DefaultModelBuilderFactory;
 import org.apache.maven.model.building.DefaultModelBuildingRequest;
@@ -29,17 +31,25 @@ import org.eclipse.aether.artifact.DefaultArtifact;
 import org.eclipse.aether.collection.CollectRequest;
 import org.eclipse.aether.graph.DependencyFilter;
 import org.eclipse.aether.graph.DependencyNode;
+import org.eclipse.aether.graph.Exclusion;
+import org.eclipse.aether.internal.impl.SimpleLocalRepositoryManagerFactory;
 import org.eclipse.aether.repository.LocalRepository;
 import org.eclipse.aether.repository.RemoteRepository;
+import org.eclipse.aether.repository.WorkspaceReader;
+import org.eclipse.aether.repository.WorkspaceRepository;
 import org.eclipse.aether.resolution.ArtifactRequest;
 import org.eclipse.aether.resolution.ArtifactResult;
 import org.eclipse.aether.resolution.DependencyRequest;
+import org.eclipse.aether.resolution.DependencyResolutionException;
 import org.eclipse.aether.resolution.DependencyResult;
 import org.eclipse.aether.supplier.RepositorySystemSupplier;
+import org.eclipse.aether.transfer.AbstractTransferListener;
+import org.eclipse.aether.transfer.TransferEvent;
 import org.eclipse.aether.util.artifact.JavaScopes;
 import org.eclipse.aether.util.filter.DependencyFilterUtils;
 
 import java.io.File;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -81,13 +91,17 @@ public class MavenProjectImporter implements ProjectImporter {
     public WorkspaceContext importProject(Path rootDir, ImportProjectParams params) throws Exception {
         long startMs = System.currentTimeMillis();
         Path normalizedRoot = rootDir.toAbsolutePath().normalize();
+        logImportConfiguration(normalizedRoot, params);
 
         Optional<WorkspaceContext> cached = WorkspaceSnapshotCache.tryLoad(getBuildTool(), normalizedRoot, params);
         if (cached.isPresent()) {
             WorkspaceContext ctx = cached.get();
             ctx.setImportDurationMs(System.currentTimeMillis() - startMs);
+            System.err.println("[kb-maven-server] Snapshot cache hit for " + normalizedRoot
+                    + " in " + ctx.getImportDurationMs() + "ms");
             return ctx;
         }
+        System.err.println("[kb-maven-server] Snapshot cache miss; resolving Maven model and dependencies");
 
         WorkspaceContext context = new WorkspaceContext(
                 normalizedRoot.toString(),
@@ -97,16 +111,26 @@ public class MavenProjectImporter implements ProjectImporter {
 
         Path settingsPath = resolveSettingsPath(params);
         MavenSettingsParser.ParsedSettings settings = MavenSettingsParser.parse(settingsPath);
+        System.err.println("[kb-maven-server] settings.xml=" + (settingsPath != null ? settingsPath : "<default>")
+                + ", localRepository=" + settings.localRepository
+                + ", mirrors=" + settings.mirrors.size()
+                + ", settingsOffline=" + settings.offline);
 
         RepositorySystem repoSystem = new RepositorySystemSupplier().get();
         DefaultRepositorySystemSession session = MavenRepositorySystemUtils.newSession();
+        // Aether's DefaultArtifactDescriptorReader needs system properties (especially java.version)
+        // to evaluate <jdk> profile activators in parent/BOM POMs (e.g. spring-boot, apache, jboss, flowable).
+        session.setSystemProperties(System.getProperties());
+        session.setTransferListener(new StderrTransferListener());
         boolean offline = (params != null && params.isOffline()) || settings.offline;
         session.setOffline(offline);
 
         Path localRepoDir = resolveLocalRepoDir(params, settings);
         context.setEffectiveLocalRepository(localRepoDir.toString());
+        // Use SimpleLocalRepositoryManager (like mvn -llr / IDEA) so artifacts already cached in ~/.m2/repository
+        // are always trusted regardless of which mirror/repository ID recorded in _remote.repositories downloaded them.
         session.setLocalRepositoryManager(
-                repoSystem.newLocalRepositoryManager(session, new LocalRepository(localRepoDir.toFile()))
+                new SimpleLocalRepositoryManagerFactory().newInstance(session, new LocalRepository(localRepoDir.toFile()))
         );
 
         List<String> activeProfiles = (params != null && params.getProfiles() != null && !params.getProfiles().isEmpty())
@@ -119,6 +143,9 @@ public class MavenProjectImporter implements ProjectImporter {
         Set<String> availableProfiles = new LinkedHashSet<>();
 
         List<RemoteRepository> baseRemoteRepos = MavenSettingsParser.applyMirrors(List.of(MAVEN_CENTRAL), settings);
+        System.err.println("[kb-maven-server] Remote repositories: " + baseRemoteRepos.stream()
+                .map(repo -> repo.getId() + " -> " + safeRepositoryUrl(repo.getUrl()))
+                .toList());
         collectModuleModels(
                 normalizedRoot.resolve("pom.xml"),
                 repoSystem,
@@ -133,6 +160,10 @@ public class MavenProjectImporter implements ProjectImporter {
 
         context.getAvailableProfiles().addAll(availableProfiles);
         context.getActiveProfiles().addAll(activeProfiles);
+
+        // Register multi-module reactor WorkspaceReader so Aether resolves sibling modules
+        // and all of their transitive third-party dependencies directly from workspace POMs.
+        session.setWorkspaceReader(new ReactorWorkspaceReader(resolvedModels));
 
         boolean downloadSources = params != null && params.isDownloadSources();
 
@@ -166,7 +197,84 @@ public class MavenProjectImporter implements ProjectImporter {
 
         context.setImportDurationMs(System.currentTimeMillis() - startMs);
         WorkspaceSnapshotCache.save(getBuildTool(), normalizedRoot, params, context);
+        System.err.println("[kb-maven-server] Import complete: " + context.getModules().size()
+                + " module(s), " + context.getImportDurationMs() + "ms");
         return context;
+    }
+
+    private static void logImportConfiguration(Path rootDir, ImportProjectParams params) {
+        System.err.println("[kb-maven-server] Import request root=" + rootDir);
+        if (params == null) {
+            System.err.println("[kb-maven-server] Import options: <defaults>");
+            return;
+        }
+        System.err.println("[kb-maven-server] Import options: javaHome=" + option(params.getJavaHome())
+                + ", mavenHome=" + option(params.getMavenHome())
+                + ", userSettingsFile=" + option(params.getUserSettingsFile())
+                + ", localRepository=" + option(params.getLocalRepository())
+                + ", profiles=" + params.getProfiles()
+                + ", offline=" + params.isOffline()
+                + ", downloadSources=" + params.isDownloadSources()
+                + ", forceRefresh=" + params.isForceRefresh());
+    }
+
+    private static String option(String value) {
+        return value == null || value.isBlank() ? "<empty>" : value;
+    }
+
+    private static String safeRepositoryUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return "<empty>";
+        }
+        try {
+            URI uri = URI.create(rawUrl);
+            if (uri.getUserInfo() == null) {
+                return rawUrl;
+            }
+            return new URI(
+                    uri.getScheme(),
+                    null,
+                    uri.getHost(),
+                    uri.getPort(),
+                    uri.getPath(),
+                    uri.getQuery(),
+                    uri.getFragment()
+            ).toString();
+        } catch (Exception ignored) {
+            return "<invalid-url>";
+        }
+    }
+
+    private static final class StderrTransferListener extends AbstractTransferListener {
+        @Override
+        public void transferInitiated(TransferEvent event) {
+            var resource = event.getResource();
+            System.err.println("[kb-maven-server] Fetching dependency: "
+                    + resource.getRepositoryId() + " " + safeRepositoryUrl(resource.getRepositoryUrl())
+                    + " -> " + resource.getResourceName());
+        }
+
+        @Override
+        public void transferSucceeded(TransferEvent event) {
+            var resource = event.getResource();
+            System.err.println("[kb-maven-server] Fetched dependency: "
+                    + resource.getResourceName() + " (" + event.getTransferredBytes() + " bytes)");
+        }
+
+        @Override
+        public void transferCorrupted(TransferEvent event) {
+            var resource = event.getResource();
+            System.err.println("[kb-maven-server] Corrupted dependency transfer: "
+                    + resource.getResourceName() + ": " + event.getException());
+        }
+
+        @Override
+        public void transferFailed(TransferEvent event) {
+            var resource = event.getResource();
+            System.err.println("[kb-maven-server] Dependency transfer failed: "
+                    + resource.getRepositoryId() + " " + resource.getResourceName()
+                    + ": " + event.getException());
+        }
     }
 
     private void collectModuleModels(
@@ -276,23 +384,20 @@ public class MavenProjectImporter implements ProjectImporter {
 
         List<org.eclipse.aether.graph.Dependency> aetherDeps = new ArrayList<>();
         for (Dependency dep : model.getDependencies()) {
-            if (dep.getGroupId() == null || dep.getArtifactId() == null || dep.getVersion() == null) {
-                continue;
+            org.eclipse.aether.graph.Dependency aetherDep = toAetherDependency(dep);
+            if (aetherDep != null) {
+                aetherDeps.add(aetherDep);
             }
-            if (reactorCoords.contains(dep.getGroupId() + ":" + dep.getArtifactId())) {
-                // Reactor sibling sources are already indexed across workspace modules.
-                continue;
+        }
+
+        List<org.eclipse.aether.graph.Dependency> managedDeps = new ArrayList<>();
+        if (model.getDependencyManagement() != null && model.getDependencyManagement().getDependencies() != null) {
+            for (Dependency dep : model.getDependencyManagement().getDependencies()) {
+                org.eclipse.aether.graph.Dependency aetherDep = toAetherDependency(dep);
+                if (aetherDep != null) {
+                    managedDeps.add(aetherDep);
+                }
             }
-            String scope = dep.getScope() != null ? dep.getScope() : JavaScopes.COMPILE;
-            String type = dep.getType() != null ? dep.getType() : "jar";
-            Artifact artifact = new DefaultArtifact(
-                    dep.getGroupId(),
-                    dep.getArtifactId(),
-                    dep.getClassifier() != null ? dep.getClassifier() : "",
-                    type,
-                    dep.getVersion()
-            );
-            aetherDeps.add(new org.eclipse.aether.graph.Dependency(artifact, scope));
         }
 
         Set<String> classpath = new LinkedHashSet<>();
@@ -300,29 +405,62 @@ public class MavenProjectImporter implements ProjectImporter {
         Map<String, String> resolvedSourceMap = new HashMap<>();
 
         if (!aetherDeps.isEmpty()) {
+            System.err.println("[kb-maven-server] Resolving dependencies for module " + name
+                    + " (direct=" + aetherDeps.size()
+                    + ", managed=" + managedDeps.size()
+                    + ", repositories=" + remoteRepos.stream().map(RemoteRepository::getId).toList()
+                    + ", offline=" + session.isOffline() + ")");
+            CollectRequest collectRequest = new CollectRequest();
+            collectRequest.setDependencies(aetherDeps);
+            if (!managedDeps.isEmpty()) {
+                collectRequest.setManagedDependencies(managedDeps);
+            }
+            collectRequest.setRepositories(remoteRepos);
+
+            DependencyFilter filter = DependencyFilterUtils.classpathFilter(
+                    JavaScopes.COMPILE, JavaScopes.PROVIDED, JavaScopes.RUNTIME, JavaScopes.TEST
+            );
+            DependencyRequest depRequest = new DependencyRequest(collectRequest, filter);
+            DependencyResult depResult = null;
             try {
-                CollectRequest collectRequest = new CollectRequest();
-                collectRequest.setDependencies(aetherDeps);
-                collectRequest.setRepositories(remoteRepos);
+                depResult = repoSystem.resolveDependencies(session, depRequest);
+            } catch (DependencyResolutionException e) {
+                // Salvage all successfully resolved artifacts instead of dropping the entire module classpath.
+                depResult = e.getResult();
+                System.err.println("[kb-maven-server] Warning: partial dependency resolution for "
+                        + name + ": " + e.getMessage());
+                e.printStackTrace(System.err);
+            } catch (Exception e) {
+                System.err.println("[kb-maven-server] Warning: dependency resolution failed for "
+                        + name + ": " + e.getMessage());
+                e.printStackTrace(System.err);
+            }
 
-                DependencyFilter filter = DependencyFilterUtils.classpathFilter(
-                        JavaScopes.COMPILE, JavaScopes.PROVIDED, JavaScopes.RUNTIME, JavaScopes.TEST
-                );
-                DependencyRequest depRequest = new DependencyRequest(collectRequest, filter);
-                DependencyResult depResult = repoSystem.resolveDependencies(session, depRequest);
-
+            if (depResult != null) {
+                int resolvedCount = 0;
                 for (ArtifactResult artifactResult : depResult.getArtifactResults()) {
                     Artifact resolved = artifactResult.getArtifact();
-                    if (resolved != null && resolved.getFile() != null && resolved.getFile().exists()) {
-                        String jarPath = resolved.getFile().toPath().toAbsolutePath().normalize().toString();
-                        classpath.add(jarPath);
-                        Optional<String> srcOpt = resolveSourcesJar(
-                                repoSystem, session, remoteRepos, resolved, downloadSources
-                        );
-                        if (srcOpt.isPresent()) {
-                            sourceJars.add(srcOpt.get());
-                            resolvedSourceMap.put(jarPath, srcOpt.get());
-                        }
+                    if (resolved == null || resolved.getFile() == null || !resolved.getFile().exists()) {
+                        continue;
+                    }
+                    // Skip reactor sibling artifacts (their .java sources are compiled directly) and POM descriptors
+                    if (reactorCoords.contains(resolved.getGroupId() + ":" + resolved.getArtifactId())) {
+                        continue;
+                    }
+                    if ("pom".equalsIgnoreCase(resolved.getExtension())) {
+                        continue;
+                    }
+                    String jarPath = resolved.getFile().toPath().toAbsolutePath().normalize().toString();
+                    classpath.add(jarPath);
+                    resolvedCount++;
+                    System.err.println("[kb-maven-server] Resolved " + artifactCoordinate(resolved)
+                            + " -> " + jarPath);
+                    Optional<String> srcOpt = resolveSourcesJar(
+                            repoSystem, session, remoteRepos, resolved, downloadSources
+                    );
+                    if (srcOpt.isPresent()) {
+                        sourceJars.add(srcOpt.get());
+                        resolvedSourceMap.put(jarPath, srcOpt.get());
                     }
                 }
 
@@ -334,9 +472,9 @@ public class MavenProjectImporter implements ProjectImporter {
                         }
                     }
                 }
-            } catch (Exception e) {
-                System.err.println("[kb-maven-server] Warning: partial dependency resolution for "
-                        + name + ": " + e.getMessage());
+                System.err.println("[kb-maven-server] Dependency resolution complete for " + name
+                        + ": classpathEntries=" + resolvedCount
+                        + ", sourceJars=" + sourceJars.size());
             }
         }
 
@@ -345,8 +483,192 @@ public class MavenProjectImporter implements ProjectImporter {
         info.getResourceRoots().addAll(resourceRoots);
         info.getClasspath().addAll(classpath);
         info.getSourceJars().addAll(sourceJars);
+
+        // Extract maven-compiler-plugin <annotationProcessorPaths> and <generatedSourcesDirectory>
+        CompilerPluginAptConfig aptConfig = extractCompilerPluginAptConfig(model, moduleDir, managedDeps);
+        info.getGeneratedSourceRoots().addAll(aptConfig.generatedSourceRoots());
+        if (!aptConfig.processorDeps().isEmpty()) {
+            Set<String> resolvedAptJars = resolveAnnotationProcessorJars(
+                    repoSystem, session, remoteRepos, aptConfig.processorDeps(), managedDeps, name
+            );
+            info.getAnnotationProcessorPath().addAll(resolvedAptJars);
+        }
+
         info.getTasks().addAll(standardMavenLifecycle());
+        System.err.println("[kb-maven-server] Module ready: " + name
+                + " (sources=" + sourceRoots.size()
+                + ", testSources=" + testSourceRoots.size()
+                + ", classpath=" + classpath.size()
+                + ", annotationProcessors=" + info.getAnnotationProcessorPath().size() + ")");
         return info;
+    }
+
+    private static String artifactCoordinate(Artifact artifact) {
+        StringBuilder coordinate = new StringBuilder()
+                .append(artifact.getGroupId()).append(':')
+                .append(artifact.getArtifactId()).append(':')
+                .append(artifact.getExtension());
+        if (artifact.getClassifier() != null && !artifact.getClassifier().isBlank()) {
+            coordinate.append(':').append(artifact.getClassifier());
+        }
+        return coordinate.append(':').append(artifact.getVersion()).toString();
+    }
+
+    private record CompilerPluginAptConfig(
+            List<org.eclipse.aether.graph.Dependency> processorDeps,
+            Set<String> generatedSourceRoots
+    ) {
+    }
+
+    private static CompilerPluginAptConfig extractCompilerPluginAptConfig(
+            Model model,
+            Path moduleDir,
+            List<org.eclipse.aether.graph.Dependency> managedDeps
+    ) {
+        Map<String, String> managedVersions = new HashMap<>();
+        for (org.eclipse.aether.graph.Dependency md : managedDeps) {
+            Artifact a = md.getArtifact();
+            if (a != null && a.getGroupId() != null && a.getArtifactId() != null && a.getVersion() != null) {
+                managedVersions.putIfAbsent(a.getGroupId() + ":" + a.getArtifactId(), a.getVersion());
+            }
+        }
+        // Also index direct dependency versions as fallback when <annotationProcessorPaths> omits <version>
+        for (Dependency d : model.getDependencies()) {
+            if (d.getGroupId() != null && d.getArtifactId() != null && d.getVersion() != null) {
+                managedVersions.putIfAbsent(d.getGroupId() + ":" + d.getArtifactId(), d.getVersion());
+            }
+        }
+
+        List<Plugin> compilerPlugins = new ArrayList<>();
+        if (model.getBuild() != null) {
+            if (model.getBuild().getPlugins() != null) {
+                for (Plugin p : model.getBuild().getPlugins()) {
+                    if ("maven-compiler-plugin".equals(p.getArtifactId())) {
+                        compilerPlugins.add(p);
+                    }
+                }
+            }
+            if (model.getBuild().getPluginManagement() != null
+                    && model.getBuild().getPluginManagement().getPlugins() != null) {
+                for (Plugin p : model.getBuild().getPluginManagement().getPlugins()) {
+                    if ("maven-compiler-plugin".equals(p.getArtifactId())) {
+                        compilerPlugins.add(p);
+                    }
+                }
+            }
+        }
+
+        Map<String, org.eclipse.aether.graph.Dependency> aptDeps = new LinkedHashMap<>();
+        Path generatedMain = moduleDir.resolve("target/generated-sources/annotations").toAbsolutePath().normalize();
+        Path generatedTest = moduleDir.resolve("target/generated-test-sources/test-annotations").toAbsolutePath().normalize();
+        boolean customMainFound = false;
+        boolean customTestFound = false;
+
+        for (Plugin plugin : compilerPlugins) {
+            if (!(plugin.getConfiguration() instanceof Xpp3Dom config)) {
+                continue;
+            }
+            if (!customMainFound) {
+                Xpp3Dom genMain = config.getChild("generatedSourcesDirectory");
+                if (genMain != null && genMain.getValue() != null && !genMain.getValue().isBlank()) {
+                    generatedMain = resolvePath(moduleDir, genMain.getValue().trim()).toAbsolutePath().normalize();
+                    customMainFound = true;
+                }
+            }
+            if (!customTestFound) {
+                Xpp3Dom genTest = config.getChild("generatedTestSourcesDirectory");
+                if (genTest != null && genTest.getValue() != null && !genTest.getValue().isBlank()) {
+                    generatedTest = resolvePath(moduleDir, genTest.getValue().trim()).toAbsolutePath().normalize();
+                    customTestFound = true;
+                }
+            }
+            Xpp3Dom pathsNode = config.getChild("annotationProcessorPaths");
+            if (pathsNode != null) {
+                for (Xpp3Dom child : pathsNode.getChildren()) {
+                    String g = childText(child, "groupId");
+                    String a = childText(child, "artifactId");
+                    if (g == null || a == null) {
+                        continue;
+                    }
+                    String v = childText(child, "version");
+                    if (v == null) {
+                        v = managedVersions.get(g + ":" + a);
+                    }
+                    if (v == null || v.isBlank()) {
+                        continue;
+                    }
+                    String classifier = childText(child, "classifier");
+                    String type = childText(child, "type");
+                    String coordKey = g + ":" + a + ":" + (classifier != null ? classifier : "");
+                    if (!aptDeps.containsKey(coordKey)) {
+                        Artifact art = new DefaultArtifact(
+                                g, a, classifier != null ? classifier : "", type != null ? type : "jar", v
+                        );
+                        aptDeps.put(coordKey, new org.eclipse.aether.graph.Dependency(art, JavaScopes.COMPILE));
+                    }
+                }
+            }
+        }
+
+        Set<String> genRoots = new LinkedHashSet<>();
+        genRoots.add(generatedMain.toString());
+        genRoots.add(generatedTest.toString());
+        return new CompilerPluginAptConfig(new ArrayList<>(aptDeps.values()), genRoots);
+    }
+
+    private static String childText(Xpp3Dom parent, String childName) {
+        Xpp3Dom child = parent.getChild(childName);
+        if (child == null || child.getValue() == null || child.getValue().isBlank()) {
+            return null;
+        }
+        return child.getValue().trim();
+    }
+
+    private static Set<String> resolveAnnotationProcessorJars(
+            RepositorySystem repoSystem,
+            DefaultRepositorySystemSession session,
+            List<RemoteRepository> remoteRepos,
+            List<org.eclipse.aether.graph.Dependency> processorDeps,
+            List<org.eclipse.aether.graph.Dependency> managedDeps,
+            String moduleName
+    ) {
+        Set<String> jars = new LinkedHashSet<>();
+        CollectRequest collectRequest = new CollectRequest();
+        collectRequest.setDependencies(processorDeps);
+        if (!managedDeps.isEmpty()) {
+            collectRequest.setManagedDependencies(managedDeps);
+        }
+        collectRequest.setRepositories(remoteRepos);
+
+        DependencyFilter filter = DependencyFilterUtils.classpathFilter(JavaScopes.COMPILE, JavaScopes.RUNTIME);
+        DependencyRequest depRequest = new DependencyRequest(collectRequest, filter);
+        DependencyResult depResult = null;
+        System.err.println("[kb-maven-server] Resolving annotation processors for " + moduleName
+                + " (count=" + processorDeps.size() + ", offline=" + session.isOffline() + ")");
+        try {
+            depResult = repoSystem.resolveDependencies(session, depRequest);
+        } catch (DependencyResolutionException e) {
+            depResult = e.getResult();
+            System.err.println("[kb-maven-server] Warning: partial annotationProcessorPath resolution for "
+                    + moduleName + ": " + e.getMessage());
+            e.printStackTrace(System.err);
+        } catch (Exception e) {
+            System.err.println("[kb-maven-server] Warning: annotationProcessorPath resolution failed for "
+                    + moduleName + ": " + e.getMessage());
+            e.printStackTrace(System.err);
+        }
+        if (depResult != null) {
+            for (ArtifactResult ar : depResult.getArtifactResults()) {
+                Artifact resolved = ar.getArtifact();
+                if (resolved != null && resolved.getFile() != null && resolved.getFile().exists()
+                        && !"pom".equalsIgnoreCase(resolved.getExtension())) {
+                    jars.add(resolved.getFile().toPath().toAbsolutePath().normalize().toString());
+                }
+            }
+        }
+        System.err.println("[kb-maven-server] Annotation processor resolution complete for " + moduleName
+                + ": jars=" + jars.size());
+        return jars;
     }
 
     private static DependencyInfo convertDependencyNode(
@@ -412,6 +734,8 @@ public class MavenProjectImporter implements ProjectImporter {
                 File siblingSources = new File(binFile.getParentFile(),
                         binName.substring(0, binName.length() - 4) + "-sources.jar");
                 if (siblingSources.exists()) {
+                    System.err.println("[kb-maven-server] Sources jar found: "
+                            + siblingSources.getAbsolutePath());
                     return Optional.of(siblingSources.toPath().toAbsolutePath().normalize().toString());
                 }
             }
@@ -432,8 +756,10 @@ public class MavenProjectImporter implements ProjectImporter {
             if (res.isResolved() && res.getArtifact().getFile() != null && res.getArtifact().getFile().exists()) {
                 return Optional.of(res.getArtifact().getFile().toPath().toAbsolutePath().normalize().toString());
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
             // Missing sources.jar is normal; Vineflower handles fallback decompilation.
+            System.err.println("[kb-maven-server] Sources unavailable for "
+                    + artifactCoordinate(binArtifact) + ": " + e.getMessage());
         }
         return Optional.empty();
     }
@@ -474,6 +800,10 @@ public class MavenProjectImporter implements ProjectImporter {
         String source = props.getProperty("maven.compiler.source");
         if (source != null && !source.isBlank()) {
             return source.trim();
+        }
+        String javaVersion = props.getProperty("java.version");
+        if (javaVersion != null && !javaVersion.isBlank()) {
+            return javaVersion.trim();
         }
         return null;
     }
@@ -577,6 +907,84 @@ public class MavenProjectImporter implements ProjectImporter {
         @Override
         public ModelResolver newCopy() {
             return new AetherModelResolver(repoSystem, session, repositories);
+        }
+    }
+
+    private static org.eclipse.aether.graph.Dependency toAetherDependency(Dependency dep) {
+        if (dep == null || dep.getGroupId() == null || dep.getArtifactId() == null || dep.getVersion() == null) {
+            return null;
+        }
+        String scope = dep.getScope() != null ? dep.getScope() : JavaScopes.COMPILE;
+        String type = dep.getType() != null ? dep.getType() : "jar";
+        Artifact artifact = new DefaultArtifact(
+                dep.getGroupId(),
+                dep.getArtifactId(),
+                dep.getClassifier() != null ? dep.getClassifier() : "",
+                type,
+                dep.getVersion()
+        );
+        List<Exclusion> exclusions = new ArrayList<>();
+        if (dep.getExclusions() != null) {
+            for (org.apache.maven.model.Exclusion ex : dep.getExclusions()) {
+                if (ex.getGroupId() != null && ex.getArtifactId() != null) {
+                    exclusions.add(new Exclusion(ex.getGroupId(), ex.getArtifactId(), "*", "*"));
+                }
+            }
+        }
+        return new org.eclipse.aether.graph.Dependency(artifact, scope, dep.isOptional(), exclusions);
+    }
+
+    /**
+     * Aether {@link WorkspaceReader} exposing all reactor modules in a multi-module Maven workspace
+     * so transitive dependencies of sibling modules resolve directly from workspace POMs without requiring
+     * {@code mvn install}.
+     */
+    private static final class ReactorWorkspaceReader implements WorkspaceReader {
+        private final WorkspaceRepository repository = new WorkspaceRepository("kb-maven-reactor");
+        private final Map<String, Path> coordToPom = new HashMap<>();
+        private final Map<String, String> coordToVersion = new HashMap<>();
+
+        ReactorWorkspaceReader(Map<Path, Model> reactorModels) {
+            for (Map.Entry<Path, Model> entry : reactorModels.entrySet()) {
+                Model m = entry.getValue();
+                if (m.getGroupId() != null && m.getArtifactId() != null) {
+                    String key = m.getGroupId() + ":" + m.getArtifactId();
+                    coordToPom.put(key, entry.getKey());
+                    if (m.getVersion() != null) {
+                        coordToVersion.put(key, m.getVersion());
+                    }
+                }
+            }
+        }
+
+        @Override
+        public WorkspaceRepository getRepository() {
+            return repository;
+        }
+
+        @Override
+        public File findArtifact(Artifact artifact) {
+            if (artifact == null) {
+                return null;
+            }
+            String key = artifact.getGroupId() + ":" + artifact.getArtifactId();
+            Path pomPath = coordToPom.get(key);
+            if (pomPath == null) {
+                return null;
+            }
+            // For both POM descriptors and reactor JAR artifacts, return the local pom.xml so Aether
+            // reads transitive dependencies from the reactor without failing on uninstalled sibling JARs.
+            // Reactor artifacts are filtered out of the binary classpath because their .java sources are compiled directly.
+            return pomPath.toFile();
+        }
+
+        @Override
+        public List<String> findVersions(Artifact artifact) {
+            if (artifact == null) {
+                return List.of();
+            }
+            String v = coordToVersion.get(artifact.getGroupId() + ":" + artifact.getArtifactId());
+            return v != null ? List.of(v) : List.of();
         }
     }
 }

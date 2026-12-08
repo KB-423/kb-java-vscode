@@ -10,12 +10,14 @@ import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
+import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
+import com.sun.source.util.TreeScanner;
 import com.sun.source.util.Trees;
 import dev.kblang.api.WorkspaceContext;
 import org.eclipse.lsp4j.CompletionItem;
@@ -53,6 +55,8 @@ import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
+import javax.tools.ForwardingJavaFileManager;
+import javax.tools.ForwardingJavaFileObject;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileManager;
 import javax.tools.JavaFileObject;
@@ -86,12 +90,16 @@ public class JavaCompilerEngine {
     private final WorkspaceIndex workspaceIndex;
     private final JarSourceResolver jarSourceResolver;
     private final GlobalClassIndex globalClassIndex;
+    private final ClassParameterNameReader parameterNameReader = new ClassParameterNameReader();
     private final Map<URI, String> openDocuments = new ConcurrentHashMap<>();
-    private final Map<Path, Boolean> jarHasProcessorCache = new ConcurrentHashMap<>();
+    private final Map<URI, String> virtualDocuments = new ConcurrentHashMap<>();
+    private final Map<URI, AnalysisSession> virtualSessionCache = new ConcurrentHashMap<>();
+    private final Map<Path, Boolean> jarIsLombokProcessorCache = new ConcurrentHashMap<>();
     private final Map<String, StandardJavaFileManager> workspaceFileManagers = new ConcurrentHashMap<>();
     private final AtomicLong stateRevision = new AtomicLong(1);
     private final Object compileLock = new Object();
-    private volatile CachedSnapshot cachedSnapshot;
+    private final Map<URI, CachedSnapshot> sessionCache = new ConcurrentHashMap<>();
+    private volatile Path configuredJavaHome;
 
     private record CachedSnapshot(long revision, String workspaceKey, URI targetUri, AnalysisSession session) {
     }
@@ -118,9 +126,390 @@ public class JavaCompilerEngine {
         return jarSourceResolver;
     }
 
+    long getStateRevision() {
+        return stateRevision.get();
+    }
+
+    public Path getConfiguredJavaHome() {
+        return configuredJavaHome;
+    }
+
+    public boolean setConfiguredJavaHome(String rawJavaHome) {
+        Path next = null;
+        if (rawJavaHome != null && !rawJavaHome.isBlank()) {
+            Path candidate = Path.of(rawJavaHome.trim()).toAbsolutePath().normalize();
+            if (Files.isDirectory(candidate)) {
+                next = candidate;
+            }
+        }
+        Path prev = this.configuredJavaHome;
+        if (java.util.Objects.equals(prev, next)) {
+            return false;
+        }
+        this.configuredJavaHome = next;
+        invalidateWorkspaceCache();
+        return true;
+    }
+
+    public record CompileWorkspaceResult(
+            boolean success,
+            boolean needsFullBuild,
+            int compiledFiles,
+            int copiedResources,
+            long durationMs,
+            List<String> errors
+    ) {
+    }
+
+    /**
+     * IDEA-style in-process incremental compiler for pre-launch / restart builds.
+     * Compiles only {@code .java} files newer than their {@code .class} output directly into each
+     * module's {@code outputDir} (typically 15ms–800ms). Returns {@code needsFullBuild=true} if a
+     * code module has never been built yet so the client falls back to a cold Maven/Gradle build once.
+     */
+    public CompileWorkspaceResult compileWorkspaceIncremental(String workspaceId) {
+        long startMs = System.currentTimeMillis();
+        WorkspaceContext workspace = null;
+        for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+            if (workspaceId == null || workspaceId.isBlank() || workspaceId.equals(ws.getWorkspaceId())) {
+                workspace = ws;
+                break;
+            }
+        }
+        if (workspace == null) {
+            return new CompileWorkspaceResult(true, false, 0, 0, System.currentTimeMillis() - startMs, List.of());
+        }
+
+        // 1. Check whether any module with sources has an empty/missing outputDir (cold build needed)
+        List<File> allOutputDirs = new ArrayList<>();
+        for (var mod : workspace.getModules()) {
+            if (mod.getOutputDir() != null) {
+                Path out = Path.of(mod.getOutputDir()).toAbsolutePath().normalize();
+                if (Files.isDirectory(out)) {
+                    allOutputDirs.add(out.toFile());
+                } else if (!mod.getSourceRoots().isEmpty()) {
+                    return new CompileWorkspaceResult(false, true, 0, 0,
+                            System.currentTimeMillis() - startMs,
+                            List.of("Output directory missing for module " + mod.getName()));
+                }
+            }
+            if (!mod.getSourceRoots().isEmpty() && mod.getOutputDir() != null) {
+                Path out = Path.of(mod.getOutputDir()).toAbsolutePath().normalize();
+                if (!hasAnyClassFile(out)) {
+                    return new CompileWorkspaceResult(false, true, 0, 0,
+                            System.currentTimeMillis() - startMs,
+                            List.of("No compiled classes found in " + out));
+                }
+            }
+        }
+
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            return new CompileWorkspaceResult(false, true, 0, 0,
+                    System.currentTimeMillis() - startMs,
+                    List.of("System JavaCompiler unavailable"));
+        }
+
+        List<Path> allSourceRoots = workspaceIndex.collectAllSourceRoots(workspace);
+        List<Path> processorPath = workspaceIndex.collectAnnotationProcessorPath(workspace);
+        List<File> lombokJars = collectLombokProcessorJars(processorPath);
+        int totalCompiled = 0;
+        int totalCopied = 0;
+        List<String> errors = new ArrayList<>();
+
+        synchronized (compileLock) {
+            for (var mod : workspace.getModules()) {
+                if (mod.getOutputDir() == null || mod.getSourceRoots().isEmpty()) {
+                    continue;
+                }
+                Path outDir = Path.of(mod.getOutputDir()).toAbsolutePath().normalize();
+
+                // Sync modified resource files (skip files with Maven ${...} placeholders if already filtered)
+                for (String resRootStr : mod.getResourceRoots()) {
+                    Path resRoot = Path.of(resRootStr).toAbsolutePath().normalize();
+                    if (!Files.isDirectory(resRoot)) {
+                        continue;
+                    }
+                    try (var stream = Files.walk(resRoot)) {
+                        for (Path resFile : stream.filter(Files::isRegularFile).toList()) {
+                            Path rel = resRoot.relativize(resFile);
+                            Path dest = outDir.resolve(rel);
+                            if (Files.isRegularFile(dest)
+                                    && Files.getLastModifiedTime(resFile).toMillis()
+                                    <= Files.getLastModifiedTime(dest).toMillis()) {
+                                continue;
+                            }
+                            Files.createDirectories(dest.getParent());
+                            Files.copy(resFile, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                            totalCopied++;
+                        }
+                    } catch (IOException ignored) {
+                    }
+                }
+
+                // Collect dirty .java files whose mtime > corresponding .class mtime
+                List<Path> dirtyFiles = new ArrayList<>();
+                List<String> scanRoots = new ArrayList<>(mod.getSourceRoots());
+                if (mod.getGeneratedSourceRoots() != null) {
+                    scanRoots.addAll(mod.getGeneratedSourceRoots());
+                }
+                for (String srStr : scanRoots) {
+                    Path sr = Path.of(srStr).toAbsolutePath().normalize();
+                    if (!Files.isDirectory(sr)) {
+                        continue;
+                    }
+                    try (var stream = Files.walk(sr)) {
+                        for (Path javaFile : stream.filter(p -> Files.isRegularFile(p)
+                                && p.getFileName().toString().endsWith(".java")).toList()) {
+                            Path rel = sr.relativize(javaFile);
+                            String relClass = rel.toString().substring(0, rel.toString().length() - 5) + ".class";
+                            Path classFile = outDir.resolve(relClass);
+                            boolean dirty = !Files.isRegularFile(classFile)
+                                    || Files.getLastModifiedTime(javaFile).toMillis()
+                                    > Files.getLastModifiedTime(classFile).toMillis();
+                            if (dirty) {
+                                dirtyFiles.add(javaFile);
+                            }
+                        }
+                    } catch (IOException ignored) {
+                    }
+                }
+
+                if (dirtyFiles.isEmpty()) {
+                    continue;
+                }
+
+                // If kb.java.javaHome points to a different JDK (e.g. JDK 8 on a JDK 25 server),
+                // invoke `<kb.java.javaHome>/bin/javac` directly so cross-version APIs & bytecode match 100%.
+                Path externalJavac = resolveExternalJavac();
+                if (externalJavac != null) {
+                    List<String> extErrors = compileDirtyWithExternalJavac(
+                            externalJavac, mod, dirtyFiles, allOutputDirs, allSourceRoots,
+                            lombokJars, outDir, workspace.getTargetJavaVersion()
+                    );
+                    totalCompiled += dirtyFiles.size();
+                    if (!extErrors.isEmpty()) {
+                        return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
+                                System.currentTimeMillis() - startMs, extErrors);
+                    }
+                    continue;
+                }
+
+                try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+                    List<File> cpFiles = new ArrayList<>(allOutputDirs);
+                    for (String cpEntry : mod.getClasspath()) {
+                        Path p = Path.of(cpEntry);
+                        if (Files.exists(p)) {
+                            cpFiles.add(p.toFile());
+                        }
+                    }
+                    if (!cpFiles.isEmpty()) {
+                        fm.setLocation(StandardLocation.CLASS_PATH, cpFiles);
+                    }
+                    if (!allSourceRoots.isEmpty()) {
+                        fm.setLocation(StandardLocation.SOURCE_PATH,
+                                allSourceRoots.stream().map(Path::toFile).toList());
+                    }
+                    Files.createDirectories(outDir);
+                    fm.setLocation(StandardLocation.CLASS_OUTPUT, List.of(outDir.toFile()));
+                    if (!lombokJars.isEmpty()) {
+                        fm.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
+                    }
+
+                    List<JavaFileObject> units = new ArrayList<>(dirtyFiles.size());
+                    for (Path df : dirtyFiles) {
+                        URI uri = normalizeUri(df.toUri());
+                        units.add(toJavaFileObject(uri, df));
+                    }
+
+                    List<String> opts = new ArrayList<>();
+                    opts.add("-g");
+                    opts.add("-parameters");
+                    opts.add("-Xlint:none");
+                    if (workspace.getTargetJavaVersion() != null) {
+                        String ver = normalizeReleaseVersion(workspace.getTargetJavaVersion());
+                        if (ver != null) {
+                            opts.add("--release");
+                            opts.add(ver);
+                        }
+                    }
+                    opts.add(!lombokJars.isEmpty() ? "-proc:full" : "-proc:none");
+
+                    DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+                    JavaFileManager wrappedFm = new InMemorySourceFileManager(fm, openDocuments);
+                    JavacTask task = (JavacTask) compiler.getTask(null, wrappedFm, diags, opts, null, units);
+                    boolean ok = Boolean.TRUE.equals(task.call());
+                    totalCompiled += dirtyFiles.size();
+
+                    if (!ok) {
+                        for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
+                            if (d.getKind() == Diagnostic.Kind.ERROR) {
+                                String src = d.getSource() != null ? d.getSource().getName() : "<unknown>";
+                                errors.add(src + ":" + d.getLineNumber() + ": " + d.getMessage(Locale.getDefault()));
+                            }
+                        }
+                        if (errors.isEmpty()) {
+                            errors.add("Incremental javac failed for module " + mod.getName());
+                        }
+                        return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
+                                System.currentTimeMillis() - startMs, errors);
+                    }
+                } catch (Exception e) {
+                    errors.add("Incremental compile error in " + mod.getName() + ": " + e.getMessage());
+                    return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
+                            System.currentTimeMillis() - startMs, errors);
+                }
+            }
+        }
+
+        return new CompileWorkspaceResult(true, false, totalCompiled, totalCopied,
+                System.currentTimeMillis() - startMs, List.of());
+    }
+
+    private Path resolveExternalJavac() {
+        Path customHome = this.configuredJavaHome;
+        if (customHome == null) {
+            return null;
+        }
+        String sysHomeStr = System.getProperty("java.home");
+        if (sysHomeStr != null) {
+            Path sysHome = Path.of(sysHomeStr).toAbsolutePath().normalize();
+            if (customHome.equals(sysHome)) {
+                return null;
+            }
+        }
+        boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        Path javacBin = customHome.resolve("bin").resolve(isWin ? "javac.exe" : "javac");
+        return Files.isRegularFile(javacBin) ? javacBin : null;
+    }
+
+    private List<String> compileDirtyWithExternalJavac(
+            Path javacBin,
+            dev.kblang.api.ModuleInfo mod,
+            List<Path> dirtyFiles,
+            List<File> allOutputDirs,
+            List<Path> allSourceRoots,
+            List<File> lombokJars,
+            Path outDir,
+            String targetJavaVersion
+    ) {
+        List<String> errors = new ArrayList<>();
+        Path argFile = null;
+        try {
+            Files.createDirectories(outDir);
+            List<String> argLines = new ArrayList<>();
+            argLines.add("-encoding");
+            argLines.add("UTF-8");
+            argLines.add("-g");
+            argLines.add("-parameters");
+            argLines.add("-Xlint:none");
+            argLines.add("-d");
+            argLines.add(quoteJavacArg(outDir.toString()));
+
+            List<String> cpEntries = new ArrayList<>();
+            for (File out : allOutputDirs) {
+                cpEntries.add(out.getAbsolutePath());
+            }
+            for (String cpEntry : mod.getClasspath()) {
+                if (Files.exists(Path.of(cpEntry))) {
+                    cpEntries.add(cpEntry);
+                }
+            }
+            if (!cpEntries.isEmpty()) {
+                argLines.add("-cp");
+                argLines.add(quoteJavacArg(String.join(File.pathSeparator, cpEntries)));
+            }
+            if (!allSourceRoots.isEmpty()) {
+                argLines.add("-sourcepath");
+                argLines.add(quoteJavacArg(allSourceRoots.stream()
+                        .map(Path::toString)
+                        .reduce((a, b) -> a + File.pathSeparator + b)
+                        .orElse("")));
+            }
+            if (!lombokJars.isEmpty()) {
+                argLines.add("-processorpath");
+                argLines.add(quoteJavacArg(lombokJars.stream()
+                        .map(File::getAbsolutePath)
+                        .reduce((a, b) -> a + File.pathSeparator + b)
+                        .orElse("")));
+            }
+            boolean isJdk8 = configuredJavaHome != null
+                    && Files.isRegularFile(configuredJavaHome.resolve("jre/lib/rt.jar"));
+            if (targetJavaVersion != null) {
+                String ver = normalizeReleaseVersion(targetJavaVersion);
+                if (ver != null) {
+                    if (isJdk8) {
+                        argLines.add("-source");
+                        argLines.add("1.8");
+                        argLines.add("-target");
+                        argLines.add("1.8");
+                    } else {
+                        argLines.add("--release");
+                        argLines.add(ver);
+                    }
+                }
+            }
+            for (Path df : dirtyFiles) {
+                argLines.add(quoteJavacArg(df.toAbsolutePath().normalize().toString()));
+            }
+
+            argFile = Files.createTempFile("kb-javac-", ".argfile");
+            Files.writeString(argFile, String.join("\n", argLines) + "\n", StandardCharsets.UTF_8);
+
+            ProcessBuilder pb = new ProcessBuilder(javacBin.toString(), "@" + argFile);
+            pb.redirectErrorStream(true);
+            Process proc = pb.start();
+            String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            int code = proc.waitFor();
+            if (code != 0) {
+                for (String line : output.split("\\r?\\n")) {
+                    if (!line.isBlank()) {
+                        errors.add(line);
+                    }
+                }
+                if (errors.isEmpty()) {
+                    errors.add(javacBin + " exited with code " + code);
+                }
+            }
+        } catch (Exception e) {
+            errors.add("External javac failed: " + e.getMessage());
+        } finally {
+            if (argFile != null) {
+                try {
+                    Files.deleteIfExists(argFile);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return errors;
+    }
+
+    private static String quoteJavacArg(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    private static boolean hasAnyClassFile(Path dir) {
+        if (dir == null || !Files.isDirectory(dir)) {
+            return false;
+        }
+        try (var stream = Files.walk(dir, 12)) {
+            return stream.anyMatch(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".class"));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    public void invalidateSessionCache() {
+        stateRevision.incrementAndGet();
+        sessionCache.clear();
+    }
+
     public void invalidateWorkspaceCache() {
         stateRevision.incrementAndGet();
-        cachedSnapshot = null;
+        sessionCache.clear();
+        virtualSessionCache.clear();
+        jarSourceResolver.clearCache();
+        parameterNameReader.clearCache();
         for (StandardJavaFileManager fm : workspaceFileManagers.values()) {
             try {
                 fm.close();
@@ -144,13 +533,26 @@ public class JavaCompilerEngine {
     }
 
     public void openDocument(URI uri, String content) {
-        openDocuments.put(normalizeUri(uri), content);
-        stateRevision.incrementAndGet();
+        URI normalized = normalizeUri(uri);
+        String prev = openDocuments.put(normalized, content);
+        if (prev != null) {
+            if (!prev.equals(content)) {
+                stateRevision.incrementAndGet();
+            }
+            return;
+        }
+        String disk = readDiskContent(normalized);
+        if (disk == null || !disk.equals(content)) {
+            stateRevision.incrementAndGet();
+        }
     }
 
     public void updateDocument(URI uri, String content) {
-        openDocuments.put(normalizeUri(uri), content);
-        stateRevision.incrementAndGet();
+        URI normalized = normalizeUri(uri);
+        String prev = openDocuments.put(normalized, content);
+        if (!content.equals(prev)) {
+            stateRevision.incrementAndGet();
+        }
     }
 
     public void applyIncrementalChanges(URI uri, List<TextDocumentContentChangeEvent> changes) {
@@ -196,9 +598,36 @@ public class JavaCompilerEngine {
         return readCurrentContent(normalizeUri(uri));
     }
 
+    public void openVirtualDocument(URI uri, String content) {
+        if (uri == null || content == null) {
+            return;
+        }
+        virtualDocuments.put(uri, content);
+        virtualSessionCache.remove(uri);
+    }
+
+    public void closeVirtualDocument(URI uri) {
+        if (uri == null) {
+            return;
+        }
+        virtualDocuments.remove(uri);
+        virtualSessionCache.remove(uri);
+    }
+
+    static boolean isVirtualUri(URI uri) {
+        return uri != null && JarSourceResolver.SCHEME.equalsIgnoreCase(uri.getScheme());
+    }
+
     public void closeDocument(URI uri) {
-        openDocuments.remove(normalizeUri(uri));
-        stateRevision.incrementAndGet();
+        URI normalized = normalizeUri(uri);
+        String removed = openDocuments.remove(normalized);
+        if (removed == null) {
+            return;
+        }
+        String disk = readDiskContent(normalized);
+        if (disk == null || !disk.equals(removed)) {
+            stateRevision.incrementAndGet();
+        }
     }
 
     public Map<URI, List<org.eclipse.lsp4j.Diagnostic>> diagnose(URI fileUri) {
@@ -213,18 +642,24 @@ public class JavaCompilerEngine {
             if (session == null) {
                 return result;
             }
+            Map<URI, CompilationUnitTree> unitMap = new HashMap<>();
+            for (CompilationUnitTree u : session.units) {
+                unitMap.put(normalizeUri(u.getSourceFile().toUri()), u);
+            }
             for (Diagnostic<? extends JavaFileObject> diag : session.diagnostics.getDiagnostics()) {
                 if (diag.getSource() == null || diag.getLineNumber() <= 0) {
                     continue;
                 }
                 URI diagUri = normalizeUri(diag.getSource().toUri());
-                int line = (int) Math.max(0, diag.getLineNumber() - 1);
-                int col = (int) Math.max(0, diag.getColumnNumber() - 1);
-                Position start = new Position(line, col);
-                Position end = new Position(line, col + 1);
+                // Only publish diagnostics for the target document itself; implicitly loaded SOURCE_PATH files
+                // may not have Lombok APT executed on their own transitive references and would cause ghost errors.
+                if (!diagUri.equals(normalizedUri)) {
+                    continue;
+                }
+                Range diagRange = computeDiagnosticRange(diag, unitMap.get(diagUri), readCurrentContent(diagUri));
 
                 org.eclipse.lsp4j.Diagnostic lspDiag = new org.eclipse.lsp4j.Diagnostic(
-                        new Range(start, end),
+                        diagRange,
                         diag.getMessage(Locale.getDefault()),
                         mapSeverity(diag.getKind()),
                         "javac"
@@ -239,21 +674,16 @@ public class JavaCompilerEngine {
 
     public List<Location> goToDefinition(URI fileUri, Position position) {
         URI normalizedUri = normalizeUri(fileUri);
-        Path targetPath = Path.of(normalizedUri);
-        WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+        WorkspaceContext workspace = isVirtualUri(normalizedUri)
+                ? null
+                : workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
 
         try (AnalysisSession session = createSession(normalizedUri, workspace)) {
             if (session == null) {
                 return List.of();
             }
 
-            CompilationUnitTree targetUnit = null;
-            for (CompilationUnitTree unit : session.units) {
-                if (normalizeUri(unit.getSourceFile().toUri()).equals(normalizedUri)) {
-                    targetUnit = unit;
-                    break;
-                }
-            }
+            CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
             if (targetUnit == null) {
                 return List.of();
             }
@@ -268,13 +698,18 @@ public class JavaCompilerEngine {
                 return List.of();
             }
 
-            Element resolvedElement = resolveElement(session.trees, nodePath);
+            Element resolvedElement = resolveElement(session.trees, session.elements, nodePath);
             if (resolvedElement == null) {
                 return List.of();
             }
 
             // Case 1: Symbol is defined in a workspace .java source file
             TreePath declPath = session.trees.getPath(resolvedElement);
+            if (declPath == null && resolvedElement.getKind() == ElementKind.CONSTRUCTOR
+                    && resolvedElement.getEnclosingElement() != null) {
+                // Implicit default constructor of a workspace class has no MethodTree; fall back to class declaration
+                declPath = session.trees.getPath(resolvedElement.getEnclosingElement());
+            }
             if (declPath != null) {
                 // If Lombok/APT generated a synthetic getter/setter (e.g. setVar -> var), jump to the field declaration
                 Optional<Location> lombokFieldLoc = resolveLombokGeneratedFieldLocation(session, resolvedElement, declPath);
@@ -283,7 +718,12 @@ public class JavaCompilerEngine {
                 }
 
                 CompilationUnitTree declUnit = declPath.getCompilationUnit();
-                String declText = readCurrentContent(normalizeUri(declUnit.getSourceFile().toUri()));
+                URI declSourceUri = normalizeUri(declUnit.getSourceFile().toUri());
+                // If decl is inside the current virtual document, map its URI back to the kb-jar:// URI
+                URI effectiveDeclUri = isVirtualUri(normalizedUri) && "string".equalsIgnoreCase(declSourceUri.getScheme())
+                        ? normalizedUri
+                        : declSourceUri;
+                String declText = readCurrentContent(effectiveDeclUri);
                 LineMap lm = declUnit.getLineMap();
                 String declName = resolvedElement.getKind() == ElementKind.CONSTRUCTOR
                         ? resolvedElement.getEnclosingElement().getSimpleName().toString()
@@ -293,7 +733,7 @@ public class JavaCompilerEngine {
                         || declPath.getLeaf() instanceof VariableTree) {
                     Range nameRange = findDeclNameRange(
                             declUnit, declPath.getLeaf(), session.positions(), lm, declText, declName);
-                    return List.of(new Location(declUnit.getSourceFile().toUri().toString(), nameRange));
+                    return List.of(new Location(effectiveDeclUri.toString(), nameRange));
                 }
                 long startPos = session.positions().getStartPosition(declUnit, declPath.getLeaf());
                 long endPos = session.positions().getEndPosition(declUnit, declPath.getLeaf());
@@ -307,13 +747,19 @@ public class JavaCompilerEngine {
                                     (int) Math.max(0, lm.getLineNumber(endPos) - 1),
                                     (int) Math.max(0, lm.getColumnNumber(endPos) - 1))
                             : start;
-                    return List.of(new Location(declUnit.getSourceFile().toUri().toString(), new Range(start, end)));
+                    return List.of(new Location(effectiveDeclUri.toString(), new Range(start, end)));
                 }
             } else if (resolvedElement instanceof ExecutableElement exec) {
                 Optional<Location> lombokFallback = resolveLombokFieldByEnclosingClass(session, exec);
                 if (lombokFallback.isPresent()) {
                     return List.of(lombokFallback.get());
                 }
+            }
+
+            // Case 1b: Symbol is in another workspace .java file loaded lazily via SOURCE_PATH
+            Optional<Location> wsSourceLoc = resolveWorkspaceSourceLocation(session, resolvedElement);
+            if (wsSourceLoc.isPresent()) {
+                return List.of(wsSourceLoc.get());
             }
 
             // Case 2: Symbol is in a third-party JAR or JDK module
@@ -328,8 +774,9 @@ public class JavaCompilerEngine {
 
     public Hover hover(URI fileUri, Position position) {
         URI normalizedUri = normalizeUri(fileUri);
-        Path targetPath = Path.of(normalizedUri);
-        WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+        WorkspaceContext workspace = isVirtualUri(normalizedUri)
+                ? null
+                : workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
 
         try (AnalysisSession session = createSession(normalizedUri, workspace)) {
             if (session == null) {
@@ -347,12 +794,12 @@ public class JavaCompilerEngine {
             if (nodePath == null) {
                 return null;
             }
-            Element element = resolveElement(session.trees, nodePath);
+            Element element = resolveElement(session.trees, session.elements, nodePath);
             if (element == null) {
                 return null;
             }
 
-            String signature = formatElementSignature(element);
+            String signature = formatElementSignature(session, element);
             StringBuilder md = new StringBuilder();
             md.append("```java\n").append(signature).append("\n```");
 
@@ -363,17 +810,21 @@ public class JavaCompilerEngine {
                     md.append("\n\n---\n\n").append(doc.strip());
                 }
             } else {
-                // Try extracting Javadoc from external -sources.jar / src.zip
-                resolveExternalLocation(session, element).ifPresent(loc -> {
-                    try {
-                        String extSrc = jarSourceResolver.resolve(loc.getUri()).getContent();
-                        String extDoc = extractJavadocBeforeLine(extSrc, loc.getRange().getStart().getLine());
-                        if (extDoc != null && !extDoc.isBlank()) {
+                Optional<Location> wsSourceLoc = resolveWorkspaceSourceLocation(session, element);
+                if (wsSourceLoc.isPresent()) {
+                    String wsSrc = readCurrentContent(normalizeUri(URI.create(wsSourceLoc.get().getUri())));
+                    String wsDoc = extractJavadocBeforeLine(wsSrc, wsSourceLoc.get().getRange().getStart().getLine());
+                    if (wsDoc != null && !wsDoc.isBlank()) {
+                        md.append("\n\n---\n\n").append(wsDoc);
+                    }
+                } else {
+                    // Extract Javadoc only from real -sources.jar / src.zip (never decompile on hover)
+                    resolveExternalJavadocFast(session, element).ifPresent(extDoc -> {
+                        if (!extDoc.isBlank()) {
                             md.append("\n\n---\n\n").append(extDoc);
                         }
-                    } catch (Exception ignored) {
-                    }
-                });
+                    });
+                }
             }
 
             return new Hover(new MarkupContent(MarkupKind.MARKDOWN, md.toString()));
@@ -388,91 +839,107 @@ public class JavaCompilerEngine {
         Path targetPath = Path.of(normalizedUri);
         WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
 
-        try (AnalysisSession session = createSession(normalizedUri, workspace)) {
-            if (session == null) {
-                return List.of();
+        try {
+            String targetName;
+            try (AnalysisSession initial = createSession(normalizedUri, workspace)) {
+                if (initial == null) {
+                    return List.of();
+                }
+                Element initialTarget = findElementAt(initial, normalizedUri, position);
+                if (initialTarget == null) {
+                    return List.of();
+                }
+                targetName = initialTarget.getKind() == ElementKind.CONSTRUCTOR
+                        ? initialTarget.getEnclosingElement().getSimpleName().toString()
+                        : initialTarget.getSimpleName().toString();
             }
-            Element target = findElementAt(session, normalizedUri, position);
-            if (target == null) {
-                return List.of();
+
+            List<Path> candidateFiles = workspace != null
+                    ? prefilterWorkspaceFilesContaining(workspace, targetName)
+                    : List.of(targetPath);
+
+            try (AnalysisSession session = createMultiFileSession(normalizedUri, candidateFiles, workspace)) {
+                if (session == null) {
+                    return List.of();
+                }
+                Element target = findElementAt(session, normalizedUri, position);
+                if (target == null) {
+                    return List.of();
+                }
+
+                List<Location> locations = new ArrayList<>();
+                for (CompilationUnitTree unit : session.units) {
+                    String unitUri = unit.getSourceFile().toUri().toString();
+                    String unitText = readCurrentContent(normalizeUri(unit.getSourceFile().toUri()));
+                    LineMap lm = unit.getLineMap();
+
+                    new TreePathScanner<Void, Void>() {
+                        @Override
+                        public Void visitIdentifier(IdentifierTree node, Void unused) {
+                            if (node.getName().toString().equals(targetName)) {
+                                Element el = session.trees.getElement(getCurrentPath());
+                                if (target.equals(el)) {
+                                    Range r = toRange(unit, node, session.positions(), lm);
+                                    locations.add(new Location(unitUri, r));
+                                }
+                            }
+                            return super.visitIdentifier(node, unused);
+                        }
+
+                        @Override
+                        public Void visitMemberSelect(MemberSelectTree node, Void unused) {
+                            if (node.getIdentifier().toString().equals(targetName)) {
+                                Element el = session.trees.getElement(getCurrentPath());
+                                if (target.equals(el)) {
+                                    Range r = findMemberIdentifierRange(unit, node, session.positions(), lm, unitText, targetName);
+                                    locations.add(new Location(unitUri, r));
+                                }
+                            }
+                            return super.visitMemberSelect(node, unused);
+                        }
+
+                        @Override
+                        public Void visitClass(ClassTree node, Void unused) {
+                            if (includeDeclaration && node.getSimpleName().toString().equals(targetName)) {
+                                Element el = session.trees.getElement(getCurrentPath());
+                                if (target.equals(el)) {
+                                    locations.add(new Location(unitUri,
+                                            findDeclNameRange(unit, node, session.positions(), lm, unitText, targetName)));
+                                }
+                            }
+                            return super.visitClass(node, unused);
+                        }
+
+                        @Override
+                        public Void visitMethod(MethodTree node, Void unused) {
+                            String mName = "<init>".equals(node.getName().toString())
+                                    ? findEnclosingClassName(getCurrentPath())
+                                    : node.getName().toString();
+                            if (includeDeclaration && targetName.equals(mName)) {
+                                Element el = session.trees.getElement(getCurrentPath());
+                                if (target.equals(el)) {
+                                    locations.add(new Location(unitUri,
+                                            findDeclNameRange(unit, node, session.positions(), lm, unitText, targetName)));
+                                }
+                            }
+                            return super.visitMethod(node, unused);
+                        }
+
+                        @Override
+                        public Void visitVariable(VariableTree node, Void unused) {
+                            if (includeDeclaration && node.getName().toString().equals(targetName)) {
+                                Element el = session.trees.getElement(getCurrentPath());
+                                if (target.equals(el)) {
+                                    locations.add(new Location(unitUri,
+                                            findDeclNameRange(unit, node, session.positions(), lm, unitText, targetName)));
+                                }
+                            }
+                            return super.visitVariable(node, unused);
+                        }
+                    }.scan(unit, null);
+                }
+                return deduplicateLocations(locations);
             }
-
-            List<Location> locations = new ArrayList<>();
-            String targetName = target.getKind() == ElementKind.CONSTRUCTOR
-                    ? target.getEnclosingElement().getSimpleName().toString()
-                    : target.getSimpleName().toString();
-
-            for (CompilationUnitTree unit : session.units) {
-                String unitUri = unit.getSourceFile().toUri().toString();
-                String unitText = readCurrentContent(normalizeUri(unit.getSourceFile().toUri()));
-                LineMap lm = unit.getLineMap();
-
-                new TreePathScanner<Void, Void>() {
-                    @Override
-                    public Void visitIdentifier(IdentifierTree node, Void unused) {
-                        if (node.getName().toString().equals(targetName)) {
-                            Element el = session.trees.getElement(getCurrentPath());
-                            if (target.equals(el)) {
-                                Range r = toRange(unit, node, session.positions(), lm);
-                                locations.add(new Location(unitUri, r));
-                            }
-                        }
-                        return super.visitIdentifier(node, unused);
-                    }
-
-                    @Override
-                    public Void visitMemberSelect(MemberSelectTree node, Void unused) {
-                        if (node.getIdentifier().toString().equals(targetName)) {
-                            Element el = session.trees.getElement(getCurrentPath());
-                            if (target.equals(el)) {
-                                Range r = findMemberIdentifierRange(unit, node, session.positions(), lm, unitText, targetName);
-                                locations.add(new Location(unitUri, r));
-                            }
-                        }
-                        return super.visitMemberSelect(node, unused);
-                    }
-
-                    @Override
-                    public Void visitClass(ClassTree node, Void unused) {
-                        if (includeDeclaration && node.getSimpleName().toString().equals(targetName)) {
-                            Element el = session.trees.getElement(getCurrentPath());
-                            if (target.equals(el)) {
-                                locations.add(new Location(unitUri,
-                                        findDeclNameRange(unit, node, session.positions(), lm, unitText, targetName)));
-                            }
-                        }
-                        return super.visitClass(node, unused);
-                    }
-
-                    @Override
-                    public Void visitMethod(MethodTree node, Void unused) {
-                        String mName = "<init>".equals(node.getName().toString())
-                                ? findEnclosingClassName(getCurrentPath())
-                                : node.getName().toString();
-                        if (includeDeclaration && targetName.equals(mName)) {
-                            Element el = session.trees.getElement(getCurrentPath());
-                            if (target.equals(el)) {
-                                locations.add(new Location(unitUri,
-                                        findDeclNameRange(unit, node, session.positions(), lm, unitText, targetName)));
-                            }
-                        }
-                        return super.visitMethod(node, unused);
-                    }
-
-                    @Override
-                    public Void visitVariable(VariableTree node, Void unused) {
-                        if (includeDeclaration && node.getName().toString().equals(targetName)) {
-                            Element el = session.trees.getElement(getCurrentPath());
-                            if (target.equals(el)) {
-                                locations.add(new Location(unitUri,
-                                        findDeclNameRange(unit, node, session.positions(), lm, unitText, targetName)));
-                            }
-                        }
-                        return super.visitVariable(node, unused);
-                    }
-                }.scan(unit, null);
-            }
-            return deduplicateLocations(locations);
         } catch (Exception e) {
             System.err.println("[kb-java-server] references failed: " + e.getMessage());
             return List.of();
@@ -484,61 +951,79 @@ public class JavaCompilerEngine {
         Path targetPath = Path.of(normalizedUri);
         WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
 
-        try (AnalysisSession session = createSession(normalizedUri, workspace)) {
-            if (session == null) {
-                return List.of();
+        try {
+            String searchToken;
+            try (AnalysisSession initial = createSession(normalizedUri, workspace)) {
+                if (initial == null) {
+                    return List.of();
+                }
+                Element initialTarget = findElementAt(initial, normalizedUri, position);
+                if (initialTarget == null) {
+                    return List.of();
+                }
+                searchToken = initialTarget.getSimpleName().toString();
             }
-            Element target = findElementAt(session, normalizedUri, position);
-            if (target == null) {
-                return List.of();
-            }
 
-            List<Location> locations = new ArrayList<>();
-            Types types = session.types();
+            List<Path> candidateFiles = workspace != null
+                    ? prefilterWorkspaceFilesContaining(workspace, searchToken)
+                    : List.of(targetPath);
 
-            for (CompilationUnitTree unit : session.units) {
-                String unitUri = unit.getSourceFile().toUri().toString();
-                String unitText = readCurrentContent(normalizeUri(unit.getSourceFile().toUri()));
-                LineMap lm = unit.getLineMap();
+            try (AnalysisSession session = createMultiFileSession(normalizedUri, candidateFiles, workspace)) {
+                if (session == null) {
+                    return List.of();
+                }
+                Element target = findElementAt(session, normalizedUri, position);
+                if (target == null) {
+                    return List.of();
+                }
 
-                new TreePathScanner<Void, Void>() {
-                    @Override
-                    public Void visitClass(ClassTree node, Void unused) {
-                        if (target instanceof TypeElement targetType) {
-                            Element el = session.trees.getElement(getCurrentPath());
-                            if (el instanceof TypeElement candidate && !candidate.equals(targetType)) {
-                                if (types.isSubtype(types.erasure(candidate.asType()), types.erasure(targetType.asType()))) {
-                                    locations.add(new Location(unitUri,
-                                            findDeclNameRange(unit, node, session.positions(), lm, unitText,
-                                                    node.getSimpleName().toString())));
+                List<Location> locations = new ArrayList<>();
+                Types types = session.types();
+
+                for (CompilationUnitTree unit : session.units) {
+                    String unitUri = unit.getSourceFile().toUri().toString();
+                    String unitText = readCurrentContent(normalizeUri(unit.getSourceFile().toUri()));
+                    LineMap lm = unit.getLineMap();
+
+                    new TreePathScanner<Void, Void>() {
+                        @Override
+                        public Void visitClass(ClassTree node, Void unused) {
+                            if (target instanceof TypeElement targetType) {
+                                Element el = session.trees.getElement(getCurrentPath());
+                                if (el instanceof TypeElement candidate && !candidate.equals(targetType)) {
+                                    if (types.isSubtype(types.erasure(candidate.asType()), types.erasure(targetType.asType()))) {
+                                        locations.add(new Location(unitUri,
+                                                findDeclNameRange(unit, node, session.positions(), lm, unitText,
+                                                        node.getSimpleName().toString())));
+                                    }
                                 }
                             }
+                            return super.visitClass(node, unused);
                         }
-                        return super.visitClass(node, unused);
-                    }
 
-                    @Override
-                    public Void visitMethod(MethodTree node, Void unused) {
-                        if (target instanceof ExecutableElement targetMethod
-                                && targetMethod.getEnclosingElement() instanceof TypeElement ownerType) {
-                            Element el = session.trees.getElement(getCurrentPath());
-                            if (el instanceof ExecutableElement candidate
-                                    && !candidate.equals(targetMethod)
-                                    && candidate.getEnclosingElement() instanceof TypeElement candidateOwner) {
-                                if (session.elements.overrides(candidate, targetMethod, candidateOwner)
-                                        && types.isSubtype(types.erasure(candidateOwner.asType()),
-                                                types.erasure(ownerType.asType()))) {
-                                    locations.add(new Location(unitUri,
-                                            findDeclNameRange(unit, node, session.positions(), lm, unitText,
-                                                    node.getName().toString())));
+                        @Override
+                        public Void visitMethod(MethodTree node, Void unused) {
+                            if (target instanceof ExecutableElement targetMethod
+                                    && targetMethod.getEnclosingElement() instanceof TypeElement ownerType) {
+                                Element el = session.trees.getElement(getCurrentPath());
+                                if (el instanceof ExecutableElement candidate
+                                        && !candidate.equals(targetMethod)
+                                        && candidate.getEnclosingElement() instanceof TypeElement candidateOwner) {
+                                    if (session.elements.overrides(candidate, targetMethod, candidateOwner)
+                                            && types.isSubtype(types.erasure(candidateOwner.asType()),
+                                                    types.erasure(ownerType.asType()))) {
+                                        locations.add(new Location(unitUri,
+                                                findDeclNameRange(unit, node, session.positions(), lm, unitText,
+                                                        node.getName().toString())));
+                                    }
                                 }
                             }
+                            return super.visitMethod(node, unused);
                         }
-                        return super.visitMethod(node, unused);
-                    }
-                }.scan(unit, null);
+                    }.scan(unit, null);
+                }
+                return deduplicateLocations(locations);
             }
-            return deduplicateLocations(locations);
         } catch (Exception e) {
             System.err.println("[kb-java-server] implementation failed: " + e.getMessage());
             return List.of();
@@ -566,7 +1051,7 @@ public class JavaCompilerEngine {
             if (path == null) {
                 return null;
             }
-            Element el = resolveElement(session.trees, path);
+            Element el = resolveElement(session.trees, session.elements, path);
             if (el == null || session.trees.getPath(el) == null) {
                 return null; // Cannot rename external library symbols
             }
@@ -613,50 +1098,226 @@ public class JavaCompilerEngine {
 
     public SignatureHelp signatureHelp(URI fileUri, Position position) {
         URI normalizedUri = normalizeUri(fileUri);
+        if (isVirtualUri(normalizedUri)) {
+            return new SignatureHelp(List.of(), 0, 0);
+        }
+        String source = readCurrentContent(normalizedUri);
+        if (source == null) {
+            return new SignatureHelp(List.of(), 0, 0);
+        }
+        int cursorOffset = positionToStringOffset(source, position);
+        CallParenInfo parenInfo = cursorOffset >= 0 ? findEnclosingCallOpenParen(source, cursorOffset) : null;
+        int fallbackActiveParam = parenInfo != null ? parenInfo.commaCount() : 0;
+
         Path targetPath = Path.of(normalizedUri);
         WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
 
         try (AnalysisSession session = createSession(normalizedUri, workspace)) {
-            if (session == null) {
-                return new SignatureHelp(List.of(), 0, 0);
+            SignatureHelp direct = resolveSignatureHelpInSession(session, normalizedUri, position, parenInfo, fallbackActiveParam);
+            if (direct != null && !direct.getSignatures().isEmpty()) {
+                return direct;
             }
-            CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
-            if (targetUnit == null) {
-                return new SignatureHelp(List.of(), 0, 0);
-            }
-            long offset = toOffset(targetUnit, position);
-            if (offset < 0) {
-                return new SignatureHelp(List.of(), 0, 0);
-            }
-
-            TreePath nodePath = findDeepestNodeAtOffset(targetUnit, session.positions(), offset);
-            TreePath callPath = findEnclosingCall(nodePath);
-            if (callPath == null) {
-                return new SignatureHelp(List.of(), 0, 0);
-            }
-
-            Element callElement = session.trees.getElement(callPath);
-            if (!(callElement instanceof ExecutableElement exec)) {
-                return new SignatureHelp(List.of(), 0, 0);
-            }
-
-            int activeParam = countActiveParameter(targetUnit, session.positions(), callPath.getLeaf(), offset);
-            List<ExecutableElement> overloads = collectOverloads(exec);
-            List<SignatureInformation> signatures = new ArrayList<>();
-            int activeSig = 0;
-
-            for (int i = 0; i < overloads.size(); i++) {
-                ExecutableElement candidate = overloads.get(i);
-                if (candidate.equals(exec)) {
-                    activeSig = i;
-                }
-                signatures.add(toSignatureInformation(candidate));
-            }
-
-            return new SignatureHelp(signatures, activeSig, activeParam);
         } catch (Exception e) {
             System.err.println("[kb-java-server] signatureHelp failed: " + e.getMessage());
-            return new SignatureHelp(List.of(), 0, 0);
+        }
+
+        // Fallback for incomplete calls while typing (e.g. `obj.method(` or `obj.method()` without `;`)
+        if (parenInfo != null && cursorOffset >= 0 && cursorOffset <= source.length()) {
+            String restOfLine = extractRestOfLine(source, cursorOffset);
+            String trimmedRest = restOfLine.stripLeading();
+            String patched;
+            if (trimmedRest.startsWith(")")) {
+                // Closing `)` already exists on this line; only append `;` at end of line if missing
+                int lineEnd = source.indexOf('\n', cursorOffset);
+                int insertAt = lineEnd < 0 ? source.length() : lineEnd;
+                patched = restOfLine.stripTrailing().endsWith(";")
+                        ? source
+                        : source.substring(0, insertAt) + ";" + source.substring(insertAt);
+            } else {
+                String closing = restOfLine.isBlank() ? ");" : ")";
+                patched = source.substring(0, cursorOffset) + closing + source.substring(cursorOffset);
+            }
+            try (AnalysisSession patchedSession = createSessionWithOverride(normalizedUri, patched, workspace)) {
+                SignatureHelp fromPatched = resolveSignatureHelpInSession(
+                        patchedSession, normalizedUri, position, parenInfo, fallbackActiveParam);
+                if (fromPatched != null && !fromPatched.getSignatures().isEmpty()) {
+                    return fromPatched;
+                }
+            } catch (Exception e) {
+                System.err.println("[kb-java-server] signatureHelp patched fallback failed: " + e.getMessage());
+            }
+        }
+        return new SignatureHelp(List.of(), 0, 0);
+    }
+
+    private record CallParenInfo(int openParenOffset, int commaCount) {
+    }
+
+    private static CallParenInfo findEnclosingCallOpenParen(String source, int cursorOffset) {
+        int pos = Math.min(cursorOffset, source.length()) - 1;
+        int parenDepth = 0;
+        int bracketDepth = 0;
+        int braceDepth = 0;
+        int commas = 0;
+        while (pos >= 0) {
+            char c = source.charAt(pos);
+            if (c == '"' || c == '\'') {
+                char quote = c;
+                pos--;
+                while (pos >= 0) {
+                    if (source.charAt(pos) == quote && (pos == 0 || source.charAt(pos - 1) != '\\')) {
+                        break;
+                    }
+                    pos--;
+                }
+                pos--;
+                continue;
+            }
+            if (c == ')') {
+                parenDepth++;
+            } else if (c == '(') {
+                if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+                    return new CallParenInfo(pos, commas);
+                }
+                if (parenDepth > 0) {
+                    parenDepth--;
+                }
+            } else if (c == ']') {
+                bracketDepth++;
+            } else if (c == '[' && bracketDepth > 0) {
+                bracketDepth--;
+            } else if (c == '}') {
+                braceDepth++;
+            } else if (c == '{') {
+                if (braceDepth == 0) {
+                    return null;
+                }
+                braceDepth--;
+            } else if (c == ';' && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+                return null;
+            } else if (c == ',' && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+                commas++;
+            }
+            pos--;
+        }
+        return null;
+    }
+
+    private static String extractRestOfLine(String source, int offset) {
+        int nl = source.indexOf('\n', offset);
+        return nl < 0 ? source.substring(offset) : source.substring(offset, nl);
+    }
+
+    private SignatureHelp resolveSignatureHelpInSession(
+            AnalysisSession session,
+            URI normalizedUri,
+            Position position,
+            CallParenInfo parenInfo,
+            int fallbackActiveParam
+    ) {
+        if (session == null) {
+            return null;
+        }
+        CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
+        if (targetUnit == null) {
+            return null;
+        }
+        long offset = toOffset(targetUnit, position);
+        if (offset < 0) {
+            return null;
+        }
+
+        TreePath nodePath = findDeepestNodeAtOffset(targetUnit, session.positions(), offset);
+        TreePath callPath = findEnclosingCall(nodePath);
+        if (callPath == null && parenInfo != null && parenInfo.openParenOffset() >= 0) {
+            nodePath = findDeepestNodeAtOffset(targetUnit, session.positions(), parenInfo.openParenOffset());
+            callPath = findEnclosingCall(nodePath);
+            if (callPath == null && parenInfo.openParenOffset() > 0) {
+                nodePath = findDeepestNodeAtOffset(targetUnit, session.positions(), parenInfo.openParenOffset() - 1);
+                callPath = findEnclosingCall(nodePath);
+            }
+        }
+        if (callPath == null) {
+            return null;
+        }
+
+        TypeElement enclosingClass = findEnclosingTypeElement(session.trees, callPath);
+        Element callElement = session.trees.getElement(callPath);
+        ExecutableElement matchedExec = callElement instanceof ExecutableElement ex ? ex : null;
+
+        List<ExecutableElement> overloads;
+        Tree callLeaf = callPath.getLeaf();
+        if (callLeaf instanceof NewClassTree nc) {
+            TypeElement targetType = resolveNewClassTypeElement(session, callPath, nc, callElement);
+            if (targetType == null) {
+                return null;
+            }
+            boolean sameClass = enclosingClass != null && enclosingClass.equals(targetType);
+            overloads = collectConstructorOverloads(targetType, sameClass);
+        } else if (callLeaf instanceof MethodInvocationTree mi) {
+            if (matchedExec != null && matchedExec.getEnclosingElement() instanceof TypeElement owner) {
+                boolean sameClass = enclosingClass != null && enclosingClass.equals(owner);
+                overloads = collectMethodOverloads(session.elements, owner,
+                        matchedExec.getSimpleName().toString(), sameClass, false);
+            } else {
+                overloads = resolveUnattributedMethodOverloads(session, callPath, mi, enclosingClass);
+            }
+        } else {
+            return null;
+        }
+
+        if (overloads.isEmpty()) {
+            return null;
+        }
+
+        int activeParam = parenInfo != null
+                ? fallbackActiveParam
+                : countActiveParameter(targetUnit, session.positions(), callLeaf, offset);
+        List<SignatureInformation> signatures = new ArrayList<>(overloads.size());
+        int activeSig = -1;
+
+        for (int i = 0; i < overloads.size(); i++) {
+            ExecutableElement candidate = overloads.get(i);
+            if (matchedExec != null && candidate.equals(matchedExec)) {
+                activeSig = i;
+            }
+            signatures.add(toSignatureInformation(session, candidate));
+        }
+        if (activeSig < 0) {
+            for (int i = 0; i < overloads.size(); i++) {
+                int paramCount = overloads.get(i).getParameters().size();
+                if (paramCount > activeParam || (activeParam == 0 && paramCount == 0)) {
+                    activeSig = i;
+                    break;
+                }
+            }
+            if (activeSig < 0) {
+                activeSig = 0;
+            }
+        }
+
+        return new SignatureHelp(signatures, activeSig, activeParam);
+    }
+
+    private AnalysisSession createSessionWithOverride(
+            URI targetUri,
+            String overrideContent,
+            WorkspaceContext workspace
+    ) throws IOException {
+        String wsKey = workspace != null && workspace.getWorkspaceId() != null
+                ? workspace.getWorkspaceId()
+                : targetUri.toString();
+        synchronized (compileLock) {
+            String previous = openDocuments.put(targetUri, overrideContent);
+            try {
+                return createSessionFresh(targetUri, workspace, wsKey, null);
+            } finally {
+                if (previous != null) {
+                    openDocuments.put(targetUri, previous);
+                } else {
+                    openDocuments.remove(targetUri);
+                }
+            }
         }
     }
 
@@ -700,8 +1361,10 @@ public class JavaCompilerEngine {
 
         // IDEA-style type-driven variable name suggestions + scope/class/keyword completion
         String prefix = extractTrailingIdentifier(beforeCursor);
-        List<CompletionItem> suggestedVars = VariableNameSuggester.suggest(beforeCursor);
-        List<CompletionItem> scopeItems = completeInScope(normalizedUri, position, prefix);
+        String beforePrefix = beforeCursor.substring(0, beforeCursor.length() - prefix.length());
+        boolean isAfterNew = beforePrefix.matches(".*\\bnew\\s+$");
+        List<CompletionItem> suggestedVars = isAfterNew ? List.of() : VariableNameSuggester.suggest(beforeCursor);
+        List<CompletionItem> scopeItems = completeInScope(normalizedUri, position, prefix, isAfterNew);
         if (suggestedVars.isEmpty()) {
             return scopeItems;
         }
@@ -722,7 +1385,8 @@ public class JavaCompilerEngine {
             return List.of();
         }
 
-        JavaFileObject fileObj = new SimpleJavaFileObject(normalizedUri, JavaFileObject.Kind.SOURCE) {
+        URI javaFileUri = isVirtualUri(normalizedUri) ? toSyntheticJavaUri(normalizedUri) : normalizedUri;
+        JavaFileObject fileObj = new SimpleJavaFileObject(javaFileUri, JavaFileObject.Kind.SOURCE) {
             @Override
             public CharSequence getCharContent(boolean ignoreEncodingErrors) {
                 return source;
@@ -766,8 +1430,9 @@ public class JavaCompilerEngine {
         if (source == null) {
             return new SemanticTokens(List.of());
         }
-        Path targetPath = Path.of(normalizedUri);
-        WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+        WorkspaceContext workspace = isVirtualUri(normalizedUri)
+                ? null
+                : workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
 
         try (AnalysisSession session = createSession(normalizedUri, workspace)) {
             if (session == null) {
@@ -777,7 +1442,7 @@ public class JavaCompilerEngine {
             if (targetUnit == null) {
                 return new SemanticTokens(List.of());
             }
-            return SemanticTokensCollector.collect(targetUnit, session.trees, source);
+            return SemanticTokensCollector.collect(targetUnit, session.trees, session.elements, source);
         } catch (Exception e) {
             System.err.println("[kb-java-server] semanticTokensFull failed: " + e.getMessage());
             return new SemanticTokens(List.of());
@@ -785,14 +1450,44 @@ public class JavaCompilerEngine {
     }
 
     private Optional<Location> resolveExternalLocation(AnalysisSession session, Element element) throws IOException {
+        Optional<String> kbJarUri = resolveExternalUri(session, element);
+        if (kbJarUri.isEmpty()) {
+            return Optional.empty();
+        }
+        String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
+                ? element.getEnclosingElement().getSimpleName().toString()
+                : element.getSimpleName().toString();
+        Range range = jarSourceResolver.locateSymbolFast(kbJarUri.get(), symbolName);
+        return Optional.of(new Location(kbJarUri.get(), range));
+    }
+
+    private Optional<String> resolveExternalJavadocFast(AnalysisSession session, Element element) {
+        try {
+            Optional<String> kbJarUri = resolveExternalUri(session, element);
+            if (kbJarUri.isEmpty()) {
+                return Optional.empty();
+            }
+            var srcOpt = jarSourceResolver.resolveFromSourcesOnly(kbJarUri.get());
+            if (srcOpt.isEmpty()) {
+                return Optional.empty();
+            }
+            String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
+                    ? element.getEnclosingElement().getSimpleName().toString()
+                    : element.getSimpleName().toString();
+            Range range = jarSourceResolver.locateSymbolFast(kbJarUri.get(), symbolName);
+            String extDoc = extractJavadocBeforeLine(srcOpt.get().getContent(), range.getStart().getLine());
+            return Optional.ofNullable(extDoc);
+        } catch (Exception ignored) {
+            return Optional.empty();
+        }
+    }
+
+    private Optional<String> resolveExternalUri(AnalysisSession session, Element element) throws IOException {
         TypeElement topLevelType = topLevelType(element);
         if (topLevelType == null) {
             return Optional.empty();
         }
         String binaryName = session.elements.getBinaryName(topLevelType).toString();
-        String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
-                ? element.getEnclosingElement().getSimpleName().toString()
-                : element.getSimpleName().toString();
 
         // 1. Check workspace classpath JARs
         JavaFileObject classFile = session.fileManager.getJavaFileForInput(
@@ -800,8 +1495,7 @@ public class JavaCompilerEngine {
         if (classFile != null) {
             Optional<String> kbJarUri = convertClassFileUriToKbJar(classFile.toUri());
             if (kbJarUri.isPresent()) {
-                Range range = jarSourceResolver.resolveAndLocateSymbol(kbJarUri.get(), symbolName);
-                return Optional.of(new Location(kbJarUri.get(), range));
+                return kbJarUri;
             }
         }
 
@@ -812,9 +1506,7 @@ public class JavaCompilerEngine {
             String internalClassPath = binaryName.replace('.', '/') + ".class";
             java.nio.file.FileSystem jrtFs = java.nio.file.FileSystems.getFileSystem(URI.create("jrt:/"));
             if (Files.exists(jrtFs.getPath("modules", moduleName, internalClassPath))) {
-                String jrtUri = JarSourceResolver.toJrtUri(moduleName, internalClassPath);
-                Range range = jarSourceResolver.resolveAndLocateSymbol(jrtUri, symbolName);
-                return Optional.of(new Location(jrtUri, range));
+                return Optional.of(JarSourceResolver.toJrtUri(moduleName, internalClassPath));
             }
         }
 
@@ -826,9 +1518,7 @@ public class JavaCompilerEngine {
                 if (jdkClass != null) {
                     String moduleName = session.fileManager.inferModuleName(modLoc);
                     String internalClassPath = binaryName.replace('.', '/') + ".class";
-                    String jrtUri = JarSourceResolver.toJrtUri(moduleName, internalClassPath);
-                    Range range = jarSourceResolver.resolveAndLocateSymbol(jrtUri, symbolName);
-                    return Optional.of(new Location(jrtUri, range));
+                    return Optional.of(JarSourceResolver.toJrtUri(moduleName, internalClassPath));
                 }
             }
         }
@@ -863,11 +1553,26 @@ public class JavaCompilerEngine {
     }
 
     private static Element resolveElement(Trees trees, TreePath path) {
+        return resolveElement(trees, null, path);
+    }
+
+    private static Element resolveElement(Trees trees, Elements elements, TreePath path) {
+        TreePath newClassPath = findEnclosingNewClassForIdentifier(path);
+        if (newClassPath != null) {
+            Element ctorEl = trees.getElement(newClassPath);
+            if (ctorEl instanceof ExecutableElement) {
+                return ctorEl;
+            }
+        }
         Element direct = trees.getElement(path);
         if (direct != null) {
             return direct;
         }
         Tree leaf = path.getLeaf();
+        if (leaf instanceof ImportTree importTree && importTree.getQualifiedIdentifier() instanceof MemberSelectTree ms) {
+            return SemanticTokensCollector.resolveImportMemberElement(
+                    trees, elements, new TreePath(path, ms), ms, importTree);
+        }
         if (leaf instanceof IdentifierTree || leaf instanceof MemberSelectTree) {
             TreePath parent = path.getParentPath();
             if (parent != null) {
@@ -879,11 +1584,57 @@ public class JavaCompilerEngine {
                     }
                 }
                 if (parentLeaf instanceof ImportTree importTree) {
+                    if (leaf instanceof MemberSelectTree ms) {
+                        return SemanticTokensCollector.resolveImportMemberElement(trees, elements, path, ms, importTree);
+                    }
                     return trees.getElement(new TreePath(parent, importTree.getQualifiedIdentifier()));
+                }
+            }
+            if (leaf instanceof MemberSelectTree ms && elements != null && isInsideImportPath(path)) {
+                TypeElement te = elements.getTypeElement(ms.toString());
+                if (te != null) {
+                    return te;
                 }
             }
         }
         return null;
+    }
+
+    private static TreePath findEnclosingNewClassForIdentifier(TreePath path) {
+        if (path == null) {
+            return null;
+        }
+        Tree leaf = path.getLeaf();
+        if (!(leaf instanceof IdentifierTree || leaf instanceof MemberSelectTree)) {
+            return null;
+        }
+        TreePath parent = path.getParentPath();
+        if (parent == null) {
+            return null;
+        }
+        Tree parentLeaf = parent.getLeaf();
+        if (parentLeaf instanceof NewClassTree nc && nc.getIdentifier() == leaf) {
+            return parent;
+        }
+        if (parentLeaf instanceof ParameterizedTypeTree ptt && ptt.getType() == leaf) {
+            TreePath grandParent = parent.getParentPath();
+            if (grandParent != null && grandParent.getLeaf() instanceof NewClassTree nc
+                    && nc.getIdentifier() == ptt) {
+                return grandParent;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isInsideImportPath(TreePath path) {
+        TreePath cur = path.getParentPath();
+        while (cur != null) {
+            if (cur.getLeaf() instanceof ImportTree) {
+                return true;
+            }
+            cur = cur.getParentPath();
+        }
+        return false;
     }
 
     private static TreePath findDeepestNodeAtOffset(
@@ -936,7 +1687,151 @@ public class JavaCompilerEngine {
     }
 
     private AnalysisSession createSession(URI targetUri, WorkspaceContext workspace) throws IOException {
+        if (isVirtualUri(targetUri)) {
+            return getOrCreateVirtualSession(targetUri);
+        }
+        if (workspace == null && isAwaitingWorkspaceImport(targetUri)) {
+            return null;
+        }
         return getOrCreateSession(targetUri, workspace);
+    }
+
+    /**
+     * Returns {@code true} when a file belongs to a Maven/Gradle project whose build model has not
+     * yet been delivered via {@code kb/updateWorkspace}. Suppressing semantic analysis during this
+     * window avoids flooding the editor with false "cannot find symbol" errors before classpaths load.
+     */
+    boolean isAwaitingWorkspaceImport(URI fileUri) {
+        if (fileUri == null || isVirtualUri(fileUri) || !workspaceIndex.getWorkspaces().isEmpty()) {
+            return false;
+        }
+        Path path;
+        try {
+            path = Path.of(fileUri).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return false;
+        }
+        Path dir = Files.isDirectory(path) ? path : path.getParent();
+        int depth = 0;
+        while (dir != null && depth < 12) {
+            if (Files.exists(dir.resolve("pom.xml"))
+                    || Files.exists(dir.resolve("build.gradle"))
+                    || Files.exists(dir.resolve("build.gradle.kts"))
+                    || Files.exists(dir.resolve("settings.gradle"))
+                    || Files.exists(dir.resolve("settings.gradle.kts"))) {
+                return true;
+            }
+            dir = dir.getParent();
+            depth++;
+        }
+        return false;
+    }
+
+    private AnalysisSession getOrCreateVirtualSession(URI virtualUri) throws IOException {
+        AnalysisSession cached = virtualSessionCache.get(virtualUri);
+        if (cached != null) {
+            return cached;
+        }
+        String source = readCurrentContent(virtualUri);
+        if (source == null || source.isBlank()) {
+            return null;
+        }
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            return null;
+        }
+
+        String virtualFmKey = "__kb-virtual__";
+        StandardJavaFileManager fileManager = workspaceFileManagers.get(virtualFmKey);
+        if (fileManager == null) {
+            fileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
+            java.util.Set<File> cpFiles = new java.util.LinkedHashSet<>();
+            for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+                for (Path p : workspaceIndex.collectClasspath(ws)) {
+                    cpFiles.add(p.toFile());
+                }
+            }
+            // Also include the containing JAR of the virtual URI itself if present
+            extractJarFileFromVirtualUri(virtualUri).ifPresent(f -> cpFiles.add(f));
+            if (!cpFiles.isEmpty()) {
+                fileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
+            }
+            workspaceFileManagers.put(virtualFmKey, fileManager);
+        }
+
+        URI syntheticUri = toSyntheticJavaUri(virtualUri);
+        JavaFileObject fileObj = new SimpleJavaFileObject(syntheticUri, JavaFileObject.Kind.SOURCE) {
+            @Override
+            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                return source;
+            }
+        };
+
+        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+        List<String> options = List.of("-Xlint:none", "-proc:none");
+        JavacTask task = (JavacTask) compiler.getTask(
+                null, fileManager, diagnostics, options, null, List.of(fileObj)
+        );
+        Iterable<? extends CompilationUnitTree> parsedUnits = task.parse();
+        try {
+            task.analyze();
+        } catch (Throwable ignored) {
+            // Decompiled or JDK internal sources may have partial errors; keep attributed AST best-effort.
+        }
+
+        AnalysisSession session = new AnalysisSession(
+                fileManager,
+                diagnostics,
+                parsedUnits,
+                Trees.instance(task),
+                task.getElements(),
+                task.getTypes()
+        );
+        if (virtualSessionCache.size() >= 32) {
+            virtualSessionCache.clear();
+        }
+        virtualSessionCache.put(virtualUri, session);
+        return session;
+    }
+
+    private static URI toSyntheticJavaUri(URI virtualUri) {
+        String s = java.net.URLDecoder.decode(virtualUri.toString(), StandardCharsets.UTF_8);
+        String entry = s;
+        int bang = s.indexOf("!/");
+        if (bang >= 0) {
+            entry = s.substring(bang + 2);
+        } else if (s.startsWith(JarSourceResolver.SCHEME + "://jrt/")) {
+            String rest = s.substring((JarSourceResolver.SCHEME + "://jrt/").length());
+            int slash = rest.indexOf('/');
+            entry = slash >= 0 ? rest.substring(slash + 1) : rest;
+        }
+        if (entry.endsWith(".class")) {
+            entry = entry.substring(0, entry.length() - 6) + ".java";
+        } else if (!entry.endsWith(".java")) {
+            entry = entry + ".java";
+        }
+        int lastSlash = entry.lastIndexOf('/');
+        String simpleName = lastSlash >= 0 ? entry.substring(lastSlash + 1) : entry;
+        int dollar = simpleName.indexOf('$');
+        if (dollar > 0) {
+            simpleName = simpleName.substring(0, dollar) + ".java";
+        }
+        return URI.create("string:///" + simpleName);
+    }
+
+    private static Optional<File> extractJarFileFromVirtualUri(URI virtualUri) {
+        String s = java.net.URLDecoder.decode(virtualUri.toString(), StandardCharsets.UTF_8);
+        String prefix = JarSourceResolver.SCHEME + "://";
+        if (!s.startsWith(prefix) || s.startsWith(prefix + "jrt/")) {
+            return Optional.empty();
+        }
+        int bang = s.indexOf("!/");
+        if (bang <= prefix.length()) {
+            return Optional.empty();
+        }
+        String jarPathStr = s.substring(prefix.length(), bang);
+        Path jarPath = Path.of(jarPathStr);
+        return Files.isRegularFile(jarPath) ? Optional.of(jarPath.toFile()) : Optional.empty();
     }
 
     private AnalysisSession getOrCreateSession(URI targetUri, WorkspaceContext workspace) throws IOException {
@@ -945,76 +1840,276 @@ public class JavaCompilerEngine {
                 ? workspace.getWorkspaceId()
                 : targetUri.toString();
 
-        CachedSnapshot snap = this.cachedSnapshot;
+        CachedSnapshot snap = sessionCache.get(targetUri);
         if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
-            if (workspace != null || snap.targetUri().equals(targetUri)) {
-                return snap.session();
-            }
+            return snap.session();
         }
 
         synchronized (compileLock) {
             rev = stateRevision.get();
-            snap = this.cachedSnapshot;
+            snap = sessionCache.get(targetUri);
             if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
-                if (workspace != null || snap.targetUri().equals(targetUri)) {
-                    return snap.session();
-                }
+                return snap.session();
             }
-            AnalysisSession fresh = createSessionFresh(targetUri, workspace, wsKey);
-            this.cachedSnapshot = new CachedSnapshot(rev, wsKey, targetUri, fresh);
+            AnalysisSession fresh = createSessionFresh(targetUri, workspace, wsKey, null);
+            if (sessionCache.size() >= 16) {
+                sessionCache.clear();
+            }
+            sessionCache.put(targetUri, new CachedSnapshot(rev, wsKey, targetUri, fresh));
             return fresh;
         }
     }
 
-    private AnalysisSession createSessionFresh(URI targetUri, WorkspaceContext workspace, String wsKey) throws IOException {
+    private AnalysisSession createMultiFileSession(
+            URI targetUri,
+            List<Path> candidateFiles,
+            WorkspaceContext workspace
+    ) throws IOException {
+        String wsKey = workspace != null && workspace.getWorkspaceId() != null
+                ? workspace.getWorkspaceId()
+                : targetUri.toString();
+        synchronized (compileLock) {
+            return createSessionFresh(targetUri, workspace, wsKey, candidateFiles);
+        }
+    }
+
+    /**
+     * {@code javac} only invokes annotation processors (Lombok) on explicit {@code compilationUnits}, not on
+     * files loaded implicitly from {@code SOURCE_PATH}. This collects directly imported, wildcard-imported,
+     * and same-package workspace {@code .java} files that use Lombok (typically 5–15 files instead of 300+),
+     * keeping single-file analysis fast while supporting cross-file {@code @Data}/{@code @Getter}/{@code @Builder}.
+     */
+    private List<Path> collectReferencedLombokSources(URI targetUri, WorkspaceContext workspace) {
+        String sourceText = readCurrentContent(targetUri);
+        if (sourceText == null) {
+            return List.of();
+        }
+        List<Path> srcRoots = workspaceIndex.collectAllSourceRoots(workspace);
+        if (srcRoots.isEmpty()) {
+            return List.of();
+        }
+        Set<Path> result = new java.util.LinkedHashSet<>();
+        Set<Path> visited = new java.util.HashSet<>();
+        java.util.ArrayDeque<Path> queue = new java.util.ArrayDeque<>();
+
+        enqueueImportedWorkspaceSources(sourceText, srcRoots, visited, queue);
+        // Also check same-package sibling files
+        Path targetDir = Path.of(targetUri).getParent();
+        if (targetDir != null && Files.isDirectory(targetDir)) {
+            enqueueLombokFilesInDir(targetDir, visited, queue);
+        }
+
+        // BFS up to 2 hops (handles BaseEntity superclasses & entity references) with a safety cap
+        int hops = 0;
+        while (!queue.isEmpty() && result.size() < 64 && hops < 2) {
+            int levelSize = queue.size();
+            for (int i = 0; i < levelSize && result.size() < 64; i++) {
+                Path p = queue.poll();
+                if (p == null) continue;
+                String content = readCurrentContent(normalizeUri(p.toUri()));
+                if (content != null) {
+                    if (content.contains("lombok.")) {
+                        result.add(p);
+                    }
+                    if (hops == 0) {
+                        enqueueImportedWorkspaceSources(content, srcRoots, visited, queue);
+                        Path parentDir = p.getParent();
+                        if (parentDir != null && Files.isDirectory(parentDir)) {
+                            enqueueLombokFilesInDir(parentDir, visited, queue);
+                        }
+                    }
+                }
+            }
+            hops++;
+        }
+        return new ArrayList<>(result);
+    }
+
+    private void enqueueImportedWorkspaceSources(
+            String sourceText,
+            List<Path> srcRoots,
+            Set<Path> visited,
+            java.util.ArrayDeque<Path> queue
+    ) {
+        for (String line : sourceText.split("\n")) {
+            String t = line.strip();
+            if (!t.startsWith("import ") || !t.endsWith(";")) {
+                if (t.startsWith("public class ") || t.startsWith("class ")
+                        || t.startsWith("public interface ") || t.startsWith("public enum ")) {
+                    break;
+                }
+                continue;
+            }
+            String imp = t.substring("import ".length(), t.length() - 1).strip();
+            if (imp.startsWith("static ")) {
+                imp = imp.substring("static ".length()).strip();
+                int lastDot = imp.lastIndexOf('.');
+                if (lastDot > 0) {
+                    imp = imp.substring(0, lastDot);
+                }
+            }
+            if (imp.startsWith("java.") || imp.startsWith("javax.") || imp.startsWith("jakarta.")
+                    || imp.startsWith("org.springframework.") || imp.startsWith("lombok.")) {
+                continue;
+            }
+            if (imp.endsWith(".*")) {
+                String pkgRel = imp.substring(0, imp.length() - 2).replace('.', '/');
+                for (Path root : srcRoots) {
+                    Path dir = root.resolve(pkgRel);
+                    if (Files.isDirectory(dir)) {
+                        enqueueLombokFilesInDir(dir, visited, queue);
+                    }
+                }
+            } else {
+                String relJava = imp.replace('.', '/') + ".java";
+                for (Path root : srcRoots) {
+                    Path candidate = root.resolve(relJava);
+                    if (Files.isRegularFile(candidate) && visited.add(candidate.toAbsolutePath().normalize())) {
+                        queue.add(candidate.toAbsolutePath().normalize());
+                        break;
+                    }
+                }
+            }
+        }
+        // Also catch inline fully-qualified class references in the body (e.g. `com.foo.bar.MyEntity`)
+        java.util.regex.Matcher m = INLINE_FQN_PATTERN.matcher(sourceText);
+        while (m.find()) {
+            String fqn = m.group(0);
+            if (fqn.startsWith("java.") || fqn.startsWith("javax.") || fqn.startsWith("jakarta.")
+                    || fqn.startsWith("org.springframework.") || fqn.startsWith("lombok.")) {
+                continue;
+            }
+            String relJava = fqn.replace('.', '/') + ".java";
+            for (Path root : srcRoots) {
+                Path candidate = root.resolve(relJava);
+                if (Files.isRegularFile(candidate) && visited.add(candidate.toAbsolutePath().normalize())) {
+                    queue.add(candidate.toAbsolutePath().normalize());
+                    break;
+                }
+            }
+        }
+    }
+
+    private static final java.util.regex.Pattern INLINE_FQN_PATTERN =
+            java.util.regex.Pattern.compile("\\b[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+\\.[A-Z][A-Za-z0-9_]*\\b");
+
+    private void enqueueLombokFilesInDir(Path dir, Set<Path> visited, java.util.ArrayDeque<Path> queue) {
+        try (var stream = Files.list(dir)) {
+            stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".java"))
+                    .forEach(p -> {
+                        Path norm = p.toAbsolutePath().normalize();
+                        if (visited.add(norm)) {
+                            queue.add(norm);
+                        }
+                    });
+        } catch (IOException ignored) {
+        }
+    }
+
+    private List<Path> prefilterWorkspaceFilesContaining(WorkspaceContext workspace, String token) {
+        if (token == null || token.isBlank()) {
+            return List.of();
+        }
+        List<Path> all = workspaceIndex.collectAllJavaSourceFiles(workspace);
+        List<Path> matched = new ArrayList<>();
+        for (Path p : all) {
+            URI uri = normalizeUri(p.toUri());
+            String content = readCurrentContent(uri);
+            if (content != null && content.contains(token)) {
+                matched.add(p);
+            }
+        }
+        return matched;
+    }
+
+    private AnalysisSession createSessionFresh(
+            URI targetUri,
+            WorkspaceContext workspace,
+            String wsKey,
+            List<Path> extraSourceFiles
+    ) throws IOException {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
             throw new IllegalStateException("System JavaCompiler not available (requires JDK, not JRE)");
         }
 
         DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-        StandardJavaFileManager fileManager = workspaceFileManagers.get(wsKey);
-        if (fileManager == null) {
-            fileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
+        StandardJavaFileManager baseFileManager = workspaceFileManagers.get(wsKey);
+        if (baseFileManager == null) {
+            baseFileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
             List<Path> classpath = workspace != null ? workspaceIndex.collectClasspath(workspace) : List.of();
-            if (!classpath.isEmpty()) {
-                List<File> cpFiles = classpath.stream().map(Path::toFile).toList();
-                fileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
+            List<File> cpFiles = new ArrayList<>(classpath.stream().map(Path::toFile).toList());
+            // For JDK 8 projects with configuredJavaHome, append JDK 8 rt.jar / jce.jar / jsse.jar so
+            // removed/internal JDK 8 packages (e.g. javax.xml.bind, sun.misc) resolve cleanly in LSP analysis.
+            Path customHome = this.configuredJavaHome;
+            if (customHome != null) {
+                for (String relJar : List.of("jre/lib/rt.jar", "jre/lib/jce.jar", "jre/lib/jsse.jar", "lib/tools.jar")) {
+                    Path jar = customHome.resolve(relJar);
+                    if (Files.isRegularFile(jar)) {
+                        cpFiles.add(jar.toFile());
+                    }
+                }
+            }
+            if (!cpFiles.isEmpty()) {
+                baseFileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
             }
             List<Path> processorPath = workspace != null ? workspaceIndex.collectAnnotationProcessorPath(workspace) : List.of();
-            if (hasAnnotationProcessors(processorPath)) {
-                fileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH,
-                        processorPath.stream().map(Path::toFile).toList());
+            List<File> lombokJars = collectLombokProcessorJars(processorPath);
+            if (!lombokJars.isEmpty()) {
+                baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
             }
-            workspaceFileManagers.put(wsKey, fileManager);
+            workspaceFileManagers.put(wsKey, baseFileManager);
         }
+
+        // Configure SOURCE_PATH with all workspace source/test/generated roots so javac lazily loads
+        // only the referenced sibling classes instead of compiling the entire multi-module workspace.
+        if (workspace != null) {
+            List<Path> srcRoots = workspaceIndex.collectAllSourceRoots(workspace);
+            if (!srcRoots.isEmpty()) {
+                baseFileManager.setLocation(StandardLocation.SOURCE_PATH, srcRoots.stream().map(Path::toFile).toList());
+            }
+        }
+
+        JavaFileManager fileManager = new InMemorySourceFileManager(baseFileManager, openDocuments);
 
         List<JavaFileObject> compilationUnits = new ArrayList<>();
-        List<Path> sourceFiles = workspace != null
-                ? workspaceIndex.collectAllJavaSourceFiles(workspace)
-                : List.of(Path.of(targetUri));
-
-        boolean targetIncluded = false;
-        for (Path srcPath : sourceFiles) {
-            URI srcUri = normalizeUri(srcPath.toUri());
-            if (srcUri.equals(targetUri)) {
-                targetIncluded = true;
-            }
-            compilationUnits.add(toJavaFileObject(srcUri, srcPath));
-        }
-        if (!targetIncluded) {
+        if (extraSourceFiles == null) {
+            // Fast single-file compilation mode (with SOURCE_PATH lazy resolution for sibling files),
+            // plus directly referenced Lombok workspace files so javac runs Lombok APT on cross-file @Data entities.
             compilationUnits.add(toJavaFileObject(targetUri, Path.of(targetUri)));
+            if (workspace != null) {
+                for (Path lombokSrc : collectReferencedLombokSources(targetUri, workspace)) {
+                    URI srcUri = normalizeUri(lombokSrc.toUri());
+                    if (!srcUri.equals(targetUri)) {
+                        compilationUnits.add(toJavaFileObject(srcUri, lombokSrc));
+                    }
+                }
+            }
+        } else {
+            boolean targetIncluded = false;
+            for (Path srcPath : extraSourceFiles) {
+                URI srcUri = normalizeUri(srcPath.toUri());
+                if (srcUri.equals(targetUri)) {
+                    targetIncluded = true;
+                }
+                compilationUnits.add(toJavaFileObject(srcUri, srcPath));
+            }
+            if (!targetIncluded) {
+                compilationUnits.add(toJavaFileObject(targetUri, Path.of(targetUri)));
+            }
         }
 
+        // IDEA-aligned split:
+        // - Code-generating APTs (MyBatis-Flex, MapStruct, QueryDSL) emit real .java files into each module's
+        //   generatedSourceRoots (e.g. target/generated-sources/annotations) during `mvn compile` / Gradle build,
+        //   which are on SOURCE_PATH.
+        // - In-memory AST-injecting APTs (Lombok) run live inside LSP javac on the active file and any lazily
+        //   loaded sibling sources from SOURCE_PATH.
         List<Path> processorPath = workspace != null ? workspaceIndex.collectAnnotationProcessorPath(workspace) : List.of();
-        boolean hasProcessors = hasAnnotationProcessors(processorPath);
-        Path aptTempDir = null;
-        if (hasProcessors) {
-            fileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH,
-                    processorPath.stream().map(Path::toFile).toList());
-            aptTempDir = Files.createTempDirectory("kb-apt-out-");
-            fileManager.setLocation(StandardLocation.CLASS_OUTPUT, List.of(aptTempDir.toFile()));
-            fileManager.setLocation(StandardLocation.SOURCE_OUTPUT, List.of(aptTempDir.toFile()));
+        List<File> lombokJars = collectLombokProcessorJars(processorPath);
+        boolean hasLiveProcessors = !lombokJars.isEmpty();
+        if (hasLiveProcessors) {
+            baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
         }
 
         List<String> baseOptions = new ArrayList<>();
@@ -1028,7 +2123,7 @@ public class JavaCompilerEngine {
         }
 
         List<String> options = new ArrayList<>(baseOptions);
-        options.add(hasProcessors ? "-proc:full" : "-proc:none");
+        options.add(hasLiveProcessors ? "-proc:full" : "-proc:none");
 
         JavacTask task = (JavacTask) compiler.getTask(
                 null, fileManager, diagnostics, options, null, compilationUnits
@@ -1038,8 +2133,7 @@ public class JavaCompilerEngine {
             parsedUnits = task.parse();
             task.analyze();
         } catch (Throwable aptFailure) {
-            if (!hasProcessors) {
-                deleteAptTempDir(aptTempDir);
+            if (!hasLiveProcessors) {
                 throw aptFailure;
             }
             // Graceful fallback if a legacy annotation processor is incompatible with runtime JDK
@@ -1053,18 +2147,217 @@ public class JavaCompilerEngine {
             );
             parsedUnits = task.parse();
             task.analyze();
-        } finally {
-            deleteAptTempDir(aptTempDir);
         }
 
         return new AnalysisSession(
-                fileManager,
+                baseFileManager,
                 diagnostics,
                 parsedUnits,
                 Trees.instance(task),
                 task.getElements(),
                 task.getTypes()
         );
+    }
+
+    /**
+     * Resolves a symbol declared in a sibling workspace {@code .java} file that was lazily loaded via
+     * {@code SOURCE_PATH} (so {@code trees.getPath(el)} was {@code null}).
+     */
+    private Optional<Location> resolveWorkspaceSourceLocation(AnalysisSession session, Element element) {
+        try {
+            TypeElement topLevel = topLevelType(element);
+            if (topLevel == null) {
+                return Optional.empty();
+            }
+            String binaryName = session.elements.getBinaryName(topLevel).toString();
+            JavaFileObject srcFile = session.fileManager.getJavaFileForInput(
+                    StandardLocation.SOURCE_PATH, binaryName, JavaFileObject.Kind.SOURCE);
+            if (srcFile == null) {
+                return Optional.empty();
+            }
+            URI srcUri = normalizeUri(srcFile.toUri());
+            String content = readCurrentContent(srcUri);
+            if (content == null) {
+                return Optional.empty();
+            }
+
+            String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
+                    ? element.getEnclosingElement().getSimpleName().toString()
+                    : element.getSimpleName().toString();
+            String lombokFieldFallback = element instanceof ExecutableElement exec
+                    ? extractAccessorFieldName(exec.getSimpleName().toString())
+                    : null;
+
+            Range range = locateDeclarationInSingleSource(srcUri, content, element.getKind(), symbolName, lombokFieldFallback);
+            return Optional.of(new Location(srcUri.toString(), range));
+        } catch (Exception ignored) {
+            return Optional.empty();
+        }
+    }
+
+    private static Range locateDeclarationInSingleSource(
+            URI uri,
+            String source,
+            ElementKind kind,
+            String symbolName,
+            String lombokFieldFallback
+    ) {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            return new Range(new Position(0, 0), new Position(0, 0));
+        }
+        JavaFileObject fileObj = new SimpleJavaFileObject(uri, JavaFileObject.Kind.SOURCE) {
+            @Override
+            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                return source;
+            }
+        };
+        try {
+            JavacTask task = (JavacTask) compiler.getTask(null, null, d -> {}, List.of(), null, List.of(fileObj));
+            Trees trees = Trees.instance(task);
+            SourcePositions positions = trees.getSourcePositions();
+            final Range[] exactMatch = new Range[1];
+            final Range[] fieldFallbackMatch = new Range[1];
+            final Range[] classFallbackMatch = new Range[1];
+
+            for (CompilationUnitTree unit : task.parse()) {
+                LineMap lm = unit.getLineMap();
+                new TreeScanner<Void, Void>() {
+                    @Override
+                    public Void visitClass(ClassTree node, Void unused) {
+                        String n = node.getSimpleName().toString();
+                        if (symbolName.equals(n)) {
+                            Range r = findDeclNameRange(unit, node, positions, lm, source, n);
+                            if (kind == ElementKind.CLASS || kind == ElementKind.INTERFACE
+                                    || kind == ElementKind.ENUM || kind == ElementKind.RECORD
+                                    || kind == ElementKind.ANNOTATION_TYPE) {
+                                if (exactMatch[0] == null) exactMatch[0] = r;
+                            } else if (kind == ElementKind.CONSTRUCTOR && classFallbackMatch[0] == null) {
+                                classFallbackMatch[0] = r;
+                            }
+                        }
+                        return super.visitClass(node, unused);
+                    }
+
+                    @Override
+                    public Void visitMethod(MethodTree node, Void unused) {
+                        String n = node.getName().toString();
+                        boolean isCtor = "<init>".equals(n);
+                        if (isCtor && kind == ElementKind.CONSTRUCTOR && exactMatch[0] == null) {
+                            exactMatch[0] = findDeclNameRange(unit, node, positions, lm, source, symbolName);
+                        } else if (!isCtor && symbolName.equals(n) && kind == ElementKind.METHOD && exactMatch[0] == null) {
+                            exactMatch[0] = findDeclNameRange(unit, node, positions, lm, source, n);
+                        }
+                        return super.visitMethod(node, unused);
+                    }
+
+                    @Override
+                    public Void visitVariable(VariableTree node, Void unused) {
+                        String n = node.getName().toString();
+                        if (symbolName.equals(n)
+                                && (kind == ElementKind.FIELD || kind == ElementKind.ENUM_CONSTANT
+                                || kind == ElementKind.RECORD_COMPONENT)
+                                && exactMatch[0] == null) {
+                            exactMatch[0] = findDeclNameRange(unit, node, positions, lm, source, n);
+                        }
+                        if (lombokFieldFallback != null && lombokFieldFallback.equals(n)
+                                && fieldFallbackMatch[0] == null) {
+                            fieldFallbackMatch[0] = findDeclNameRange(unit, node, positions, lm, source, n);
+                        }
+                        return super.visitVariable(node, unused);
+                    }
+                }.scan(unit, null);
+            }
+            if (exactMatch[0] != null) return exactMatch[0];
+            if (fieldFallbackMatch[0] != null) return fieldFallbackMatch[0];
+            if (classFallbackMatch[0] != null) return classFallbackMatch[0];
+        } catch (Exception ignored) {
+        }
+        return new Range(new Position(0, 0), new Position(0, 0));
+    }
+
+    /**
+     * Wraps {@link StandardJavaFileManager} so {@code SOURCE_PATH} reads serve unsaved in-memory editor buffers
+     * from {@link #openDocuments} when present.
+     */
+    private static final class InMemorySourceFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
+        private final Map<URI, String> openDocuments;
+
+        InMemorySourceFileManager(StandardJavaFileManager fileManager, Map<URI, String> openDocuments) {
+            super(fileManager);
+            this.openDocuments = openDocuments;
+        }
+
+        @Override
+        public JavaFileObject getJavaFileForInput(Location location, String className, JavaFileObject.Kind kind)
+                throws IOException {
+            JavaFileObject jfo = super.getJavaFileForInput(location, className, kind);
+            return wrapIfInMemory(jfo, kind);
+        }
+
+        @Override
+        public Iterable<JavaFileObject> list(
+                Location location,
+                String packageName,
+                Set<JavaFileObject.Kind> kinds,
+                boolean recurse
+        ) throws IOException {
+            Iterable<JavaFileObject> base = super.list(location, packageName, kinds, recurse);
+            if (!kinds.contains(JavaFileObject.Kind.SOURCE) || openDocuments.isEmpty()) {
+                return base;
+            }
+            List<JavaFileObject> wrapped = new ArrayList<>();
+            for (JavaFileObject jfo : base) {
+                wrapped.add(wrapIfInMemory(jfo, jfo.getKind()));
+            }
+            return wrapped;
+        }
+
+        @Override
+        public String inferBinaryName(Location location, JavaFileObject file) {
+            return super.inferBinaryName(location, unwrap(file));
+        }
+
+        @Override
+        public boolean isSameFile(javax.tools.FileObject a, javax.tools.FileObject b) {
+            javax.tools.FileObject ua = a instanceof JavaFileObject ja ? unwrap(ja) : a;
+            javax.tools.FileObject ub = b instanceof JavaFileObject jb ? unwrap(jb) : b;
+            return super.isSameFile(ua, ub);
+        }
+
+        private JavaFileObject wrapIfInMemory(JavaFileObject jfo, JavaFileObject.Kind kind) {
+            if (jfo == null || kind != JavaFileObject.Kind.SOURCE) {
+                return jfo;
+            }
+            URI uri = normalizeUri(jfo.toUri());
+            String inMem = openDocuments.get(uri);
+            if (inMem == null) {
+                return jfo;
+            }
+            return new InMemoryJavaFileObject(jfo, inMem);
+        }
+
+        private static JavaFileObject unwrap(JavaFileObject jfo) {
+            return jfo instanceof InMemoryJavaFileObject mem ? mem.delegate() : jfo;
+        }
+
+        private static final class InMemoryJavaFileObject extends ForwardingJavaFileObject<JavaFileObject> {
+            private final String content;
+
+            InMemoryJavaFileObject(JavaFileObject delegate, String content) {
+                super(delegate);
+                this.content = content;
+            }
+
+            JavaFileObject delegate() {
+                return fileObject;
+            }
+
+            @Override
+            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                return content;
+            }
+        }
     }
 
     private Optional<Location> resolveLombokGeneratedFieldLocation(
@@ -1143,42 +2436,38 @@ public class JavaCompilerEngine {
         return null;
     }
 
-    private boolean hasAnnotationProcessors(List<Path> processorPath) {
+    private List<File> collectLombokProcessorJars(List<Path> processorPath) {
+        List<File> result = new ArrayList<>();
         for (Path p : processorPath) {
             if (!Files.isRegularFile(p) || !p.toString().endsWith(".jar")) {
                 continue;
             }
-            boolean has = jarHasProcessorCache.computeIfAbsent(p, jarPath -> {
+            boolean isLombok = jarIsLombokProcessorCache.computeIfAbsent(p, jarPath -> {
                 try (java.util.jar.JarFile jar = new java.util.jar.JarFile(jarPath.toFile())) {
-                    return jar.getJarEntry("META-INF/services/javax.annotation.processing.Processor") != null;
+                    var entry = jar.getJarEntry("META-INF/services/javax.annotation.processing.Processor");
+                    if (entry == null) {
+                        return false;
+                    }
+                    try (var is = jar.getInputStream(entry)) {
+                        String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                        return content.contains("lombok.");
+                    }
                 } catch (IOException e) {
                     return false;
                 }
             });
-            if (has) {
-                return true;
+            if (isLombok) {
+                result.add(p.toFile());
             }
         }
-        return false;
-    }
-
-    private static void deleteAptTempDir(Path dir) {
-        if (dir == null) {
-            return;
-        }
-        try (var stream = Files.walk(dir)) {
-            stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
-                }
-            });
-        } catch (IOException ignored) {
-        }
+        return result;
     }
 
     AnalysisSession openSession(URI fileUri) throws IOException {
         URI normalizedUri = normalizeUri(fileUri);
+        if (isVirtualUri(normalizedUri)) {
+            return getOrCreateVirtualSession(normalizedUri);
+        }
         WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
         return createSession(normalizedUri, workspace);
     }
@@ -1217,6 +2506,12 @@ public class JavaCompilerEngine {
     }
 
     private static CompilationUnitTree findUnit(Iterable<? extends CompilationUnitTree> units, URI normalizedUri) {
+        if (isVirtualUri(normalizedUri)) {
+            for (CompilationUnitTree unit : units) {
+                return unit;
+            }
+            return null;
+        }
         for (CompilationUnitTree unit : units) {
             if (normalizeUri(unit.getSourceFile().toUri()).equals(normalizedUri)) {
                 return unit;
@@ -1226,10 +2521,25 @@ public class JavaCompilerEngine {
     }
 
     private String readCurrentContent(URI normalizedUri) {
+        if (isVirtualUri(normalizedUri)) {
+            String virtual = virtualDocuments.get(normalizedUri);
+            if (virtual != null) {
+                return virtual;
+            }
+            try {
+                return jarSourceResolver.resolve(normalizedUri.toString()).getContent();
+            } catch (Exception e) {
+                return null;
+            }
+        }
         String inMem = openDocuments.get(normalizedUri);
         if (inMem != null) {
             return inMem;
         }
+        return readDiskContent(normalizedUri);
+    }
+
+    private static String readDiskContent(URI normalizedUri) {
         try {
             return Files.readString(Path.of(normalizedUri), StandardCharsets.UTF_8);
         } catch (IOException e) {
@@ -1237,12 +2547,21 @@ public class JavaCompilerEngine {
         }
     }
 
-    private static String formatElementSignature(Element element) {
+    List<String> resolveParameterNames(AnalysisSession session, ExecutableElement exec) {
+        return parameterNameReader.resolveParameterNames(session, jarSourceResolver, exec);
+    }
+
+    private String formatElementSignature(AnalysisSession session, Element element) {
         if (element instanceof ExecutableElement exec) {
-            String params = exec.getParameters().stream()
-                    .map(p -> simplifyTypeName(p.asType().toString()) + " " + p.getSimpleName())
-                    .reduce((a, b) -> a + ", " + b)
-                    .orElse("");
+            List<? extends VariableElement> rawParams = exec.getParameters();
+            List<String> paramNames = resolveParameterNames(session, exec);
+            StringBuilder params = new StringBuilder();
+            for (int i = 0; i < rawParams.size(); i++) {
+                if (i > 0) params.append(", ");
+                params.append(simplifyTypeName(rawParams.get(i).asType().toString()))
+                        .append(' ')
+                        .append(paramNames.get(i));
+            }
             String name = exec.getKind() == ElementKind.CONSTRUCTOR
                     ? exec.getEnclosingElement().getSimpleName().toString()
                     : exec.getSimpleName().toString();
@@ -1305,30 +2624,155 @@ public class JavaCompilerEngine {
         return index;
     }
 
-    private static List<ExecutableElement> collectOverloads(ExecutableElement target) {
-        if (!(target.getEnclosingElement() instanceof TypeElement owner)) {
-            return List.of(target);
+    private static TypeElement findEnclosingTypeElement(Trees trees, TreePath path) {
+        TreePath cur = path;
+        while (cur != null) {
+            if (cur.getLeaf() instanceof ClassTree) {
+                Element el = trees.getElement(cur);
+                if (el instanceof TypeElement te) {
+                    return te;
+                }
+            }
+            cur = cur.getParentPath();
         }
+        return null;
+    }
+
+    private static TypeElement resolveNewClassTypeElement(
+            AnalysisSession session,
+            TreePath callPath,
+            NewClassTree nc,
+            Element callElement
+    ) {
+        if (callElement instanceof ExecutableElement exec && exec.getEnclosingElement() instanceof TypeElement te) {
+            return te;
+        }
+        if (callElement instanceof TypeElement te) {
+            return te;
+        }
+        TreePath idPath = new TreePath(callPath, nc.getIdentifier());
+        Element idEl = session.trees.getElement(idPath);
+        if (idEl instanceof TypeElement te) {
+            return te;
+        }
+        TypeMirror idType = session.trees.getTypeMirror(idPath);
+        if (idType instanceof DeclaredType dt && dt.asElement() instanceof TypeElement te) {
+            return te;
+        }
+        TypeMirror ncType = session.trees.getTypeMirror(callPath);
+        if (ncType instanceof DeclaredType dt && dt.asElement() instanceof TypeElement te) {
+            return te;
+        }
+        return null;
+    }
+
+    private static List<ExecutableElement> resolveUnattributedMethodOverloads(
+            AnalysisSession session,
+            TreePath callPath,
+            MethodInvocationTree mi,
+            TypeElement enclosingClass
+    ) {
+        ExpressionTree select = mi.getMethodSelect();
+        if (select instanceof MemberSelectTree ms) {
+            String methodName = ms.getIdentifier().toString();
+            TreePath msPath = new TreePath(callPath, ms);
+            TreePath receiverPath = new TreePath(msPath, ms.getExpression());
+            Element recEl = session.trees.getElement(receiverPath);
+            boolean staticOnly = recEl instanceof TypeElement;
+            TypeElement owner = null;
+            if (recEl instanceof TypeElement te) {
+                owner = te;
+            } else {
+                TypeMirror recType = session.trees.getTypeMirror(receiverPath);
+                if (recType instanceof DeclaredType dt && dt.asElement() instanceof TypeElement te) {
+                    owner = te;
+                }
+            }
+            if (owner == null) {
+                return List.of();
+            }
+            boolean sameClass = enclosingClass != null && enclosingClass.equals(owner);
+            return collectMethodOverloads(session.elements, owner, methodName, sameClass, staticOnly);
+        }
+        if (select instanceof IdentifierTree id && enclosingClass != null) {
+            return collectMethodOverloads(session.elements, enclosingClass,
+                    id.getName().toString(), true, false);
+        }
+        return List.of();
+    }
+
+    private static List<ExecutableElement> collectMethodOverloads(
+            Elements elements,
+            TypeElement owner,
+            String methodName,
+            boolean includePrivate,
+            boolean staticOnly
+    ) {
         List<ExecutableElement> result = new ArrayList<>();
-        for (Element enclosed : owner.getEnclosedElements()) {
-            if (enclosed instanceof ExecutableElement exec
-                    && exec.getSimpleName().equals(target.getSimpleName())) {
+        Set<String> seen = new java.util.HashSet<>();
+        Iterable<? extends Element> members = elements != null ? elements.getAllMembers(owner) : owner.getEnclosedElements();
+        for (Element member : members) {
+            if (!(member instanceof ExecutableElement exec) || exec.getKind() != ElementKind.METHOD) {
+                continue;
+            }
+            if (!methodName.equals(exec.getSimpleName().toString())) {
+                continue;
+            }
+            if (!includePrivate && exec.getModifiers().contains(Modifier.PRIVATE)) {
+                continue;
+            }
+            if (staticOnly && !exec.getModifiers().contains(Modifier.STATIC)) {
+                continue;
+            }
+            String key = signatureDedupKey(exec);
+            if (seen.add(key)) {
                 result.add(exec);
             }
         }
-        return result.isEmpty() ? List.of(target) : result;
+        result.sort(java.util.Comparator.comparingInt(e -> e.getParameters().size()));
+        return result;
     }
 
-    private static SignatureInformation toSignatureInformation(ExecutableElement exec) {
+    private static List<ExecutableElement> collectConstructorOverloads(TypeElement owner, boolean includePrivate) {
+        List<ExecutableElement> result = new ArrayList<>();
+        Set<String> seen = new java.util.HashSet<>();
+        for (Element enclosed : owner.getEnclosedElements()) {
+            if (!(enclosed instanceof ExecutableElement exec) || exec.getKind() != ElementKind.CONSTRUCTOR) {
+                continue;
+            }
+            if (!includePrivate && exec.getModifiers().contains(Modifier.PRIVATE)) {
+                continue;
+            }
+            String key = signatureDedupKey(exec);
+            if (seen.add(key)) {
+                result.add(exec);
+            }
+        }
+        result.sort(java.util.Comparator.comparingInt(e -> e.getParameters().size()));
+        return result;
+    }
+
+    private static String signatureDedupKey(ExecutableElement exec) {
+        StringBuilder sb = new StringBuilder(exec.getSimpleName().toString()).append('(');
+        List<? extends VariableElement> params = exec.getParameters();
+        for (int i = 0; i < params.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(simplifyTypeName(params.get(i).asType().toString()));
+        }
+        return sb.append(')').toString();
+    }
+
+    private SignatureInformation toSignatureInformation(AnalysisSession session, ExecutableElement exec) {
         List<ParameterInformation> paramInfos = new ArrayList<>();
         StringBuilder paramsLabel = new StringBuilder();
         List<? extends VariableElement> params = exec.getParameters();
+        List<String> paramNames = resolveParameterNames(session, exec);
         for (int i = 0; i < params.size(); i++) {
             if (i > 0) {
                 paramsLabel.append(", ");
             }
             VariableElement p = params.get(i);
-            String pLabel = simplifyTypeName(p.asType().toString()) + " " + p.getSimpleName();
+            String pLabel = simplifyTypeName(p.asType().toString()) + " " + paramNames.get(i);
             paramsLabel.append(pLabel);
             paramInfos.add(new ParameterInformation(pLabel));
         }
@@ -1372,14 +2816,16 @@ public class JavaCompilerEngine {
             item.setFilterText(entry.simpleName());
             item.setSortText(String.format("00_%02d_%s", rank++, entry.simpleName()));
 
+            boolean conflict = hasSimpleNameConflict(entry.simpleName(), entry.fqn(), existingImports);
+            String insertBase = conflict ? entry.fqn() : entry.simpleName();
             if ("java.lang.SuppressWarnings".equals(entry.fqn())) {
-                item.setInsertText("SuppressWarnings(\"$1\")");
+                item.setInsertText(insertBase + "(\"$1\")");
                 item.setInsertTextFormat(InsertTextFormat.Snippet);
             } else {
-                item.setInsertText(entry.simpleName());
+                item.setInsertText(insertBase);
             }
 
-            if (needsImport(entry.packageName(), entry.fqn(), currentPkg, existingImports)) {
+            if (!conflict && needsImport(entry.packageName(), entry.fqn(), currentPkg, existingImports)) {
                 TextEdit importEdit = createImportEdit(sourceText, entry.fqn());
                 if (importEdit != null) {
                     item.setAdditionalTextEdits(List.of(importEdit));
@@ -1425,12 +2871,10 @@ public class JavaCompilerEngine {
         lines[lineIdx] = receiverPart + suffix;
         String patchedSource = String.join("\n", lines);
 
-        String previous = openDocuments.get(normalizedUri);
-        openDocuments.put(normalizedUri, patchedSource);
         try {
             Path targetPath = Path.of(normalizedUri);
             WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
-            try (AnalysisSession session = createSession(normalizedUri, workspace)) {
+            try (AnalysisSession session = createSessionWithOverride(normalizedUri, patchedSource, workspace)) {
                 if (session == null) {
                     return List.of();
                 }
@@ -1463,26 +2907,21 @@ public class JavaCompilerEngine {
                     return List.of();
                 }
 
-                return buildMemberCompletions(session.elements, typeElement, staticOnly, prefix);
+                return buildMemberCompletions(session, typeElement, staticOnly, prefix);
             }
         } catch (Exception e) {
             System.err.println("[kb-java-server] completeMembers failed: " + e.getMessage());
             return List.of();
-        } finally {
-            if (previous != null) {
-                openDocuments.put(normalizedUri, previous);
-            } else {
-                openDocuments.remove(normalizedUri);
-            }
         }
     }
 
-    private static List<CompletionItem> buildMemberCompletions(
-            Elements elements,
+    private List<CompletionItem> buildMemberCompletions(
+            AnalysisSession session,
             TypeElement owner,
             boolean staticOnly,
             String prefix
     ) {
+        Elements elements = session.elements;
         String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
         List<CompletionItem> items = new ArrayList<>();
         Set<String> seen = new java.util.HashSet<>();
@@ -1503,10 +2942,16 @@ public class JavaCompilerEngine {
             }
 
             if (member instanceof ExecutableElement exec) {
-                String params = exec.getParameters().stream()
-                        .map(p -> simplifyTypeName(p.asType().toString()) + " " + p.getSimpleName())
-                        .reduce((a, b) -> a + ", " + b)
-                        .orElse("");
+                List<? extends VariableElement> rawParams = exec.getParameters();
+                List<String> paramNames = resolveParameterNames(session, exec);
+                StringBuilder paramsSb = new StringBuilder();
+                for (int i = 0; i < rawParams.size(); i++) {
+                    if (i > 0) paramsSb.append(", ");
+                    paramsSb.append(simplifyTypeName(rawParams.get(i).asType().toString()))
+                            .append(' ')
+                            .append(paramNames.get(i));
+                }
+                String params = paramsSb.toString();
                 String key = name + "(" + params + ")";
                 if (!seen.add(key)) {
                     continue;
@@ -1520,6 +2965,8 @@ public class JavaCompilerEngine {
                 } else {
                     item.setInsertText(name + "($1)");
                     item.setInsertTextFormat(InsertTextFormat.Snippet);
+                    item.setCommand(new org.eclipse.lsp4j.Command(
+                            "Trigger Parameter Hints", "editor.action.triggerParameterHints"));
                 }
                 items.add(item);
             } else if (member instanceof VariableElement field) {
@@ -1538,17 +2985,24 @@ public class JavaCompilerEngine {
         return items;
     }
 
-    private List<CompletionItem> completeInScope(URI normalizedUri, Position position, String prefix) {
+    private List<CompletionItem> completeInScope(URI normalizedUri, Position position, String prefix, boolean isAfterNew) {
         String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
         List<CompletionItem> items = new ArrayList<>();
         Set<String> seen = new java.util.HashSet<>();
 
-        Path targetPath = Path.of(normalizedUri);
-        WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
-        try (AnalysisSession session = createSession(normalizedUri, workspace)) {
-            if (session != null) {
-                CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
-                if (targetUnit != null) {
+        // Fast single-file parse (<2ms, no compileLock) for local variables, methods, and classes in current file
+        String sourceTextForParse = readCurrentContent(normalizedUri);
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler != null && sourceTextForParse != null) {
+            try {
+                JavaFileObject fileObj = new SimpleJavaFileObject(normalizedUri, JavaFileObject.Kind.SOURCE) {
+                    @Override
+                    public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                        return sourceTextForParse;
+                    }
+                };
+                JavacTask task = (JavacTask) compiler.getTask(null, null, d -> {}, List.of(), null, List.of(fileObj));
+                for (CompilationUnitTree targetUnit : task.parse()) {
                     new TreePathScanner<Void, Void>() {
                         @Override
                         public Void visitVariable(VariableTree node, Void unused) {
@@ -1580,14 +3034,20 @@ public class JavaCompilerEngine {
                             if (!n.isEmpty() && !n.contains("<") && matchesPrefix(n, lowerPrefix) && seen.add("C:" + n)) {
                                 CompletionItem item = new CompletionItem(n);
                                 item.setKind(CompletionItemKind.Class);
+                                if (isAfterNew) {
+                                    item.setInsertText(n + "($1)");
+                                    item.setInsertTextFormat(InsertTextFormat.Snippet);
+                                    item.setCommand(new org.eclipse.lsp4j.Command(
+                                            "Trigger Parameter Hints", "editor.action.triggerParameterHints"));
+                                }
                                 items.add(item);
                             }
                             return super.visitClass(node, unused);
                         }
                     }.scan(targetUnit, null);
                 }
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
         }
 
         for (String kw : JAVA_KEYWORDS) {
@@ -1610,9 +3070,18 @@ public class JavaCompilerEngine {
                 CompletionItem item = new CompletionItem(entry.simpleName());
                 item.setKind(CompletionItemKind.Class);
                 item.setDetail(entry.fqn());
-                item.setInsertText(entry.simpleName());
+                boolean conflict = hasSimpleNameConflict(entry.simpleName(), entry.fqn(), existingImports);
+                String insertBase = conflict ? entry.fqn() : entry.simpleName();
+                if (isAfterNew) {
+                    item.setInsertText(insertBase + "($1)");
+                    item.setInsertTextFormat(InsertTextFormat.Snippet);
+                    item.setCommand(new org.eclipse.lsp4j.Command(
+                            "Trigger Parameter Hints", "editor.action.triggerParameterHints"));
+                } else {
+                    item.setInsertText(insertBase);
+                }
                 item.setFilterText(entry.simpleName());
-                if (needsImport(entry.packageName(), entry.fqn(), currentPkg, existingImports)) {
+                if (!conflict && needsImport(entry.packageName(), entry.fqn(), currentPkg, existingImports)) {
                     TextEdit importEdit = createImportEdit(sourceText, entry.fqn());
                     if (importEdit != null) {
                         item.setAdditionalTextEdits(List.of(importEdit));
@@ -1630,30 +3099,7 @@ public class JavaCompilerEngine {
         if (source == null) {
             return List.of();
         }
-        List<TextEdit> fullEdits = JavaCodeFormatter.format(source, options);
-        if (fullEdits.isEmpty() || range == null) {
-            return fullEdits;
-        }
-        String formatted = fullEdits.get(0).getNewText();
-        String[] origLines = source.replace("\r\n", "\n").split("\n", -1);
-        String[] fmtLines = formatted.split("\n", -1);
-        int startLine = Math.max(0, range.getStart().getLine());
-        int endLine = Math.min(Math.min(origLines.length - 1, fmtLines.length - 1), range.getEnd().getLine());
-        if (startLine > endLine) {
-            return List.of();
-        }
-        StringBuilder replacement = new StringBuilder();
-        for (int i = startLine; i <= endLine; i++) {
-            if (i > startLine) {
-                replacement.append("\n");
-            }
-            replacement.append(fmtLines[i]);
-        }
-        Range editRange = new Range(
-                new Position(startLine, 0),
-                new Position(endLine, origLines[endLine].length())
-        );
-        return List.of(new TextEdit(editRange, replacement.toString()));
+        return JavaCodeFormatter.rangeFormat(source, range, options);
     }
 
     private static boolean matchesPrefix(String candidate, String lowerPrefix) {
@@ -1736,7 +3182,7 @@ public class JavaCompilerEngine {
         if (path == null) {
             return null;
         }
-        return resolveElement(session.trees, path);
+        return resolveElement(session.trees, session.elements, path);
     }
 
     private static Range findMemberIdentifierRange(
@@ -1880,6 +3326,25 @@ public class JavaCompilerEngine {
         return set;
     }
 
+    static boolean hasSimpleNameConflict(String simpleName, String fqn, Set<String> existingImports) {
+        if (simpleName == null || simpleName.isEmpty() || existingImports == null || existingImports.isEmpty()) {
+            return false;
+        }
+        String suffix = "." + simpleName;
+        for (String imp : existingImports) {
+            if (imp.startsWith("static ")) {
+                continue;
+            }
+            if (imp.equals(fqn)) {
+                return false;
+            }
+            if (imp.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean needsImport(String pkg, String fqn, String currentPkg, Set<String> existingImports) {
         if (pkg == null || pkg.isEmpty() || "java.lang".equals(pkg) || pkg.equals(currentPkg)) {
             return false;
@@ -1916,6 +3381,58 @@ public class JavaCompilerEngine {
         }
         Position pos = new Position(insertLine, 0);
         return new TextEdit(new Range(pos, pos), prefix + "import " + fqn + ";\n");
+    }
+
+    private static Range computeDiagnosticRange(
+            Diagnostic<? extends JavaFileObject> diag,
+            CompilationUnitTree unit,
+            String sourceText
+    ) {
+        if (unit != null && unit.getLineMap() != null) {
+            long startPos = diag.getStartPosition();
+            long endPos = diag.getEndPosition();
+            if (startPos >= 0 && endPos > startPos) {
+                LineMap lm = unit.getLineMap();
+                Position s = new Position(
+                        (int) Math.max(0, lm.getLineNumber(startPos) - 1),
+                        (int) Math.max(0, lm.getColumnNumber(startPos) - 1)
+                );
+                Position e = new Position(
+                        (int) Math.max(0, lm.getLineNumber(endPos) - 1),
+                        (int) Math.max(0, lm.getColumnNumber(endPos) - 1)
+                );
+                if (e.getLine() > s.getLine() || e.getCharacter() > s.getCharacter()) {
+                    return new Range(s, e);
+                }
+            }
+        }
+        int line = (int) Math.max(0, diag.getLineNumber() - 1);
+        int col = (int) Math.max(0, diag.getColumnNumber() - 1);
+        int endCol = col + 1;
+        if (sourceText != null) {
+            String[] lines = sourceText.split("\n", -1);
+            if (line < lines.length) {
+                String lineText = lines[line];
+                if (col < lineText.length()) {
+                    // For member-access errors like `obj.setFoo(...)`, javac often points at `.`;
+                    // advance onto the identifier so the full method/field name gets underlined.
+                    if (lineText.charAt(col) == '.' && col + 1 < lineText.length()
+                            && Character.isJavaIdentifierStart(lineText.charAt(col + 1))) {
+                        col++;
+                    }
+                    int idx = col;
+                    while (idx < lineText.length() && Character.isJavaIdentifierPart(lineText.charAt(idx))) {
+                        idx++;
+                    }
+                    if (idx > col) {
+                        endCol = idx;
+                    } else {
+                        endCol = Math.min(lineText.length(), col + 1);
+                    }
+                }
+            }
+        }
+        return new Range(new Position(line, col), new Position(line, Math.max(col + 1, endCol)));
     }
 
     private static DiagnosticSeverity mapSeverity(Diagnostic.Kind kind) {

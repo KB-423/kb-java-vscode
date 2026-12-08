@@ -61,6 +61,41 @@ public class WorkspaceIndex {
         return Optional.ofNullable(best);
     }
 
+    public List<Path> collectAllSourceRoots(WorkspaceContext context) {
+        Set<Path> roots = new LinkedHashSet<>();
+        if (context == null) {
+            return List.of();
+        }
+        for (ModuleInfo module : context.getModules()) {
+            addExistingDirs(module.getSourceRoots(), roots);
+            addExistingDirs(module.getTestSourceRoots(), roots);
+            if (module.getGeneratedSourceRoots() != null && !module.getGeneratedSourceRoots().isEmpty()) {
+                addExistingDirs(module.getGeneratedSourceRoots(), roots);
+            } else if (module.getRootDir() != null) {
+                Path root = Path.of(module.getRootDir());
+                addExistingDirs(List.of(
+                        root.resolve("target/generated-sources/annotations").toString(),
+                        root.resolve("target/generated-test-sources/test-annotations").toString(),
+                        root.resolve("build/generated/sources/annotationProcessor/java/main").toString(),
+                        root.resolve("build/generated/sources/annotationProcessor/java/test").toString()
+                ), roots);
+            }
+        }
+        return new ArrayList<>(roots);
+    }
+
+    private static void addExistingDirs(List<String> rawDirs, Set<Path> out) {
+        if (rawDirs == null) {
+            return;
+        }
+        for (String d : rawDirs) {
+            Path p = Path.of(d).toAbsolutePath().normalize();
+            if (Files.isDirectory(p)) {
+                out.add(p);
+            }
+        }
+    }
+
     public List<Path> collectAllJavaSourceFiles(WorkspaceContext context) {
         Set<Path> files = new LinkedHashSet<>();
         if (context == null) {
@@ -69,6 +104,17 @@ public class WorkspaceIndex {
         for (ModuleInfo module : context.getModules()) {
             collectFromRoots(module.getSourceRoots(), files);
             collectFromRoots(module.getTestSourceRoots(), files);
+            if (module.getGeneratedSourceRoots() != null && !module.getGeneratedSourceRoots().isEmpty()) {
+                collectFromRoots(module.getGeneratedSourceRoots(), files);
+            } else if (module.getRootDir() != null) {
+                Path root = Path.of(module.getRootDir());
+                collectFromRoots(List.of(
+                        root.resolve("target/generated-sources/annotations").toString(),
+                        root.resolve("target/generated-test-sources/test-annotations").toString(),
+                        root.resolve("build/generated/sources/annotationProcessor/java/main").toString(),
+                        root.resolve("build/generated/sources/annotationProcessor/java/test").toString()
+                ), files);
+            }
         }
         return new ArrayList<>(files);
     }

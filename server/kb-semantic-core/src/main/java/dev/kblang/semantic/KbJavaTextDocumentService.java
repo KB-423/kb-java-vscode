@@ -56,6 +56,7 @@ import org.eclipse.lsp4j.TypeHierarchyPrepareParams;
 import org.eclipse.lsp4j.TypeHierarchySubtypesParams;
 import org.eclipse.lsp4j.TypeHierarchySupertypesParams;
 import org.eclipse.lsp4j.WorkspaceEdit;
+import org.eclipse.lsp4j.jsonrpc.CompletableFutures;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.lsp4j.jsonrpc.messages.Either3;
 import org.eclipse.lsp4j.services.LanguageClient;
@@ -67,10 +68,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 public class KbJavaTextDocumentService implements TextDocumentService {
     private static final long DIAGNOSTIC_DEBOUNCE_MS = 180;
@@ -83,7 +87,40 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService interactiveExecutor = createPool("kb-java-interactive",
+            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
+    private final ExecutorService backgroundExecutor = createPool("kb-java-background",
+            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
     private volatile LanguageClient client;
+
+    private static ExecutorService createPool(String prefix, int threads) {
+        AtomicInteger seq = new AtomicInteger(1);
+        return Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, prefix + "-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    public void shutdown() {
+        diagScheduler.shutdownNow();
+        interactiveExecutor.shutdownNow();
+        backgroundExecutor.shutdownNow();
+    }
+
+    private <T> CompletableFuture<T> runInteractive(Supplier<T> action) {
+        return CompletableFutures.computeAsync(interactiveExecutor, cancelChecker -> {
+            cancelChecker.checkCanceled();
+            return action.get();
+        });
+    }
+
+    private <T> CompletableFuture<T> runBackground(Supplier<T> action) {
+        return CompletableFutures.computeAsync(backgroundExecutor, cancelChecker -> {
+            cancelChecker.checkCanceled();
+            return action.get();
+        });
+    }
 
     public KbJavaTextDocumentService(JavaCompilerEngine compilerEngine) {
         this.compilerEngine = compilerEngine;
@@ -93,9 +130,21 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         this.client = client;
     }
 
+    private static boolean isVirtualUri(String rawUri) {
+        return rawUri != null && rawUri.startsWith(JarSourceResolver.SCHEME + ":");
+    }
+
+    private static boolean isSupportedUri(String rawUri) {
+        return rawUri != null && (rawUri.startsWith("file:") || isVirtualUri(rawUri));
+    }
+
     @Override
     public void didOpen(DidOpenTextDocumentParams params) {
         String rawUri = params.getTextDocument().getUri();
+        if (isVirtualUri(rawUri)) {
+            compilerEngine.openVirtualDocument(URI.create(rawUri), params.getTextDocument().getText());
+            return;
+        }
         if (!rawUri.startsWith("file:")) {
             return;
         }
@@ -119,6 +168,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     @Override
     public void didClose(DidCloseTextDocumentParams params) {
         String rawUri = params.getTextDocument().getUri();
+        if (isVirtualUri(rawUri)) {
+            compilerEngine.closeVirtualDocument(URI.create(rawUri));
+            return;
+        }
         if (!rawUri.startsWith("file:")) {
             return;
         }
@@ -144,9 +197,9 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> definition(
             DefinitionParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isSupportedUri(rawUri)) {
                 return Either.forLeft(List.of());
             }
             return Either.forLeft(compilerEngine.goToDefinition(URI.create(rawUri), params.getPosition()));
@@ -155,7 +208,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends Location>> references(ReferenceParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return List.of();
@@ -169,7 +222,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> implementation(
             ImplementationParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return Either.forLeft(List.of());
@@ -182,7 +235,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either3<Range, PrepareRenameResult, PrepareRenameDefaultBehavior>> prepareRename(
             PrepareRenameParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return null;
@@ -194,7 +247,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<WorkspaceEdit> rename(RenameParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return new WorkspaceEdit();
@@ -205,9 +258,9 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<Hover> hover(HoverParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isSupportedUri(rawUri)) {
                 return null;
             }
             return compilerEngine.hover(URI.create(rawUri), params.getPosition());
@@ -216,7 +269,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<SignatureHelp> signatureHelp(SignatureHelpParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return new SignatureHelp(List.of(), 0, 0);
@@ -227,7 +280,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<Either<List<CompletionItem>, CompletionList>> completion(CompletionParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return Either.forLeft(List.of());
@@ -240,9 +293,9 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>> documentSymbol(
             DocumentSymbolParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isSupportedUri(rawUri)) {
                 return List.of();
             }
             return compilerEngine.documentSymbols(URI.create(rawUri));
@@ -251,7 +304,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends TextEdit>> formatting(DocumentFormattingParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return List.of();
@@ -262,7 +315,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends TextEdit>> rangeFormatting(DocumentRangeFormattingParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return List.of();
@@ -273,9 +326,9 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<SemanticTokens> semanticTokensFull(SemanticTokensParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isSupportedUri(rawUri)) {
                 return new SemanticTokens(List.of());
             }
             return compilerEngine.semanticTokensFull(URI.create(rawUri));
@@ -284,7 +337,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<InlayHint>> inlayHint(InlayHintParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return List.of();
@@ -295,32 +348,32 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<Either<Command, CodeAction>>> codeAction(CodeActionParams params) {
-        return CompletableFuture.supplyAsync(() -> CodeActionProvider.provide(compilerEngine, params));
+        return runInteractive(() -> CodeActionProvider.provide(compilerEngine, params));
     }
 
     @Override
     public CompletableFuture<List<? extends DocumentHighlight>> documentHighlight(DocumentHighlightParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) return List.of();
+            if (!isSupportedUri(rawUri)) return List.of();
             return JavaIdeaFeatures.documentHighlight(compilerEngine, URI.create(rawUri), params.getPosition());
         });
     }
 
     @Override
     public CompletableFuture<List<SelectionRange>> selectionRange(SelectionRangeParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) return List.of();
+            if (!isSupportedUri(rawUri)) return List.of();
             return JavaIdeaFeatures.selectionRange(compilerEngine, URI.create(rawUri), params.getPositions());
         });
     }
 
     @Override
     public CompletableFuture<List<FoldingRange>> foldingRange(FoldingRangeRequestParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) return List.of();
+            if (!isSupportedUri(rawUri)) return List.of();
             return JavaIdeaFeatures.foldingRange(compilerEngine, URI.create(rawUri));
         });
     }
@@ -329,16 +382,16 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> typeDefinition(
             TypeDefinitionParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) return Either.forLeft(List.of());
+            if (!isSupportedUri(rawUri)) return Either.forLeft(List.of());
             return Either.forLeft(JavaIdeaFeatures.typeDefinition(compilerEngine, URI.create(rawUri), params.getPosition()));
         });
     }
 
     @Override
     public CompletableFuture<List<CallHierarchyItem>> prepareCallHierarchy(CallHierarchyPrepareParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return JavaIdeaFeatures.prepareCallHierarchy(compilerEngine, URI.create(rawUri), params.getPosition());
@@ -349,19 +402,19 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<CallHierarchyIncomingCall>> callHierarchyIncomingCalls(
             CallHierarchyIncomingCallsParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> JavaIdeaFeatures.incomingCalls(compilerEngine, params.getItem()));
+        return runBackground(() -> JavaIdeaFeatures.incomingCalls(compilerEngine, params.getItem()));
     }
 
     @Override
     public CompletableFuture<List<CallHierarchyOutgoingCall>> callHierarchyOutgoingCalls(
             CallHierarchyOutgoingCallsParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> JavaIdeaFeatures.outgoingCalls(compilerEngine, params.getItem()));
+        return runBackground(() -> JavaIdeaFeatures.outgoingCalls(compilerEngine, params.getItem()));
     }
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> prepareTypeHierarchy(TypeHierarchyPrepareParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return JavaIdeaFeatures.prepareTypeHierarchy(compilerEngine, URI.create(rawUri), params.getPosition());
@@ -370,17 +423,17 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySupertypes(TypeHierarchySupertypesParams params) {
-        return CompletableFuture.supplyAsync(() -> JavaIdeaFeatures.supertypes(compilerEngine, params.getItem()));
+        return runBackground(() -> JavaIdeaFeatures.supertypes(compilerEngine, params.getItem()));
     }
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySubtypes(TypeHierarchySubtypesParams params) {
-        return CompletableFuture.supplyAsync(() -> JavaIdeaFeatures.subtypes(compilerEngine, params.getItem()));
+        return runBackground(() -> JavaIdeaFeatures.subtypes(compilerEngine, params.getItem()));
     }
 
     @Override
     public CompletableFuture<List<? extends CodeLens>> codeLens(CodeLensParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return JavaIdeaFeatures.codeLens(compilerEngine, URI.create(rawUri));
@@ -390,6 +443,21 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public void recheckOpenDocuments() {
         for (URI uri : openUris) {
             publishDiagnosticsNow(uri);
+        }
+        LanguageClient c = this.client;
+        if (c != null) {
+            try {
+                c.refreshSemanticTokens().exceptionally(ex -> null);
+            } catch (Exception ignored) {
+            }
+            try {
+                c.refreshInlayHints().exceptionally(ex -> null);
+            } catch (Exception ignored) {
+            }
+            try {
+                c.refreshCodeLenses().exceptionally(ex -> null);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -404,7 +472,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     }
 
     private void publishDiagnosticsNow(URI uri) {
-        CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri));
+        CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri), backgroundExecutor);
     }
 
     private void publishDiagnosticsSync(URI uri) {

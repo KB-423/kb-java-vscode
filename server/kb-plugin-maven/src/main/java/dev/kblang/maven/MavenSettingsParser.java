@@ -109,6 +109,7 @@ final class MavenSettingsParser {
             }
         } catch (Exception e) {
             System.err.println("[kb-maven-server] Warning: failed to parse settings.xml (" + settingsFile + "): " + e.getMessage());
+            e.printStackTrace(System.err);
         }
         return result;
     }

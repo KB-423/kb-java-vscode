@@ -25,6 +25,7 @@ export interface ModuleInfo {
   testSourceRoots: string[];
   resourceRoots: string[];
   classpath: string[];
+  runtimeClasspath?: string[];
   sourceJars: string[];
   tasks?: BuildTaskInfo[];
   dependencies?: DependencyInfo[];

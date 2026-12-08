@@ -495,9 +495,12 @@ public final class JavaIdeaFeatures {
                             && exec.getModifiers().contains(Modifier.STATIC)
                             && exec.getEnclosingElement() instanceof TypeElement owner) {
                         Range r = JavaCompilerEngine.toRangePublic(unit, node, session.positions(), lm);
-                        Command cmd = new Command("$(play) Run", "kb.java.runMain",
+                        Command runCmd = new Command("$(play) Run", "kb.java.runMain",
                                 List.of(normalized.toString(), owner.getQualifiedName().toString()));
-                        lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), cmd, null));
+                        Command debugCmd = new Command("$(debug-alt) Debug", "kb.java.debugMain",
+                                List.of(normalized.toString(), owner.getQualifiedName().toString()));
+                        lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
+                        lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
                     }
                     return super.visitMethod(node, unused);
                 }

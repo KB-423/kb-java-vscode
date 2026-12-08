@@ -139,6 +139,10 @@ export interface KbJavaExtensionApi {
    - 方向：`kb-java` -> `kb-java-server`（由 `kb-jar://` `TextDocumentContentProvider` 触发）
    - 参数：`{ "uri": "kb-jar://..." }`
    - 返回：`{ "content": "string", "decompiled": boolean, "sourceOrigin": "sources-jar | src-zip | vineflower" }`
+4. **Request `kb/startDebugSession`**
+   - 方向：`kb-java` -> `kb-java-server`
+   - 返回：`number`（每次调试会话独占的 `127.0.0.1` 临时端口）
+   - 后续：VS Code 通过 `DebugAdapterServer` 连接该端口，使用标准 DAP 完成 `launch`、`setBreakpoints`、`configurationDone` 与 `stopped` 事件；调试器类型同时支持 `java` 与 `kb-java`
 
 ---
 

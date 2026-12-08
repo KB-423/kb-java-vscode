@@ -1,5 +1,8 @@
+import * as cp from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as net from 'net';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
@@ -8,13 +11,25 @@ import {
   ServerOptions,
   StreamInfo,
 } from 'vscode-languageclient/node';
-import { KbJavaExtensionApi, WorkspaceContext } from './api';
+import { KbJavaExtensionApi, ModuleInfo, WorkspaceContext } from './api';
 
 interface ResolveJarEntryResult {
   content: string;
   decompiled: boolean;
   sourceOrigin: string;
 }
+
+interface CompileWorkspaceResult {
+  success: boolean;
+  needsFullBuild: boolean;
+  compiledFiles: number;
+  copiedResources: number;
+  durationMs: number;
+  errors: string[];
+}
+
+const JAVA_DEBUG_TYPE = 'java';
+const JAVA_DEBUG_TYPES = [JAVA_DEBUG_TYPE, 'kb-java'] as const;
 
 let client: LanguageClient | undefined;
 let clientReady = false;
@@ -42,6 +57,69 @@ function updateStatusBar(): void {
     count > 0
       ? `Active workspaces: ${count}, modules: ${moduleCount}`
       : 'KB Java Language Server is ready (waiting for Gradle/Maven context)';
+}
+
+function shouldDelegateToGradle(ws: WorkspaceContext | undefined, explicitRunUsing: unknown): boolean {
+  if (!ws || ws.buildTool !== 'gradle') {
+    return false;
+  }
+  const explicit = typeof explicitRunUsing === 'string' ? explicitRunUsing.trim().toLowerCase() : '';
+  if (explicit === 'ide') {
+    return false;
+  }
+  if (explicit === 'gradle') {
+    return true;
+  }
+  const globalMode = vscode.workspace
+    .getConfiguration('kb.gradle', vscode.Uri.file(ws.projectRoot))
+    .get<string>('runUsing', 'ide')
+    .trim()
+    .toLowerCase();
+  return globalMode === 'gradle';
+}
+
+function isTestSourcePath(fsPath: string | undefined, mod: ModuleInfo | undefined): boolean {
+  if (!fsPath) {
+    return false;
+  }
+  const normalized = path.resolve(fsPath);
+  if (mod?.testSourceRoots) {
+    for (const root of mod.testSourceRoots) {
+      const normRoot = path.resolve(root);
+      if (normalized === normRoot || normalized.startsWith(normRoot + path.sep)) {
+        return true;
+      }
+    }
+  }
+  return normalized.replace(/\\/g, '/').includes('/src/test/');
+}
+
+async function delegateMainLaunchToGradle(req: {
+  projectRoot: string;
+  moduleRootDir?: string;
+  projectName?: string;
+  mainClass: string;
+  isTestSource?: boolean;
+  args?: string | string[];
+  vmArgs?: string | string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  console?: string;
+  noDebug?: boolean;
+  name?: string;
+}): Promise<boolean> {
+  const gradleExt = vscode.extensions.getExtension('kb-lang.kb-gradle');
+  if (!gradleExt) {
+    void vscode.window.showErrorMessage(
+      'KB Java: "runUsing: gradle" requires the KB Gradle extension (kb-lang.kb-gradle) to be installed.'
+    );
+    return false;
+  }
+  if (!gradleExt.isActive) {
+    await gradleExt.activate();
+  }
+  const ok = await vscode.commands.executeCommand<boolean>('kb.gradle._launchMain', req);
+  return Boolean(ok);
 }
 
 function resolveServerCommand(
@@ -87,6 +165,270 @@ function createServerOptions(context: vscode.ExtensionContext): ServerOptions {
   };
 }
 
+function findWorkspaceAndModule(
+  fsPath?: string,
+  projectName?: string,
+  mainClass?: string
+): { ws?: WorkspaceContext; mod?: ModuleInfo } {
+  const workspaces = Array.from(pendingWorkspaces.values());
+  let ws: WorkspaceContext | undefined;
+
+  if (fsPath) {
+    const resolved = path.resolve(fsPath);
+    ws = workspaces
+      .filter((w) => resolved.startsWith(path.resolve(w.projectRoot)))
+      .sort((a, b) => b.projectRoot.length - a.projectRoot.length)[0];
+  }
+  if (!ws && projectName) {
+    ws = workspaces.find((w) => w.modules.some((m) => m.name === projectName));
+  }
+  if (!ws && workspaces.length > 0) {
+    ws = workspaces[0];
+  }
+  if (!ws) {
+    return {};
+  }
+
+  let mod: ModuleInfo | undefined;
+  if (projectName) {
+    mod = ws.modules.find((m) => m.name === projectName);
+  }
+  if (!mod && fsPath) {
+    const resolved = path.resolve(fsPath);
+    mod = ws.modules
+      .filter((m) => m.rootDir && resolved.startsWith(path.resolve(m.rootDir)))
+      .sort((a, b) => b.rootDir.length - a.rootDir.length)[0];
+  }
+  if (!mod && mainClass) {
+    const relJava = mainClass.replace(/\./g, path.sep) + '.java';
+    mod = ws.modules.find((m) =>
+      (m.sourceRoots ?? []).some((sr) => fs.existsSync(path.join(sr, relJava)))
+    );
+  }
+  return { ws, mod };
+}
+
+function collectLaunchClassPaths(ws: WorkspaceContext, mod?: ModuleInfo): string[] {
+  const cpSet = new Set<string>();
+  const addIfExists = (p?: string): void => {
+    if (p && fs.existsSync(p)) {
+      cpSet.add(path.resolve(p));
+    }
+  };
+  const addModuleOutput = (m: ModuleInfo): void => {
+    const hasOut = Boolean(m.outputDir && fs.existsSync(m.outputDir));
+    if (hasOut) {
+      addIfExists(m.outputDir);
+      // For Gradle, processed resources live in build/resources/main separately from build/classes/java/main.
+      // For Maven, resources are already copied & filtered into target/classes; do NOT add raw src/main/resources
+      // alongside target/classes or MyBatis/Spring will scan duplicate XML/YAML resources.
+      if (ws.buildTool === 'gradle' && m.rootDir) {
+        addIfExists(path.join(m.rootDir, 'build', 'resources', 'main'));
+      }
+    } else {
+      for (const r of m.resourceRoots ?? []) {
+        addIfExists(r);
+      }
+    }
+  };
+
+  if (mod) {
+    addModuleOutput(mod);
+  }
+  for (const m of ws.modules) {
+    addModuleOutput(m);
+  }
+  // Launch uses runtime classpath; semantic analysis/compilation uses the compile-oriented classpath.
+  const runtimeEntries = (m: ModuleInfo): string[] =>
+    m.runtimeClasspath && m.runtimeClasspath.length > 0 ? m.runtimeClasspath : m.classpath;
+  const jarModules = mod && runtimeEntries(mod).length > 0 ? [mod] : ws.modules;
+  for (const m of jarModules) {
+    for (const entry of runtimeEntries(m)) {
+      addIfExists(entry);
+    }
+  }
+  return Array.from(cpSet);
+}
+
+function collectSourcePaths(ws: WorkspaceContext): string[] {
+  const srcSet = new Set<string>();
+  for (const m of ws.modules) {
+    for (const sr of m.sourceRoots ?? []) {
+      if (fs.existsSync(sr)) srcSet.add(path.resolve(sr));
+    }
+    for (const tr of m.testSourceRoots ?? []) {
+      if (fs.existsSync(tr)) srcSet.add(path.resolve(tr));
+    }
+  }
+  return Array.from(srcSet);
+}
+
+function resolveKbJavaHome(scopeUri?: vscode.Uri): string {
+  const raw = vscode.workspace.getConfiguration('kb.java', scopeUri).get<string>('javaHome', '').trim();
+  return raw ? path.resolve(raw) : '';
+}
+
+function buildJavaChildEnv(javaHome: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (javaHome) {
+    const javaBin = path.join(javaHome, 'bin');
+    const javaExe = path.join(javaBin, process.platform === 'win32' ? 'java.exe' : 'java');
+    env.JAVA_HOME = javaHome;
+    env.JRE_HOME = javaHome;
+    if (fs.existsSync(javaExe)) {
+      env.JAVACMD = javaExe;
+    }
+    env.PATH = `${javaBin}${path.delimiter}${env.PATH ?? ''}`;
+  }
+  return env;
+}
+
+function normalizeLaunchArguments(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.map((entry) => String(entry)).join(' ');
+  }
+  return typeof value === 'string' ? value : '';
+}
+
+function inferMainClass(fsPath?: string): string | undefined {
+  if (!fsPath || !fsPath.endsWith('.java')) {
+    return undefined;
+  }
+  try {
+    const source = fs.readFileSync(fsPath, 'utf8');
+    if (!/\bpublic\s+static\s+void\s+main\s*\(/.test(source)) {
+      return undefined;
+    }
+    const packageName = source.match(/^\s*package\s+([\w.]+)\s*;/m)?.[1];
+    const className = source.match(
+      /\bpublic\s+(?:(?:final|abstract|sealed|non-sealed|strictfp)\s+)*(?:class|enum|record)\s+([A-Za-z_$][\w$]*)/
+    )?.[1];
+    if (!className) {
+      return undefined;
+    }
+    return packageName ? `${packageName}.${className}` : className;
+  } catch {
+    return undefined;
+  }
+}
+
+async function compileModuleBeforeLaunch(
+  ws: WorkspaceContext,
+  mod: ModuleInfo | undefined,
+  outputChannel: vscode.OutputChannel
+): Promise<boolean> {
+  // Save dirty buffers first so timestamp-based incremental compilation sees latest edits
+  await vscode.workspace.saveAll(false);
+
+  // 1. Fast path: resident in-process incremental javac inside kb-java-server (IDEA JPS style, ~15ms-800ms)
+  if (client && clientReady) {
+    try {
+      const incRes = await client.sendRequest<CompileWorkspaceResult>('kb/compileWorkspace', {
+        workspaceId: ws.workspaceId,
+      });
+      if (incRes.success) {
+        outputChannel.appendLine(
+          `[KB Java] Incremental build succeeded (${incRes.compiledFiles} class(es), ${incRes.copiedResources} resource(s) in ${incRes.durationMs}ms).`
+        );
+        return true;
+      }
+      if (!incRes.needsFullBuild) {
+        outputChannel.appendLine(`[KB Java] Incremental build failed (${incRes.durationMs}ms):`);
+        for (const err of incRes.errors ?? []) {
+          outputChannel.appendLine(`  ${err}`);
+        }
+        outputChannel.show(true);
+        void vscode.window.showErrorMessage(
+          `KB Java: Compilation failed (${incRes.errors?.length ?? 1} error(s)). See "KB Java" output.`
+        );
+        return false;
+      }
+      outputChannel.appendLine('[KB Java] Initial cold build required; invoking build tool once...');
+    } catch (err) {
+      outputChannel.appendLine(`[KB Java] Incremental build unavailable (${String(err)}), falling back to build tool...`);
+    }
+  }
+
+  // 2. Cold fallback: run Maven/Gradle once to populate target/classes and filtered resources
+  const projectRoot = path.resolve(ws.projectRoot);
+  let cmd: string;
+  let args: string[];
+
+  if (ws.buildTool === 'maven') {
+    const mvnw = path.join(projectRoot, process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw');
+    cmd = fs.existsSync(mvnw) ? mvnw : (process.platform === 'win32' ? 'mvn.cmd' : 'mvn');
+    const isSubModule = mod && mod.rootDir && path.resolve(mod.rootDir) !== projectRoot;
+    if (isSubModule && mod) {
+      const relMod = path.relative(projectRoot, path.resolve(mod.rootDir)).replace(/\\/g, '/');
+      args = ['-pl', relMod, '-am', 'compile', '-DskipTests'];
+    } else {
+      args = ['compile', '-DskipTests'];
+    }
+  } else if (ws.buildTool === 'gradle') {
+    const gradlew = path.join(projectRoot, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+    cmd = fs.existsSync(gradlew) ? gradlew : 'gradle';
+    const isSubModule = mod && mod.rootDir && path.resolve(mod.rootDir) !== projectRoot;
+    args = isSubModule && mod ? [`:${mod.name}:classes`] : ['classes'];
+  } else {
+    return true;
+  }
+
+  const javaHome = resolveKbJavaHome(vscode.Uri.file(projectRoot));
+  const buildEnv = buildJavaChildEnv(javaHome);
+  outputChannel.appendLine(
+    `\n[KB Java] Cold build: ${cmd} ${args.join(' ')} (cwd: ${projectRoot}${javaHome ? `, JAVA_HOME=${javaHome}` : ''})`
+  );
+
+  return vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: `KB Java: Compiling ${mod?.name ?? path.basename(projectRoot)}...`,
+      cancellable: true,
+    },
+    (_progress, token) =>
+      new Promise<boolean>((resolve) => {
+        const child = cp.spawn(cmd, args, {
+          cwd: projectRoot,
+          env: buildEnv,
+          shell: process.platform === 'win32',
+        });
+        token.onCancellationRequested(() => {
+          child.kill('SIGTERM');
+          resolve(false);
+        });
+        child.stdout?.on('data', (chunk: Buffer) => outputChannel.append(chunk.toString('utf8')));
+        child.stderr?.on('data', (chunk: Buffer) => outputChannel.append(chunk.toString('utf8')));
+        child.on('error', (err) => {
+          outputChannel.appendLine(`[KB Java] Build failed to start: ${err.message}`);
+          outputChannel.show(true);
+          void vscode.window.showErrorMessage(`KB Java: Build failed to start: ${err.message}`);
+          resolve(false);
+        });
+        child.on('exit', (code) => {
+          if (code === 0) {
+            outputChannel.appendLine('[KB Java] Cold build succeeded.');
+            resolve(true);
+          } else {
+            outputChannel.appendLine(`[KB Java] Cold build failed with exit code ${code}.`);
+            outputChannel.show(true);
+            void vscode.window.showErrorMessage(
+              `KB Java: Compilation failed (exit code ${code}). See "KB Java" output for details.`
+            );
+            resolve(false);
+          }
+        });
+      })
+  );
+}
+
+function writeClasspathArgFile(classPaths: string[], mainClass: string): string {
+  const hash = crypto.createHash('sha1').update(mainClass).digest('hex').slice(0, 10);
+  const argFile = path.join(os.tmpdir(), `kb-java-run-${hash}.argfile`);
+  const cpJoined = classPaths.join(path.delimiter).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  fs.writeFileSync(argFile, `-cp "${cpJoined}"\n`, 'utf8');
+  return argFile;
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<KbJavaExtensionApi> {
   const outputChannel = vscode.window.createOutputChannel('KB Java');
   const serverOptions = createServerOptions(context);
@@ -96,6 +438,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
     documentSelector: [
       { scheme: 'file', language: 'java' },
       { scheme: 'kb-jar', language: 'java' },
+      { scheme: 'kb-class', language: 'java' },
     ],
     synchronize: {
       fileEvents: javaWatcher,
@@ -105,7 +448,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
 
   client = new LanguageClient('kb-java', 'KB Java Language Server', serverOptions, clientOptions);
 
-  // Virtual document provider for kb-jar:// URIs (sources.jar, src.zip, or Vineflower decompilation)
+  // Virtual document provider for JAR sources, JDK sources, and local/archived bytecode.
   const jarContentProvider: vscode.TextDocumentContentProvider = {
     async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
       if (!client) {
@@ -126,30 +469,270 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
   updateStatusBar();
   statusBarItem.show();
 
+  const ensureVirtualJavaLanguage = (doc: vscode.TextDocument): void => {
+    if ((doc.uri.scheme === 'kb-jar' || doc.uri.scheme === 'kb-class') && doc.languageId !== 'java') {
+      void vscode.languages.setTextDocumentLanguage(doc, 'java');
+    }
+  };
+  for (const doc of vscode.workspace.textDocuments) {
+    ensureVirtualJavaLanguage(doc);
+  }
+
+  const debugConfigurationProvider: vscode.DebugConfigurationProvider = {
+    async resolveDebugConfigurationWithSubstitutedVariables(
+      _folder: vscode.WorkspaceFolder | undefined,
+      config: vscode.DebugConfiguration
+    ): Promise<vscode.DebugConfiguration | undefined> {
+      if (config.request !== 'launch') {
+        return config;
+      }
+
+      const activeFsPath =
+        typeof config.__fileUri === 'string'
+          ? vscode.Uri.parse(config.__fileUri).fsPath
+          : vscode.window.activeTextEditor?.document.uri.fsPath;
+      if (!config.mainClass) {
+        config.mainClass = inferMainClass(activeFsPath);
+      }
+      const { ws, mod } = findWorkspaceAndModule(activeFsPath, config.projectName, config.mainClass);
+
+      if (!config.mainClass) {
+        void vscode.window.showErrorMessage(
+          'KB Java Debug: unable to infer "mainClass"; open a Java file with a public static main method or set it explicitly.'
+        );
+        return undefined;
+      }
+
+      if (shouldDelegateToGradle(ws, config.runUsing)) {
+        const consoleMode =
+          typeof config.console === 'string' && config.console
+            ? config.console
+            : vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
+        await delegateMainLaunchToGradle({
+          projectRoot: ws!.projectRoot,
+          moduleRootDir: mod?.rootDir ?? ws!.projectRoot,
+          projectName: config.projectName || mod?.name,
+          mainClass: config.mainClass,
+          isTestSource: isTestSourcePath(activeFsPath, mod),
+          args: config.args,
+          vmArgs: config.vmArgs,
+          cwd: config.cwd ?? mod?.rootDir ?? ws!.projectRoot,
+          env: config.env,
+          console: consoleMode,
+          noDebug: Boolean(config.noDebug),
+          name: config.name,
+        });
+        return undefined;
+      }
+
+      // The Java DAP core expects strings, while launch.json also permits arrays.
+      config.args = normalizeLaunchArguments(config.args);
+      config.vmArgs = normalizeLaunchArguments(config.vmArgs);
+
+      // Compile before EVERY launch AND EVERY Restart (Ctrl+Shift+F5)
+      const globalBuild = vscode.workspace
+        .getConfiguration('kb.java')
+        .get<boolean>('run.buildBeforeLaunch', true);
+      const shouldBuild = config.buildBeforeLaunch !== undefined ? Boolean(config.buildBeforeLaunch) : globalBuild;
+      if (ws && shouldBuild) {
+        const ok = await compileModuleBeforeLaunch(ws, mod, outputChannel);
+        if (!ok) {
+          return undefined;
+        }
+      }
+
+      if (ws) {
+        if (!Array.isArray(config.classPaths) || config.classPaths.length === 0) {
+          config.classPaths = collectLaunchClassPaths(ws, mod);
+        }
+        if (!Array.isArray(config.sourcePaths) || config.sourcePaths.length === 0) {
+          config.sourcePaths = collectSourcePaths(ws);
+        }
+        if (!config.cwd) {
+          config.cwd = mod?.rootDir ?? ws.projectRoot;
+        }
+        if (!config.projectName && mod) {
+          config.projectName = mod.name;
+        }
+      }
+      if (!config.console) {
+        config.console = vscode.workspace
+          .getConfiguration('kb.java')
+          .get<string>('run.console', 'internalConsole');
+      }
+      if (!config.javaExec) {
+        const scopeUri = ws ? vscode.Uri.file(ws.projectRoot) : undefined;
+        const javaHome = resolveKbJavaHome(scopeUri);
+        if (javaHome) {
+          const javaExe = path.join(javaHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
+          if (fs.existsSync(javaExe)) {
+            config.javaExec = javaExe;
+          }
+        }
+      }
+      return config;
+    },
+  };
+
+  const debugAdapterDescriptorFactory: vscode.DebugAdapterDescriptorFactory = {
+    async createDebugAdapterDescriptor(
+      _session: vscode.DebugSession
+    ): Promise<vscode.DebugAdapterDescriptor | undefined> {
+      if (!client || !clientReady) {
+        void vscode.window.showErrorMessage('KB Java Language Server is not ready yet.');
+        return undefined;
+      }
+      const port = await client.sendRequest<number>('kb/startDebugSession');
+      return new vscode.DebugAdapterServer(port, '127.0.0.1');
+    },
+  };
+
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider('kb-jar', jarContentProvider),
+    vscode.workspace.registerTextDocumentContentProvider('kb-class', jarContentProvider),
+    vscode.workspace.onDidOpenTextDocument(ensureVirtualJavaLanguage),
     outputChannel,
     workspaceChangedEmitter,
     statusBarItem,
     javaWatcher,
-    vscode.commands.registerCommand('kb.java.runMain', (fileUri: string, mainClass: string) => {
+    vscode.commands.registerCommand('kb.java.recheckWorkspace', () => {
+      if (client && clientReady) {
+        client.sendNotification('kb/recheckWorkspace');
+      }
+    }),
+    vscode.commands.registerCommand('kb.java.openDecompiledClass', async (resource?: vscode.Uri) => {
+      const target =
+        resource instanceof vscode.Uri
+          ? resource
+          : vscode.window.activeTextEditor?.document.uri;
+      if (!target || target.scheme !== 'file' || !target.fsPath.endsWith('.class')) {
+        void vscode.window.showErrorMessage('KB Java: select a .class file first.');
+        return;
+      }
+      const virtualUri = vscode.Uri.from({ scheme: 'kb-class', path: target.fsPath });
+      const document = await vscode.workspace.openTextDocument(virtualUri);
+      await vscode.window.showTextDocument(document, { preview: false });
+    }),
+    vscode.commands.registerCommand('kb.java.runMain', async (fileUri: string, mainClass: string) => {
       const fsPath = vscode.Uri.parse(fileUri).fsPath;
-      const ws = Array.from(pendingWorkspaces.values()).find((w) =>
-        fsPath.startsWith(path.resolve(w.projectRoot))
-      );
-      const term = vscode.window.createTerminal({
-        name: `KB Run: ${mainClass}`,
-        cwd: ws ? ws.projectRoot : path.dirname(fsPath),
-      });
-      term.show(true);
-      if (ws && ws.buildTool === 'gradle') {
-        const exe = fs.existsSync(path.join(ws.projectRoot, 'gradlew')) ? './gradlew' : 'gradle';
-        term.sendText(`${exe} run -PmainClass=${mainClass}`);
-      } else if (ws && ws.buildTool === 'maven') {
-        const exe = fs.existsSync(path.join(ws.projectRoot, 'mvnw')) ? './mvnw' : 'mvn';
-        term.sendText(`${exe} compile exec:java -Dexec.mainClass=${mainClass}`);
-      } else {
+      const { ws, mod } = findWorkspaceAndModule(fsPath, undefined, mainClass);
+      const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(fsPath));
+      const simpleName = mainClass.split('.').pop() ?? mainClass;
+      const consoleMode = vscode.workspace
+        .getConfiguration('kb.java')
+        .get<string>('run.console', 'internalConsole');
+
+      if (!ws) {
+        const term = vscode.window.createTerminal({
+          name: `KB Run: ${simpleName}`,
+          cwd: path.dirname(fsPath),
+        });
+        term.show(true);
         term.sendText(`java "${fsPath}"`);
+        return;
+      }
+
+      if (shouldDelegateToGradle(ws, undefined)) {
+        await delegateMainLaunchToGradle({
+          projectRoot: ws.projectRoot,
+          moduleRootDir: mod?.rootDir ?? ws.projectRoot,
+          projectName: mod?.name,
+          mainClass,
+          isTestSource: isTestSourcePath(fsPath, mod),
+          cwd: mod?.rootDir ?? ws.projectRoot,
+          console: consoleMode,
+          noDebug: true,
+          name: `Run ${simpleName} (Gradle)`,
+        });
+        return;
+      }
+
+      await vscode.debug.startDebugging(
+        folder,
+        {
+          type: JAVA_DEBUG_TYPE,
+          name: `Run ${simpleName}`,
+          request: 'launch',
+          mainClass,
+          projectName: mod?.name,
+          cwd: mod?.rootDir ?? ws.projectRoot,
+          console: consoleMode,
+          __fileUri: fileUri,
+        },
+        { noDebug: true }
+      );
+    }),
+    vscode.commands.registerCommand('kb.java.debugMain', async (fileUri: string, mainClass: string) => {
+      const fsPath = vscode.Uri.parse(fileUri).fsPath;
+      const { ws, mod } = findWorkspaceAndModule(fsPath, undefined, mainClass);
+      const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(fsPath));
+      const simpleName = mainClass.split('.').pop() ?? mainClass;
+      const consoleMode = vscode.workspace
+        .getConfiguration('kb.java')
+        .get<string>('run.console', 'internalConsole');
+
+      if (shouldDelegateToGradle(ws, undefined)) {
+        await delegateMainLaunchToGradle({
+          projectRoot: ws!.projectRoot,
+          moduleRootDir: mod?.rootDir ?? ws!.projectRoot,
+          projectName: mod?.name,
+          mainClass,
+          isTestSource: isTestSourcePath(fsPath, mod),
+          cwd: mod?.rootDir ?? ws!.projectRoot,
+          console: consoleMode,
+          noDebug: false,
+          name: `Debug ${simpleName} (Gradle)`,
+        });
+        return;
+      }
+
+      await vscode.debug.startDebugging(folder, {
+        type: JAVA_DEBUG_TYPE,
+        name: `Debug ${simpleName}`,
+        request: 'launch',
+        mainClass,
+        projectName: mod?.name,
+        cwd: mod?.rootDir ?? ws?.projectRoot ?? path.dirname(fsPath),
+        console: consoleMode,
+        __fileUri: fileUri,
+      });
+    }),
+    ...JAVA_DEBUG_TYPES.flatMap((debugType) => [
+      vscode.debug.registerDebugConfigurationProvider(debugType, debugConfigurationProvider),
+      vscode.debug.registerDebugAdapterDescriptorFactory(debugType, debugAdapterDescriptorFactory),
+    ])
+  );
+
+  const pushServerConfiguration = (): void => {
+    if (!client || !clientReady) {
+      return;
+    }
+    const javaCfg = vscode.workspace.getConfiguration('kb.java');
+    const fmtCfg = vscode.workspace.getConfiguration('kb.java.format');
+    void client.sendNotification('workspace/didChangeConfiguration', {
+      settings: {
+        kb: {
+          java: {
+            javaHome: javaCfg.get<string>('javaHome', '').trim(),
+            format: {
+              style: fmtCfg.get<string>('style', 'palantir'),
+              formatJavadoc: fmtCfg.get<boolean>('formatJavadoc', true),
+              fixImports: fmtCfg.get<boolean>('fixImports', false),
+              indentSize: fmtCfg.get<number>('indentSize', 0),
+              useTabs: fmtCfg.get<boolean>('useTabs', false),
+              insertFinalNewline: fmtCfg.get<boolean>('insertFinalNewline', true),
+              trimTrailingWhitespace: fmtCfg.get<boolean>('trimTrailingWhitespace', true),
+            },
+          },
+        },
+      },
+    });
+  };
+
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('kb.java.format') || e.affectsConfiguration('kb.java.javaHome')) {
+        pushServerConfiguration();
       }
     })
   );
@@ -157,6 +740,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
   await client.start();
   clientReady = true;
   updateStatusBar();
+  pushServerConfiguration();
 
   for (const ws of pendingWorkspaces.values()) {
     client.sendNotification('kb/updateWorkspace', ws);

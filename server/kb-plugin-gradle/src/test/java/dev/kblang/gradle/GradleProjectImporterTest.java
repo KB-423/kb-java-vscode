@@ -32,6 +32,7 @@ class GradleProjectImporterTest {
                 }
                 dependencies {
                     implementation("org.slf4j:slf4j-api:2.0.16")
+                    runtimeOnly("org.slf4j:slf4j-simple:2.0.16")
                 }
                 """);
         Path srcDir = tempDir.resolve("src/main/java/demo");
@@ -49,5 +50,15 @@ class GradleProjectImporterTest {
         assertTrue(ctx.getModules().stream()
                 .flatMap(m -> m.getClasspath().stream())
                 .anyMatch(cp -> cp.contains("slf4j-api")));
+        assertTrue(ctx.getModules().stream()
+                .noneMatch(m -> m.getClasspath().stream().anyMatch(cp -> cp.contains("slf4j-simple"))),
+                () -> ctx.getModules().stream()
+                        .flatMap(m -> m.getDependencies().stream())
+                        .map(d -> d.getArtifactId() + "[" + d.getScope() + "]")
+                        .toList()
+                        .toString());
+        assertTrue(ctx.getModules().stream()
+                .flatMap(m -> m.getRuntimeClasspath().stream())
+                .anyMatch(cp -> cp.contains("slf4j-simple")));
     }
 }

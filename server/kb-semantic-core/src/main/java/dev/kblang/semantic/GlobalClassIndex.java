@@ -64,15 +64,28 @@ public class GlobalClassIndex {
         ensureJdkIndexed();
         Map<String, ClassEntry> newWs = new LinkedHashMap<>();
         Map<String, ClassEntry> newJars = new LinkedHashMap<>();
+        Set<Path> scannedRoots = new java.util.LinkedHashSet<>();
+        Set<Path> scannedJars = new java.util.LinkedHashSet<>();
 
         for (WorkspaceContext ctx : workspaceIndex.getWorkspaces()) {
             for (ModuleInfo mod : ctx.getModules()) {
                 for (String rootStr : mod.getSourceRoots()) {
-                    scanJavaSourceRoot(Path.of(rootStr), newWs);
+                    Path root = Path.of(rootStr).toAbsolutePath().normalize();
+                    if (scannedRoots.add(root)) {
+                        scanJavaSourceRoot(root, newWs);
+                    }
+                }
+                if (mod.getGeneratedSourceRoots() != null) {
+                    for (String rootStr : mod.getGeneratedSourceRoots()) {
+                        Path root = Path.of(rootStr).toAbsolutePath().normalize();
+                        if (scannedRoots.add(root)) {
+                            scanJavaSourceRoot(root, newWs);
+                        }
+                    }
                 }
                 for (String cpStr : mod.getClasspath()) {
-                    Path cp = Path.of(cpStr);
-                    if (Files.isRegularFile(cp) && cpStr.endsWith(".jar")) {
+                    Path cp = Path.of(cpStr).toAbsolutePath().normalize();
+                    if (cpStr.endsWith(".jar") && Files.isRegularFile(cp) && scannedJars.add(cp)) {
                         scanJar(cp, newJars);
                     }
                 }
@@ -86,6 +99,7 @@ public class GlobalClassIndex {
     }
 
     public List<ClassEntry> searchByPrefix(String prefix, String currentPackage, int limit) {
+        ensureJdkIndexed();
         String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
         List<ClassEntry> candidates = new ArrayList<>();
         collectMatching(workspaceClasses, lower, candidates);

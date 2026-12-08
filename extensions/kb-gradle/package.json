@@ -83,6 +83,11 @@
         "icon": "$(play)"
       },
       {
+        "command": "kb.gradle.debugTask",
+        "title": "Debug Gradle Task",
+        "icon": "$(debug-alt)"
+      },
+      {
         "command": "kb.gradle.toggleOffline",
         "title": "Toggle Offline Mode (--offline)",
         "icon": "$(cloud-offline)"
@@ -125,7 +130,12 @@
         {
           "command": "kb.gradle.runTask",
           "when": "view == kbGradleProjects && viewItem == gradleTask",
-          "group": "inline"
+          "group": "inline@1"
+        },
+        {
+          "command": "kb.gradle.debugTask",
+          "when": "view == kbGradleProjects && viewItem == gradleTask",
+          "group": "inline@2"
         },
         {
           "command": "kb.gradle.openBuildFile",
@@ -170,6 +180,12 @@
           "default": false,
           "description": "Run Gradle import and tasks in offline mode (--offline)."
         },
+        "kb.gradle.runUsing": {
+          "type": "string",
+          "enum": ["ide", "gradle"],
+          "default": "ide",
+          "description": "How to run and debug Java main() classes in Gradle projects: 'ide' launches directly with fast incremental javac (default), 'gradle' delegates to Gradle via a generated init-script JavaExec task."
+        },
         "kb.gradle.serverPath": {
           "type": "string",
           "default": "kb-gradle-server",
@@ -186,10 +202,16 @@
           "description": "Path to the kb-kotlin-server executable for .kt and .gradle.kts LSP."
         }
       }
-    }
+    },
+    "debuggers": [
+      {
+        "type": "kb-gradle-run",
+        "label": "KB Gradle Run"
+      }
+    ]
   },
   "scripts": {
-    "build": "tsc --noEmit -p tsconfig.json && npx -y esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "build": "tsc --noEmit -p tsconfig.json && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
     "clean": "rm -rf dist"
   },
   "dependencies": {

@@ -1,5 +1,7 @@
 package dev.kblang.semantic;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import org.eclipse.lsp4j.DidChangeConfigurationParams;
 import org.eclipse.lsp4j.DidChangeWatchedFilesParams;
 import org.eclipse.lsp4j.SymbolInformation;
@@ -8,7 +10,9 @@ import org.eclipse.lsp4j.WorkspaceSymbolParams;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.lsp4j.services.WorkspaceService;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 public class KbJavaWorkspaceService implements WorkspaceService {
@@ -35,11 +39,78 @@ public class KbJavaWorkspaceService implements WorkspaceService {
 
     @Override
     public void didChangeConfiguration(DidChangeConfigurationParams params) {
+        if (params == null || params.getSettings() == null) {
+            return;
+        }
+        Map<String, Object> formatMap = extractFormatConfig(params.getSettings());
+        if (formatMap != null && !formatMap.isEmpty()) {
+            JavaCodeFormatter.updateFromConfigurationMap(formatMap);
+        }
+        String javaHome = extractJavaHomeConfig(params.getSettings());
+        if (javaHome != null && compilerEngine.setConfiguredJavaHome(javaHome)) {
+            textDocumentService.recheckOpenDocuments();
+        }
+    }
+
+    private static String extractJavaHomeConfig(Object settings) {
+        if (settings instanceof JsonObject root) {
+            JsonObject cur = root;
+            if (cur.has("kb") && cur.get("kb").isJsonObject()) cur = cur.getAsJsonObject("kb");
+            if (cur.has("java") && cur.get("java").isJsonObject()) cur = cur.getAsJsonObject("java");
+            if (cur.has("javaHome") && cur.get("javaHome").isJsonPrimitive()) {
+                return cur.get("javaHome").getAsString();
+            }
+        } else if (settings instanceof Map<?, ?> map) {
+            Object cur = map;
+            if (cur instanceof Map<?, ?> m && m.get("kb") instanceof Map<?, ?> kb) cur = kb;
+            if (cur instanceof Map<?, ?> m && m.get("java") instanceof Map<?, ?> java) cur = java;
+            if (cur instanceof Map<?, ?> m && m.get("javaHome") instanceof String s) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> extractFormatConfig(Object settings) {
+        if (settings instanceof JsonObject root) {
+            JsonObject formatObj = unwrapJsonFormat(root);
+            if (formatObj == null) return null;
+            Map<String, Object> map = new HashMap<>();
+            for (Map.Entry<String, JsonElement> e : formatObj.entrySet()) {
+                JsonElement v = e.getValue();
+                if (v != null && v.isJsonPrimitive()) {
+                    var prim = v.getAsJsonPrimitive();
+                    if (prim.isBoolean()) map.put(e.getKey(), prim.getAsBoolean());
+                    else if (prim.isNumber()) map.put(e.getKey(), prim.getAsInt());
+                    else if (prim.isString()) map.put(e.getKey(), prim.getAsString());
+                }
+            }
+            return map;
+        }
+        if (settings instanceof Map<?, ?> map) {
+            Object cur = map;
+            if (cur instanceof Map<?, ?> m && m.get("kb") instanceof Map<?, ?> kb) cur = kb;
+            if (cur instanceof Map<?, ?> m && m.get("java") instanceof Map<?, ?> java) cur = java;
+            if (cur instanceof Map<?, ?> m && m.get("format") instanceof Map<?, ?> fmt) {
+                return (Map<String, Object>) fmt;
+            }
+        }
+        return null;
+    }
+
+    private static JsonObject unwrapJsonFormat(JsonObject root) {
+        JsonObject cur = root;
+        if (cur.has("kb") && cur.get("kb").isJsonObject()) cur = cur.getAsJsonObject("kb");
+        if (cur.has("java") && cur.get("java").isJsonObject()) cur = cur.getAsJsonObject("java");
+        if (cur.has("format") && cur.get("format").isJsonObject()) return cur.getAsJsonObject("format");
+        return cur.has("style") ? cur : null;
     }
 
     @Override
     public void didChangeWatchedFiles(DidChangeWatchedFilesParams params) {
         if (params != null && params.getChanges() != null && !params.getChanges().isEmpty()) {
+            compilerEngine.invalidateSessionCache();
             compilerEngine.getGlobalClassIndex().reindexWorkspaceAsync(compilerEngine.getWorkspaceIndex());
             textDocumentService.recheckOpenDocuments();
         }

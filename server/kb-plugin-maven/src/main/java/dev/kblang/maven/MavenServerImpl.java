@@ -35,6 +35,7 @@ public class MavenServerImpl implements BuildAnalyzerRpc {
                         + (ctx.isFromCache() ? " [cache]" : "") + " in " + ctx.getImportDurationMs() + "ms");
                 return ctx;
             } catch (Exception e) {
+                e.printStackTrace(System.err);
                 throw new CompletionException(new ResponseErrorException(new ResponseError(
                         ResponseErrorCode.InternalError,
                         "Failed to import Maven project: " + e.getMessage(), null)));

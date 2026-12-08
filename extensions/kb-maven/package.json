@@ -207,7 +207,7 @@
     }
   },
   "scripts": {
-    "build": "tsc --noEmit -p tsconfig.json && npx -y esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "build": "tsc --noEmit -p tsconfig.json && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
     "clean": "rm -rf dist"
   },
   "dependencies": {

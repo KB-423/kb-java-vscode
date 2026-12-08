@@ -12,10 +12,58 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:java"
+    "onLanguage:java",
+    "onDebugResolve:java",
+    "onDebugResolve:kb-java",
+    "onCommand:kb.java.openDecompiledClass"
   ],
   "main": "./dist/extension.js",
   "contributes": {
+    "semanticTokenTypes": [
+      {
+        "id": "annotation",
+        "superType": "type",
+        "description": "Java annotation type"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "java",
+        "scopes": {
+          "annotation": [
+            "storage.type.annotation.java"
+          ]
+        }
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "java"
+      }
+    ],
+    "commands": [
+      {
+        "command": "kb.java.openDecompiledClass",
+        "title": "Open Decompiled Java",
+        "category": "KB Java"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "kb.java.openDecompiledClass",
+          "when": "resourceExtname == .class",
+          "group": "navigation@10"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "kb.java.openDecompiledClass",
+          "when": "resourceExtname == .class",
+          "group": "navigation@10"
+        }
+      ]
+    },
     "configuration": {
       "title": "KB Java",
       "properties": {
@@ -23,6 +71,11 @@
           "type": "string",
           "default": "kb-java-server",
           "description": "Path to the kb-java-server executable (clangd-style standalone distribution)."
+        },
+        "kb.java.javaHome": {
+          "type": "string",
+          "default": "",
+          "description": "Project JDK home directory used by KB Java for incremental compilation, Run/Debug javaExec, and JDK 8 compatibility (independent of kb.maven.javaHome / kb.gradle.javaHome)."
         },
         "kb.java.socketPort": {
           "type": "number",
@@ -34,12 +87,233 @@
           "enum": ["literals", "none"],
           "default": "literals",
           "description": "Enable/disable parameter name inlay hints for method and constructor calls."
+        },
+        "kb.java.run.buildBeforeLaunch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compile the target Maven/Gradle module before launching or restarting Run/Debug."
+        },
+        "kb.java.run.console": {
+          "type": "string",
+          "enum": ["internalConsole", "integratedTerminal", "externalTerminal"],
+          "default": "internalConsole",
+          "description": "Console for Run and Debug output (default: internalConsole = Debug Console; set integratedTerminal to output in terminal)."
+        },
+        "kb.java.format.style": {
+          "type": "string",
+          "enum": ["palantir", "idea", "aosp", "google"],
+          "enumDescriptions": [
+            "Palantir Java Format (4 spaces, 120 columns)",
+            "IDEA-like preset based on Palantir (4 spaces, 120 columns)",
+            "Android AOSP style (4 spaces, 100 columns)",
+            "Google Java style (2 spaces, 100 columns)"
+          ],
+          "default": "palantir",
+          "description": "Preset formatting style powered by palantir-java-format."
+        },
+        "kb.java.format.formatJavadoc": {
+          "type": "boolean",
+          "default": true,
+          "description": "Format Javadoc comments when formatting Java files."
+        },
+        "kb.java.format.fixImports": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically organize and remove unused imports during full-document formatting."
+        },
+        "kb.java.format.indentSize": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 8,
+          "description": "Custom indentation width in spaces (0 uses the active preset default: 4 for palantir/idea/aosp, 2 for google)."
+        },
+        "kb.java.format.useTabs": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use tabs instead of spaces for leading indentation."
+        },
+        "kb.java.format.insertFinalNewline": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ensure formatted files end with a trailing newline."
+        },
+        "kb.java.format.trimTrailingWhitespace": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove trailing whitespace on every line when formatting."
         }
       }
-    }
+    },
+    "debuggers": [
+      {
+        "type": "kb-java",
+        "label": "KB Java",
+        "languages": ["java"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["mainClass"],
+            "properties": {
+              "mainClass": {
+                "type": "string",
+                "description": "Fully qualified name of the main class (e.g. com.sgit.console.SgitConsoleApplication)."
+              },
+              "projectName": {
+                "type": "string",
+                "description": "Optional module name in a multi-module Maven/Gradle project."
+              },
+              "args": {
+                "type": ["string", "array"],
+                "description": "Command-line arguments passed to the program."
+              },
+              "vmArgs": {
+                "type": ["string", "array"],
+                "description": "JVM options (e.g. -Dspring.profiles.active=dev -Xmx512m)."
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the launched Java process."
+              },
+              "env": {
+                "type": "object",
+                "description": "Additional environment variables."
+              },
+              "console": {
+                "type": "string",
+                "enum": ["internalConsole", "integratedTerminal", "externalTerminal"],
+                "default": "internalConsole",
+                "description": "Console where the Java application runs (default: Debug Console)."
+              },
+              "buildBeforeLaunch": {
+                "type": "boolean",
+                "default": true,
+                "description": "Compile the target module before launch and restart."
+              },
+              "runUsing": {
+                "type": "string",
+                "enum": ["ide", "gradle"],
+                "description": "Override how Gradle projects run/debug this configuration ('ide' launches directly, 'gradle' delegates to Gradle via init-script)."
+              }
+            }
+          },
+          "attach": {
+            "required": ["hostName", "port"],
+            "properties": {
+              "hostName": {
+                "type": "string",
+                "default": "localhost",
+                "description": "Host name of the remote JDWP process."
+              },
+              "port": {
+                "type": "number",
+                "default": 5005,
+                "description": "JDWP port of the remote Java process."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "kb-java",
+            "name": "Debug Current Java Application",
+            "request": "launch",
+            "mainClass": ""
+          },
+          {
+            "type": "kb-java",
+            "name": "Attach to Remote Java Process",
+            "request": "attach",
+            "hostName": "localhost",
+            "port": 5005
+          }
+        ]
+      },
+      {
+        "type": "java",
+        "label": "Java (KB Java)",
+        "languages": ["java"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["mainClass"],
+            "properties": {
+              "mainClass": {
+                "type": "string",
+                "description": "Fully qualified name of the main class (e.g. com.sgit.console.SgitConsoleApplication)."
+              },
+              "projectName": {
+                "type": "string",
+                "description": "Optional module name in a multi-module Maven/Gradle project."
+              },
+              "args": {
+                "type": ["string", "array"],
+                "description": "Command-line arguments passed to the program."
+              },
+              "vmArgs": {
+                "type": ["string", "array"],
+                "description": "JVM options (e.g. -Dspring.profiles.active=dev -Xmx512m)."
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the launched Java process."
+              },
+              "env": {
+                "type": "object",
+                "description": "Additional environment variables."
+              },
+              "console": {
+                "type": "string",
+                "enum": ["internalConsole", "integratedTerminal", "externalTerminal"],
+                "default": "internalConsole",
+                "description": "Console where the Java application runs (default: Debug Console)."
+              },
+              "buildBeforeLaunch": {
+                "type": "boolean",
+                "default": true,
+                "description": "Compile the target module before launch and restart."
+              },
+              "runUsing": {
+                "type": "string",
+                "enum": ["ide", "gradle"],
+                "description": "Override how Gradle projects run/debug this configuration ('ide' launches directly, 'gradle' delegates to Gradle via init-script)."
+              }
+            }
+          },
+          "attach": {
+            "required": ["hostName", "port"],
+            "properties": {
+              "hostName": {
+                "type": "string",
+                "default": "localhost",
+                "description": "Host name of the remote JDWP process."
+              },
+              "port": {
+                "type": "number",
+                "default": 5005,
+                "description": "JDWP port of the remote Java process."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "java",
+            "name": "Debug Current Java Application",
+            "request": "launch",
+            "mainClass": ""
+          },
+          {
+            "type": "java",
+            "name": "Attach to Remote Java Process",
+            "request": "attach",
+            "hostName": "localhost",
+            "port": 5005
+          }
+        ]
+      }
+    ]
   },
   "scripts": {
-    "build": "tsc --noEmit -p tsconfig.json && npx -y esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "build": "tsc --noEmit -p tsconfig.json && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
     "clean": "rm -rf dist"
   },
   "dependencies": {

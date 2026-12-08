@@ -30,4 +30,6 @@ dependencies {
     implementation(project(":kb-workspace-api"))
     implementation("org.eclipse.lsp4j:org.eclipse.lsp4j:0.24.0")
     implementation("org.vineflower:vineflower:1.11.1")
+    implementation("com.microsoft.java:com.microsoft.java.debug.core:0.53.1")
+    implementation("com.palantir.javaformat:palantir-java-format:2.85.0")
 }

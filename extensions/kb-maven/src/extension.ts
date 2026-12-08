@@ -27,13 +27,140 @@ interface MavenImportParams {
 let serverProcess: cp.ChildProcess | undefined;
 let rpcConnection: rpc.MessageConnection | undefined;
 let activeBuildProcess: cp.ChildProcess | undefined;
+let mavenDiagnostics: vscode.DiagnosticCollection | undefined;
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
+// Matches maven-compiler-plugin lines such as:
+// [ERROR] /path/to/Foo.java:[42,15] cannot find symbol
+// [WARNING] C:\path\Foo.java:[10] deprecated API
+const MAVEN_DIAG_RE = /^\[(ERROR|WARNING)\]\s+(.+\.java):\[(\d+)(?:,(\d+))?\]\s*(.*)$/;
+const MAVEN_CONFIG_KEYS = [
+  'kb.maven.projectPaths',
+  'kb.maven.javaHome',
+  'kb.maven.mavenHome',
+  'kb.maven.userSettingsFile',
+  'kb.maven.localRepository',
+  'kb.maven.offline',
+  'kb.maven.skipTests',
+  'kb.maven.activeProfiles',
+  'kb.maven.serverPath',
+  'kb.maven.socketPort',
+] as const;
+
+function formatConfigValue(value: unknown): string {
+  if (value === undefined || value === null || value === '') {
+    return '<empty>';
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0 ? '[]' : value.map((entry) => String(entry)).join(', ');
+  }
+  return String(value);
+}
+
+function describeMavenSetting(key: string): string {
+  const inspected = vscode.workspace.getConfiguration().inspect<unknown>(key);
+  if (!inspected) {
+    return '<unavailable>';
+  }
+  if (inspected.workspaceFolderValue !== undefined) {
+    return `${formatConfigValue(inspected.workspaceFolderValue)} (workspace folder settings)`;
+  }
+  if (inspected.workspaceValue !== undefined) {
+    return `${formatConfigValue(inspected.workspaceValue)} (workspace .vscode/settings.json)`;
+  }
+  if (inspected.globalValue !== undefined) {
+    return `${formatConfigValue(inspected.globalValue)} (user settings)`;
+  }
+  return `${formatConfigValue(inspected.defaultValue)} (default)`;
+}
+
+function logMavenConfiguration(output: vscode.OutputChannel, title: string): void {
+  output.appendLine(`[KB Maven] ${title}`);
+  for (const key of MAVEN_CONFIG_KEYS) {
+    output.appendLine(`  ${key} = ${describeMavenSetting(key)}`);
+  }
+}
+
+function logChangedMavenConfiguration(
+  output: vscode.OutputChannel,
+  event: vscode.ConfigurationChangeEvent
+): string[] {
+  const changed = MAVEN_CONFIG_KEYS.filter((key) => event.affectsConfiguration(key));
+  if (changed.length === 0) {
+    return changed;
+  }
+  output.appendLine('\n[KB Maven] Configuration changed');
+  for (const key of changed) {
+    output.appendLine(`  ${key} -> ${describeMavenSetting(key)}`);
+  }
+  return changed;
+}
+
+function formatProcessCommand(executable: string, args: string[]): string {
+  return [executable, ...args]
+    .map((part) => (/[\s"']/.test(part) ? JSON.stringify(part) : part))
+    .join(' ');
+}
+
+function publishMavenBuildDiagnostics(rawOutput: string): number {
+  if (!mavenDiagnostics) {
+    mavenDiagnostics = vscode.languages.createDiagnosticCollection('kb-maven');
+  }
+  mavenDiagnostics.clear();
+
+  const perFile = new Map<string, vscode.Diagnostic[]>();
+  const lines = rawOutput.replace(ANSI_ESCAPE_RE, '').split(/\r?\n/);
+  let lastDiag: vscode.Diagnostic | undefined;
+
+  for (const rawLine of lines) {
+    const match = MAVEN_DIAG_RE.exec(rawLine.trim());
+    if (match) {
+      const level = match[1];
+      const filePath = match[2].trim();
+      const lineNum = Math.max(0, parseInt(match[3], 10) - 1);
+      const colNum = match[4] ? Math.max(0, parseInt(match[4], 10) - 1) : 0;
+      const message = match[5].trim();
+      const severity =
+        level === 'ERROR' ? vscode.DiagnosticSeverity.Error : vscode.DiagnosticSeverity.Warning;
+      const range = new vscode.Range(lineNum, colNum, lineNum, colNum + 1);
+      const diag = new vscode.Diagnostic(range, message, severity);
+      diag.source = 'mvn';
+      const list = perFile.get(filePath) ?? [];
+      list.push(diag);
+      perFile.set(filePath, list);
+      lastDiag = diag;
+      continue;
+    }
+
+    // Attach indented javac detail lines (`符号:`, `位置:`, `symbol:`, `location:`) to the preceding diagnostic
+    if (lastDiag && /^\[(?:ERROR|WARNING)\]\s{2,}\S/.test(rawLine.trim())) {
+      const detail = rawLine.trim().replace(/^\[(?:ERROR|WARNING)\]\s+/, '');
+      if (detail && !detail.startsWith('COMPILATION ERROR') && !detail.startsWith('---')) {
+        lastDiag.message += `\n${detail}`;
+        continue;
+      }
+    }
+    if (rawLine.trim().startsWith('[INFO]') || rawLine.trim().startsWith('[ERROR] Failed to execute goal')) {
+      lastDiag = undefined;
+    }
+  }
+
+  let total = 0;
+  for (const [filePath, diags] of perFile.entries()) {
+    if (fs.existsSync(filePath)) {
+      mavenDiagnostics.set(vscode.Uri.file(filePath), diags);
+      total += diags.length;
+    }
+  }
+  return total;
+}
 
 function isMavenFolder(folderPath: string): boolean {
   return fs.existsSync(path.join(folderPath, 'pom.xml'));
 }
 
-function getMavenConfig(): vscode.WorkspaceConfiguration {
-  return vscode.workspace.getConfiguration('kb.maven');
+function getMavenConfig(scopeUri?: vscode.Uri): vscode.WorkspaceConfiguration {
+  return vscode.workspace.getConfiguration('kb.maven', scopeUri);
 }
 
 function resolveConfiguredProjectDirs(): string[] {
@@ -108,6 +235,7 @@ async function getConnection(
   const socketPort = cfg.get<number>('socketPort', 0);
 
   if (socketPort > 0) {
+    output.appendLine(`Connecting to existing kb-maven-server at 127.0.0.1:${socketPort}`);
     const socket = await new Promise<net.Socket>((resolve, reject) => {
       const s = net.connect({ host: '127.0.0.1', port: socketPort }, () => resolve(s));
       s.on('error', reject);
@@ -123,11 +251,18 @@ async function getConnection(
   const cmd = resolveServerPath(context);
   output.appendLine(`Starting kb-maven-server: ${cmd} --stdio`);
   serverProcess = cp.spawn(cmd, ['--stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  serverProcess.on('error', (err) => {
+    output.appendLine(`kb-maven-server failed to start: ${err.message}`);
+    rpcConnection = undefined;
+    serverProcess = undefined;
+  });
   serverProcess.stderr?.on('data', (chunk: Buffer) => {
     output.append(chunk.toString('utf8'));
   });
-  serverProcess.on('exit', (code) => {
-    output.appendLine(`kb-maven-server exited with code ${code}`);
+  serverProcess.on('exit', (code, signal) => {
+    output.appendLine(
+      `kb-maven-server exited${code !== null ? ` with code ${code}` : ''}${signal ? ` (signal ${signal})` : ''}`
+    );
     rpcConnection = undefined;
     serverProcess = undefined;
   });
@@ -162,17 +297,25 @@ function resolveMavenExecutable(projectRoot: string): string {
   return binName;
 }
 
-function buildMavenEnv(): NodeJS.ProcessEnv {
-  const cfg = getMavenConfig();
+function buildMavenEnv(projectRoot?: string): NodeJS.ProcessEnv {
+  const cfg = getMavenConfig(projectRoot ? vscode.Uri.file(projectRoot) : undefined);
   const env: NodeJS.ProcessEnv = { ...process.env };
-  const javaHome = cfg.get<string>('javaHome', '').trim();
-  const mavenHome = cfg.get<string>('mavenHome', '').trim();
+  const rawJavaHome = cfg.get<string>('javaHome', '').trim();
+  const rawMavenHome = cfg.get<string>('mavenHome', '').trim();
 
-  if (javaHome) {
+  if (rawJavaHome) {
+    const javaHome = path.resolve(rawJavaHome);
+    const javaBin = path.join(javaHome, 'bin');
+    const javaExe = path.join(javaBin, process.platform === 'win32' ? 'java.exe' : 'java');
     env.JAVA_HOME = javaHome;
-    env.PATH = `${path.join(javaHome, 'bin')}${path.delimiter}${env.PATH ?? ''}`;
+    env.JRE_HOME = javaHome;
+    if (fs.existsSync(javaExe)) {
+      env.JAVACMD = javaExe;
+    }
+    env.PATH = `${javaBin}${path.delimiter}${env.PATH ?? ''}`;
   }
-  if (mavenHome) {
+  if (rawMavenHome) {
+    const mavenHome = path.resolve(rawMavenHome);
     env.MAVEN_HOME = mavenHome;
     env.M2_HOME = mavenHome;
     env.PATH = `${path.join(mavenHome, 'bin')}${path.delimiter}${env.PATH ?? ''}`;
@@ -195,6 +338,7 @@ function runMavenCommand(
     return;
   }
 
+  logMavenConfiguration(output, 'Effective configuration for command');
   const cfg = getMavenConfig();
   const exe = resolveMavenExecutable(projectRoot);
   const args = [...goalArgs];
@@ -219,34 +363,59 @@ function runMavenCommand(
   }
 
   output.show(true);
-  output.appendLine(`\n[KB Maven] > ${exe} ${args.join(' ')} (cwd: ${cwd})`);
+  output.appendLine(`\n[KB Maven] > ${formatProcessCommand(exe, args)} (cwd: ${cwd})`);
+  mavenDiagnostics?.clear();
   const startedAt = Date.now();
+  let buildOutput = '';
 
+  const mavenEnv = buildMavenEnv(projectRoot);
+  output.appendLine('[KB Maven] Process environment');
+  output.appendLine(`  JAVA_HOME=${formatConfigValue(mavenEnv.JAVA_HOME)}`);
+  output.appendLine(`  MAVEN_HOME=${formatConfigValue(mavenEnv.MAVEN_HOME)}`);
+  output.appendLine(`  M2_HOME=${formatConfigValue(mavenEnv.M2_HOME)}`);
+  output.appendLine(`  JAVACMD=${formatConfigValue(mavenEnv.JAVACMD)}`);
+  output.appendLine(`  userSettingsFile=${formatConfigValue(settingsFile)}`);
+  output.appendLine(`  localRepository=${formatConfigValue(localRepo)}`);
+  output.appendLine(`  activeProfiles=${formatConfigValue(activeProfiles)}`);
+  output.appendLine(`  offline=${treeProvider.isOfflineMode() || cfg.get<boolean>('offline', false)}`);
+  output.appendLine(`  skipTests=${treeProvider.isSkipTests() || cfg.get<boolean>('skipTests', false)}`);
   const child = cp.spawn(exe, args, {
     cwd,
-    env: buildMavenEnv(),
+    env: mavenEnv,
     shell: process.platform === 'win32',
   });
   activeBuildProcess = child;
   void vscode.commands.executeCommand('setContext', 'kb.maven.buildRunning', true);
 
   child.stdout?.on('data', (chunk: Buffer) => {
-    output.append(chunk.toString('utf8'));
+    const text = chunk.toString('utf8');
+    buildOutput += text;
+    output.append(text);
   });
   child.stderr?.on('data', (chunk: Buffer) => {
-    output.append(chunk.toString('utf8'));
+    const text = chunk.toString('utf8');
+    buildOutput += text;
+    output.append(text);
   });
   child.on('error', (err) => {
-    output.appendLine(`[KB Maven] Failed to start process: ${err.message}`);
+    output.appendLine(`\n[KB Maven] Failed to start process: ${err.message}`);
     activeBuildProcess = undefined;
     void vscode.commands.executeCommand('setContext', 'kb.maven.buildRunning', false);
   });
-  child.on('exit', (code, signal) => {
+  child.on('close', (code, signal) => {
     const elapsedMs = Date.now() - startedAt;
     if (signal) {
       output.appendLine(`\n[KB Maven] Build cancelled (signal ${signal}) after ${elapsedMs}ms.`);
+    } else if (code === 0) {
+      output.appendLine(`\n[KB Maven] Build succeeded (${elapsedMs}ms).`);
+      mavenDiagnostics?.clear();
+      // Refresh kb-java diagnostics & generated sources (e.g. target/generated-sources/annotations)
+      void vscode.commands.executeCommand('kb.java.recheckWorkspace');
     } else {
-      output.appendLine(`\n[KB Maven] Build finished with exit code ${code} (${elapsedMs}ms).`);
+      const diagCount = publishMavenBuildDiagnostics(buildOutput);
+      output.appendLine(
+        `\n[KB Maven] Build finished with exit code ${code} (${elapsedMs}ms, ${diagCount} diagnostic(s) published).`
+      );
     }
     activeBuildProcess = undefined;
     void vscode.commands.executeCommand('setContext', 'kb.maven.buildRunning', false);
@@ -307,7 +476,8 @@ function stopRunningBuild(output: vscode.OutputChannel): void {
   output.appendLine('\n[KB Maven] Stopping running build...');
   proc.kill('SIGTERM');
   setTimeout(() => {
-    if (activeBuildProcess === proc && !proc.killed) {
+    if (activeBuildProcess === proc && proc.exitCode === null && proc.signalCode === null) {
+      output.appendLine('[KB Maven] Process did not exit after SIGTERM; sending SIGKILL.');
       proc.kill('SIGKILL');
     }
   }, 2000);
@@ -369,11 +539,21 @@ async function importAllMavenFolders(
   treeProvider: MavenTreeProvider,
   options: { forceRefresh?: boolean; downloadSources?: boolean } = {}
 ): Promise<void> {
+  if (options.forceRefresh === true || options.downloadSources === true) {
+    output.show(true);
+  }
+  output.appendLine('\n[KB Maven] Starting project import');
+  output.appendLine(
+    `  forceRefresh=${options.forceRefresh === true}, downloadSources=${options.downloadSources === true}`
+  );
+  logMavenConfiguration(output, 'Effective import configuration');
   const mavenDirs = resolveConfiguredProjectDirs();
   if (mavenDirs.length === 0) {
+    output.appendLine('[KB Maven] No Maven projects discovered; clear the Maven tree.');
     treeProvider.setWorkspaces([]);
     return;
   }
+  output.appendLine(`[KB Maven] Projects: ${mavenDirs.join(', ')}`);
 
   const javaExt = vscode.extensions.getExtension<KbJavaExtensionApi>('kb-lang.kb-java');
   if (!javaExt) {
@@ -456,6 +636,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('kb.maven.toggleOffline', async () => {
       const cfg = getMavenConfig();
       const next = !cfg.get<boolean>('offline', false);
+      output.appendLine(`\n[KB Maven] Toggle offline mode -> ${next}`);
       await cfg.update('offline', next, vscode.ConfigurationTarget.Workspace);
       treeProvider.setOfflineMode(next);
       void vscode.window.showInformationMessage(
@@ -465,6 +646,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('kb.maven.toggleSkipTests', async () => {
       const cfg = getMavenConfig();
       const next = !cfg.get<boolean>('skipTests', false);
+      output.appendLine(`\n[KB Maven] Toggle skipTests -> ${next}`);
       await cfg.update('skipTests', next, vscode.ConfigurationTarget.Workspace);
       treeProvider.setSkipTests(next);
       void vscode.window.showInformationMessage(
@@ -482,31 +664,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       } else {
         current.add(node.profileId);
       }
+      output.appendLine(
+        `\n[KB Maven] Toggle profile ${node.profileId} -> ${current.has(node.profileId) ? 'enabled' : 'disabled'}`
+      );
       await cfg.update('activeProfiles', Array.from(current), vscode.ConfigurationTarget.Workspace);
     }),
     vscode.commands.registerCommand('kb.maven.openPom', (node: MavenNode) =>
       openPomFile(node)
     ),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (
-        e.affectsConfiguration('kb.maven.projectPaths') ||
-        e.affectsConfiguration('kb.maven.javaHome') ||
-        e.affectsConfiguration('kb.maven.mavenHome') ||
-        e.affectsConfiguration('kb.maven.userSettingsFile') ||
-        e.affectsConfiguration('kb.maven.localRepository') ||
-        e.affectsConfiguration('kb.maven.offline') ||
-        e.affectsConfiguration('kb.maven.activeProfiles')
-      ) {
+      const changed = logChangedMavenConfiguration(output, e);
+      if (changed.length > 0) {
+        output.show(true);
+      }
+      if (changed.some((key) => key !== 'kb.maven.skipTests')) {
         void importAllMavenFolders(context, output, treeProvider);
-      } else if (e.affectsConfiguration('kb.maven.skipTests')) {
+      } else if (changed.includes('kb.maven.skipTests')) {
         treeProvider.setSkipTests(getMavenConfig().get<boolean>('skipTests', false));
       }
     })
   );
 
   const watcher = vscode.workspace.createFileSystemWatcher('**/pom.xml');
-  watcher.onDidChange(() => void importAllMavenFolders(context, output, treeProvider));
-  watcher.onDidCreate(() => void importAllMavenFolders(context, output, treeProvider));
+  watcher.onDidChange((uri) => {
+    output.appendLine(`\n[KB Maven] pom.xml changed: ${uri.fsPath}`);
+    void importAllMavenFolders(context, output, treeProvider);
+  });
+  watcher.onDidCreate((uri) => {
+    output.appendLine(`\n[KB Maven] pom.xml created: ${uri.fsPath}`);
+    void importAllMavenFolders(context, output, treeProvider);
+  });
   context.subscriptions.push(watcher);
 
   await importAllMavenFolders(context, output, treeProvider);

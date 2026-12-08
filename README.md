@@ -78,9 +78,12 @@ done
 
 ### 2. 日常使用
 - **打开项目**：用 VS Code 打开包含 `pom.xml` 或 `build.gradle(.kts)` 的项目根目录，插件会自动导入并同步 classpath 给 Java / Kotlin LSP；若项目位于子目录，可在侧边栏点击 `+`（Link Project）或配置 `projectPaths`。
+- **断点调试**：直接在 `.java` 编辑器左侧装订线点击设置断点，然后使用 `main` 方法上方的 **Debug** CodeLens、F5 或现有 `launch.json` 启动。调试配置支持标准 `"type": "java"`，也兼容 `"type": "kb-java"`；断点命中后会停在对应源码行。
+- **Class 文件断点**：对第三方或已编译代码使用 `kb-jar://`/`kb-class://` 反编译视图；在资源管理器中右键 `.class` 文件选择 **Open Decompiled Java**，随后可以像普通 Java 源码一样在反编译行上设置断点。
 - **执行构建**：
   - 点击侧边栏任务节点直接运行，或点击顶部终端图标 **Execute Goal / Task...** 输入任意命令（如 `clean package -DskipTests`、`clean build`）。
   - 查看下方 **输出（Output）** 面板中的 `KB Maven` / `KB Gradle` 通道获取实时日志；构建期间可点击停止图标随时取消。
+- **完整构建/导入日志**：`KB Maven` / `KB Gradle` Output 会保留导入配置快照、配置热更新来源、依赖解析与下载、JDK/Maven/Gradle 环境、完整 stdout/stderr 和最终退出状态。修改 `.vscode/settings.json` 中的 `kb.maven.javaHome` 或 `kb.gradle.javaHome` 时，会直接显示变更后的生效值和配置作用域。
 - **切换环境 / 仓库 / Profiles**：在 VS Code 设置中修改对应配置后会自动触发重新导入并刷新缓存；Maven Profiles 可直接在侧边栏 `Profiles` 节点下点击切换。
 
 ---
@@ -92,8 +95,11 @@ done
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `kb.java.serverPath` | `string` | `"kb-java-server"` | `kb-java-server` 可执行文件路径 |
+| `kb.java.javaHome` | `string` | `""` | 项目 JDK 目录，同时用于启动/调试 Java 进程；为空时使用 VS Code 进程的 JDK |
 | `kb.java.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-java-server --socket` 实例（`0` 表示使用 stdio） |
 | `kb.java.inlayHints.parameterNames` | `"literals" \| "none"` | `"literals"` | 方法与构造器调用的参数名 Inlay Hints 开关 |
+| `kb.java.run.buildBeforeLaunch` | `boolean` | `true` | 启动或重启前增量编译目标模块，确保断点与最新源码一致 |
+| `kb.java.run.console` | `"internalConsole" \| "integratedTerminal" \| "externalTerminal"` | `"internalConsole"` | Run/Debug 控制台位置 |
 
 ### KB Maven（`kb.maven.*`）
 
