@@ -41,7 +41,7 @@
   - 自动解析 `settings.xml` 中的 `<localRepository>`、`<mirrors>`（如国内镜像）、`<offline>` 与 `<activeProfiles>`。
 - **Profiles 管理**：自动读取 `pom.xml` 中的 `<profiles>`，支持在侧边栏一键勾选/取消激活状态，并同步作用于依赖解析与 Goal 执行。
 - **极速本地导入与按需下载源码**：导入阶段仅做本地解析（不再被缺失 `-sources.jar` 的远程请求阻塞），需要时可通过侧边栏 **Download Sources** 按钮按需拉取源码包。
-- **IDEA 风格侧边栏**：根级全局 Lifecycle、模块级 Lifecycle、依赖树（`groupId:artifactId:version [scope]`）、Source Roots、一键切换 `-o` 离线模式与 `-DskipTests`。
+- **IDEA 风格侧边栏**：Clean / Default / Site 完整生命周期、effective POM 插件及其 execution/goal、依赖树（`groupId:artifactId:version [scope]`）、Local / Central / Remote / Plugin Repositories、Source Roots、一键切换 `-o` 离线模式与 `-DskipTests`。
 
 ### 3. Gradle 插件（`kb-gradle` + `kb-gradle-server`）
 - **插件托管执行 & Output 面板流式日志**：由插件直接拉起 `gradle`/`gradlew` 执行 Task，纯文本实时输出到 **`KB Gradle`** Output 面板，支持 **Execute Gradle Task...** 与 **Stop Running Gradle Build**。
@@ -114,6 +114,7 @@ code --install-extension "./kb-maven/kb-maven-0.1.0.vsix" --force
 | `kb.maven.userSettingsFile` | `string` | `""` | 挂载自定义 `settings.xml` 路径（导入与执行均生效，对应 `-s` 参数与镜像/仓库解析） |
 | `kb.maven.localRepository` | `string` | `""` | 指定本地仓库路径；为空时自动读取 `settings.xml` 中的 `<localRepository>`，再回退 `~/.m2/repository` |
 | `kb.maven.offline` | `boolean` | `false` | 离线模式（`-o`），同时作用于导入与 Goal 执行 |
+| `kb.maven.showBasicPhases` | `boolean` | `true` | Lifecycle 仅显示常用阶段；关闭后显示 Clean、Default、Site 的完整阶段 |
 | `kb.maven.skipTests` | `boolean` | `false` | 执行 Goal 时自动附加 `-DskipTests` |
 | `kb.maven.activeProfiles` | `string[]` | `[]` | 激活的 Maven Profile ID 列表（导入与执行均生效，可在侧边栏点击切换） |
 | `kb.maven.serverPath` | `string` | `"kb-maven-server"` | 可选的外部 `kb-maven-server` 覆盖路径；默认使用内置后端 |

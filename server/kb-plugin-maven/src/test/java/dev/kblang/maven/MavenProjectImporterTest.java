@@ -33,6 +33,58 @@ class MavenProjectImporterTest {
                     <properties>
                         <maven.compiler.release>21</maven.compiler.release>
                     </properties>
+                    <repositories>
+                        <repository>
+                            <id>test-central</id>
+                            <url>https://repo.maven.apache.org/maven2/</url>
+                        </repository>
+                    </repositories>
+                    <pluginRepositories>
+                        <pluginRepository>
+                            <id>test-plugins</id>
+                            <url>https://repo.maven.apache.org/maven2/</url>
+                        </pluginRepository>
+                    </pluginRepositories>
+                    <build>
+                        <pluginManagement>
+                            <plugins>
+                                <plugin>
+                                    <groupId>org.apache.maven.plugins</groupId>
+                                    <artifactId>maven-compiler-plugin</artifactId>
+                                    <version>3.13.0</version>
+                                </plugin>
+                            </plugins>
+                        </pluginManagement>
+                        <plugins>
+                            <plugin>
+                                <groupId>org.apache.maven.plugins</groupId>
+                                <artifactId>maven-compiler-plugin</artifactId>
+                                <executions>
+                                    <execution>
+                                        <id>custom-compile</id>
+                                        <phase>process-classes</phase>
+                                        <goals>
+                                            <goal>compile</goal>
+                                        </goals>
+                                    </execution>
+                                </executions>
+                            </plugin>
+                            <plugin>
+                                <groupId>org.springframework.boot</groupId>
+                                <artifactId>spring-boot-maven-plugin</artifactId>
+                                <version>3.5.10</version>
+                                <executions>
+                                    <execution>
+                                        <id>repackage</id>
+                                        <phase>package</phase>
+                                        <goals>
+                                            <goal>repackage</goal>
+                                        </goals>
+                                    </execution>
+                                </executions>
+                            </plugin>
+                        </plugins>
+                    </build>
                     <dependencies>
                         <dependency>
                             <groupId>org.slf4j</groupId>
@@ -53,9 +105,30 @@ class MavenProjectImporterTest {
         assertEquals("21", ctx.getTargetJavaVersion());
         assertEquals(1, ctx.getModules().size());
         assertTrue(ctx.getModules().get(0).getSourceRoots().stream()
-                .anyMatch(s -> s.endsWith("src/main/java")));
+                .anyMatch(s -> s.replace('\\', '/').endsWith("src/main/java")));
         assertTrue(ctx.getModules().get(0).getClasspath().stream()
                 .anyMatch(cp -> cp.contains("slf4j-api")));
+        var module = ctx.getModules().get(0);
+        assertTrue(module.getTasks().stream().anyMatch(task -> "deploy".equals(task.getName())));
+        assertTrue(module.getTasks().stream().anyMatch(task -> "clean".equals(task.getGroup())));
+        assertTrue(module.getTasks().stream().anyMatch(task -> "default".equals(task.getGroup())));
+        assertTrue(module.getTasks().stream().anyMatch(task -> "site".equals(task.getGroup())));
+        var compiler = module.getPlugins().stream()
+                .filter(plugin -> "maven-compiler-plugin".equals(plugin.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("3.13.0", compiler.getVersion());
+        assertTrue(compiler.getExecutions().stream()
+                .anyMatch(execution -> "custom-compile".equals(execution.getId())
+                        && "process-classes".equals(execution.getPhase())
+                        && execution.getGoals().contains("compile")));
+        assertTrue(module.getPlugins().stream()
+                .anyMatch(plugin -> "spring-boot-maven-plugin".equals(plugin.getArtifactId())));
+        assertTrue(ctx.getRepositories().stream().anyMatch(repository -> "local".equals(repository.getType())));
+        assertTrue(ctx.getRepositories().stream()
+                .anyMatch(repository -> "test-central".equals(repository.getId())));
+        assertTrue(ctx.getRepositories().stream()
+                .anyMatch(repository -> "test-plugins".equals(repository.getId())));
     }
 
     @Test
@@ -148,6 +221,7 @@ class MavenProjectImporterTest {
         assertTrue(appModule.getDependencies().stream().anyMatch(d -> "mod-common".equals(d.getArtifactId())),
                 "Expected reactor sibling mod-common in mod-app dependency tree");
         assertTrue(appModule.getGeneratedSourceRoots().stream()
+                        .map(path -> path.replace('\\', '/'))
                         .anyMatch(r -> r.endsWith("mod-app/target/generated-sources/annotations")),
                 "Expected default Maven generated-sources/annotations root");
     }
@@ -189,7 +263,9 @@ class MavenProjectImporterTest {
         var mod = ctx.getModules().get(0);
         assertTrue(mod.getAnnotationProcessorPath().stream().anyMatch(p -> p.contains("slf4j-api")),
                 "Expected annotationProcessorPath resolved via Aether, got: " + mod.getAnnotationProcessorPath());
-        assertTrue(mod.getGeneratedSourceRoots().stream().anyMatch(r -> r.endsWith("target/custom-apt-src")),
+        assertTrue(mod.getGeneratedSourceRoots().stream()
+                        .map(path -> path.replace('\\', '/'))
+                        .anyMatch(r -> r.endsWith("target/custom-apt-src")),
                 "Expected custom generatedSourcesDirectory, got: " + mod.getGeneratedSourceRoots());
     }
 }

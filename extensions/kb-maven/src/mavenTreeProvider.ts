@@ -18,6 +18,30 @@ export interface DependencyInfo {
   children?: DependencyInfo[];
 }
 
+export interface PluginExecutionInfo {
+  id: string;
+  phase?: string;
+  goals: string[];
+  inherited?: boolean;
+}
+
+export interface PluginInfo {
+  groupId: string;
+  artifactId: string;
+  version?: string;
+  lifecycleBinding?: boolean;
+  executions: PluginExecutionInfo[];
+}
+
+export interface RepositoryInfo {
+  id: string;
+  url: string;
+  layout?: string;
+  type: string;
+  releasesEnabled?: boolean;
+  snapshotsEnabled?: boolean;
+}
+
 export interface ModuleInfo {
   name: string;
   rootDir: string;
@@ -29,6 +53,7 @@ export interface ModuleInfo {
   sourceJars: string[];
   tasks?: BuildTaskInfo[];
   dependencies?: DependencyInfo[];
+  plugins?: PluginInfo[];
   outputDir?: string;
 }
 
@@ -41,6 +66,7 @@ export interface WorkspaceContext {
   availableProfiles?: string[];
   activeProfiles?: string[];
   effectiveLocalRepository?: string;
+  repositories?: RepositoryInfo[];
   fromCache?: boolean;
   importDurationMs?: number;
 }
@@ -51,7 +77,27 @@ export type MavenNode =
   | { kind: 'profile'; context: WorkspaceContext; profileId: string; active: boolean }
   | { kind: 'module'; context: WorkspaceContext; module: ModuleInfo }
   | { kind: 'lifecycleFolder'; context: WorkspaceContext; module: ModuleInfo; isRoot?: boolean }
+  | {
+      kind: 'lifecycleGroup';
+      context: WorkspaceContext;
+      module: ModuleInfo;
+      group: string;
+      tasks: BuildTaskInfo[];
+      isRoot?: boolean;
+    }
   | { kind: 'goal'; context: WorkspaceContext; module: ModuleInfo; task: BuildTaskInfo; isRoot?: boolean }
+  | { kind: 'pluginsFolder'; context: WorkspaceContext; module: ModuleInfo; isRoot?: boolean }
+  | { kind: 'plugin'; context: WorkspaceContext; module: ModuleInfo; plugin: PluginInfo }
+  | {
+      kind: 'pluginExecution';
+      context: WorkspaceContext;
+      module: ModuleInfo;
+      plugin: PluginInfo;
+      execution: PluginExecutionInfo;
+    }
+  | { kind: 'repositoriesFolder'; context: WorkspaceContext }
+  | { kind: 'repositoryGroup'; context: WorkspaceContext; type: string; repositories: RepositoryInfo[] }
+  | { kind: 'repository'; repository: RepositoryInfo }
   | { kind: 'depsFolder'; module: ModuleInfo }
   | { kind: 'depNode'; dep: DependencyInfo }
   | { kind: 'dep'; jarPath: string }
@@ -59,15 +105,66 @@ export type MavenNode =
   | { kind: 'sourceRoot'; dirPath: string; isTest: boolean };
 
 const DEFAULT_LIFECYCLE: BuildTaskInfo[] = [
-  { name: 'clean', path: 'clean', group: 'lifecycle', description: 'Clean build output' },
-  { name: 'validate', path: 'validate', group: 'lifecycle', description: 'Validate project' },
-  { name: 'compile', path: 'compile', group: 'lifecycle', description: 'Compile main sources' },
-  { name: 'test', path: 'test', group: 'lifecycle', description: 'Run unit tests' },
-  { name: 'package', path: 'package', group: 'lifecycle', description: 'Package artifact' },
-  { name: 'verify', path: 'verify', group: 'lifecycle', description: 'Run integration checks' },
-  { name: 'install', path: 'install', group: 'lifecycle', description: 'Install to local ~/.m2' },
-  { name: 'site', path: 'site', group: 'lifecycle', description: 'Generate project site' },
+  { name: 'pre-clean', path: 'pre-clean', group: 'clean', description: 'Execute before clean' },
+  { name: 'clean', path: 'clean', group: 'clean', description: 'Clean build output' },
+  { name: 'post-clean', path: 'post-clean', group: 'clean', description: 'Execute after clean' },
+  { name: 'validate', path: 'validate', group: 'default', description: 'Validate project' },
+  { name: 'initialize', path: 'initialize', group: 'default', description: 'Initialize build state' },
+  { name: 'generate-sources', path: 'generate-sources', group: 'default', description: 'Generate source code' },
+  { name: 'process-sources', path: 'process-sources', group: 'default', description: 'Process source code' },
+  { name: 'generate-resources', path: 'generate-resources', group: 'default', description: 'Generate resources' },
+  { name: 'process-resources', path: 'process-resources', group: 'default', description: 'Process resources' },
+  { name: 'compile', path: 'compile', group: 'default', description: 'Compile main sources' },
+  { name: 'process-classes', path: 'process-classes', group: 'default', description: 'Post-process classes' },
+  { name: 'generate-test-sources', path: 'generate-test-sources', group: 'default', description: 'Generate test sources' },
+  { name: 'process-test-sources', path: 'process-test-sources', group: 'default', description: 'Process test sources' },
+  { name: 'generate-test-resources', path: 'generate-test-resources', group: 'default', description: 'Generate test resources' },
+  { name: 'process-test-resources', path: 'process-test-resources', group: 'default', description: 'Process test resources' },
+  { name: 'test-compile', path: 'test-compile', group: 'default', description: 'Compile tests' },
+  { name: 'process-test-classes', path: 'process-test-classes', group: 'default', description: 'Post-process test classes' },
+  { name: 'test', path: 'test', group: 'default', description: 'Run unit tests' },
+  { name: 'prepare-package', path: 'prepare-package', group: 'default', description: 'Prepare package' },
+  { name: 'package', path: 'package', group: 'default', description: 'Package artifact' },
+  { name: 'pre-integration-test', path: 'pre-integration-test', group: 'default', description: 'Prepare integration tests' },
+  { name: 'integration-test', path: 'integration-test', group: 'default', description: 'Run integration tests' },
+  { name: 'post-integration-test', path: 'post-integration-test', group: 'default', description: 'Finalize integration tests' },
+  { name: 'verify', path: 'verify', group: 'default', description: 'Verify artifact' },
+  { name: 'install', path: 'install', group: 'default', description: 'Install to local repository' },
+  { name: 'deploy', path: 'deploy', group: 'default', description: 'Deploy to remote repository' },
+  { name: 'pre-site', path: 'pre-site', group: 'site', description: 'Prepare site generation' },
+  { name: 'site', path: 'site', group: 'site', description: 'Generate project site' },
+  { name: 'post-site', path: 'post-site', group: 'site', description: 'Finalize site generation' },
+  { name: 'site-deploy', path: 'site-deploy', group: 'site', description: 'Deploy project site' },
 ];
+
+const BASIC_PHASES = new Set([
+  'clean',
+  'validate',
+  'compile',
+  'test',
+  'package',
+  'verify',
+  'install',
+  'deploy',
+  'site',
+]);
+
+const LIFECYCLE_LABELS: Record<string, string> = {
+  clean: 'Clean Lifecycle',
+  default: 'Default Lifecycle',
+  site: 'Site Lifecycle',
+};
+
+function pluginGoalTask(plugin: PluginInfo, goal: string): BuildTaskInfo {
+  const groupId = plugin.groupId || 'org.apache.maven.plugins';
+  const version = plugin.version ? `:${plugin.version}` : '';
+  return {
+    name: goal,
+    path: `${groupId}:${plugin.artifactId}${version}:${goal}`,
+    group: 'plugin',
+    description: `${plugin.artifactId}:${goal}`,
+  };
+}
 
 export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<MavenNode | undefined>();
@@ -79,6 +176,10 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
 
   setWorkspaces(contexts: WorkspaceContext[]): void {
     this.workspaces = contexts;
+    this.onDidChangeTreeDataEmitter.fire(undefined);
+  }
+
+  refresh(): void {
     this.onDidChangeTreeDataEmitter.fire(undefined);
   }
 
@@ -102,6 +203,12 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
 
   isOfflineMode(): boolean {
     return this.offlineMode;
+  }
+
+  private showBasicPhases(): boolean {
+    return vscode.workspace
+      .getConfiguration('kb.maven')
+      .get<boolean>('showBasicPhases', true);
   }
 
   getTreeItem(element: MavenNode): vscode.TreeItem {
@@ -148,7 +255,8 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           vscode.TreeItemCollapsibleState.Collapsed
         );
         const depCount = element.module.dependencies?.length || element.module.classpath.length;
-        item.description = `${depCount} deps`;
+        const pluginCount = element.module.plugins?.length ?? 0;
+        item.description = `${depCount} deps · ${pluginCount} plugins`;
         item.tooltip = element.module.rootDir;
         item.iconPath = new vscode.ThemeIcon('symbol-module');
         item.contextValue = 'mavenModule';
@@ -158,6 +266,15 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         const label = element.isRoot ? 'Lifecycle (Global)' : 'Lifecycle';
         const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
         item.iconPath = new vscode.ThemeIcon('debug-restart');
+        return item;
+      }
+      case 'lifecycleGroup': {
+        const item = new vscode.TreeItem(
+          LIFECYCLE_LABELS[element.group] ?? element.group,
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.tasks.length}`;
+        item.iconPath = new vscode.ThemeIcon('run');
         return item;
       }
       case 'goal': {
@@ -170,6 +287,84 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           title: 'Run Maven Goal',
           arguments: [element],
         };
+        return item;
+      }
+      case 'pluginsFolder': {
+        const count = element.module.plugins?.length ?? 0;
+        const item = new vscode.TreeItem(
+          element.isRoot ? 'Plugins (Global)' : 'Plugins',
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${count}`;
+        item.iconPath = new vscode.ThemeIcon('extensions');
+        return item;
+      }
+      case 'plugin': {
+        const hasExecutions = (element.plugin.executions?.length ?? 0) > 0;
+        const item = new vscode.TreeItem(
+          element.plugin.artifactId,
+          hasExecutions
+            ? vscode.TreeItemCollapsibleState.Collapsed
+            : vscode.TreeItemCollapsibleState.None
+        );
+        item.description = element.plugin.version
+          ? element.plugin.version
+          : element.plugin.lifecycleBinding
+            ? 'default binding'
+            : 'version managed';
+        item.tooltip = [
+          `${element.plugin.groupId}:${element.plugin.artifactId}${element.plugin.version ? `:${element.plugin.version}` : ''}`,
+          element.plugin.lifecycleBinding ? 'Bound by the default Maven lifecycle' : undefined,
+        ].filter(Boolean).join('\n');
+        item.iconPath = new vscode.ThemeIcon('package');
+        return item;
+      }
+      case 'pluginExecution': {
+        const item = new vscode.TreeItem(
+          element.execution.id || element.execution.phase || 'execution',
+          (element.execution.goals?.length ?? 0) > 0
+            ? vscode.TreeItemCollapsibleState.Collapsed
+            : vscode.TreeItemCollapsibleState.None
+        );
+        item.description = element.execution.phase
+          ? `phase: ${element.execution.phase}`
+          : '';
+        item.tooltip = `${element.plugin.artifactId}:${element.execution.goals.join(', ')}`;
+        item.iconPath = new vscode.ThemeIcon('symbol-event');
+        return item;
+      }
+      case 'repositoriesFolder': {
+        const item = new vscode.TreeItem(
+          'Repositories',
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.context.repositories?.length ?? 0}`;
+        item.iconPath = new vscode.ThemeIcon('database');
+        return item;
+      }
+      case 'repositoryGroup': {
+        const item = new vscode.TreeItem(
+          element.type,
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.repositories.length}`;
+        item.iconPath = new vscode.ThemeIcon('server');
+        return item;
+      }
+      case 'repository': {
+        const item = new vscode.TreeItem(
+          element.repository.id,
+          vscode.TreeItemCollapsibleState.None
+        );
+        item.description = element.repository.type;
+        item.tooltip = [
+          element.repository.url,
+          `releases: ${element.repository.releasesEnabled !== false}`,
+          `snapshots: ${element.repository.snapshotsEnabled !== false}`,
+        ].join('\n');
+        item.iconPath = new vscode.ThemeIcon(
+          element.repository.type === 'local' ? 'folder-library' : 'cloud'
+        );
         return item;
       }
       case 'depsFolder': {
@@ -241,6 +436,17 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
             module: rootModule,
             isRoot: true,
           });
+          if ((rootModule.plugins?.length ?? 0) > 0) {
+            children.push({
+              kind: 'pluginsFolder',
+              context: element.context,
+              module: rootModule,
+              isRoot: true,
+            });
+          }
+        }
+        if ((element.context.repositories?.length ?? 0) > 0) {
+          children.push({ kind: 'repositoriesFolder', context: element.context });
         }
         for (const module of element.context.modules) {
           children.push({ kind: 'module', context: element.context, module });
@@ -259,6 +465,13 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
       case 'module':
         return [
           { kind: 'lifecycleFolder', context: element.context, module: element.module },
+          ...((element.module.plugins?.length ?? 0) > 0
+            ? [{
+                kind: 'pluginsFolder' as const,
+                context: element.context,
+                module: element.module,
+              }]
+            : []),
           { kind: 'depsFolder', module: element.module },
           { kind: 'sourcesFolder', module: element.module },
         ];
@@ -266,14 +479,88 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         const tasks = element.module.tasks && element.module.tasks.length > 0
           ? element.module.tasks
           : DEFAULT_LIFECYCLE;
-        return tasks.map((task) => ({
+        const visibleTasks = this.showBasicPhases()
+          ? tasks.filter((task) => BASIC_PHASES.has(task.name))
+          : tasks;
+        const groups = new Map<string, BuildTaskInfo[]>();
+        for (const task of visibleTasks) {
+          const group = task.group || 'default';
+          const entries = groups.get(group) ?? [];
+          entries.push(task);
+          groups.set(group, entries);
+        }
+        const order = ['clean', 'default', 'site'];
+        return Array.from(groups.entries())
+          .sort(([left], [right]) => {
+            const leftIndex = order.indexOf(left);
+            const rightIndex = order.indexOf(right);
+            return (leftIndex < 0 ? order.length : leftIndex)
+              - (rightIndex < 0 ? order.length : rightIndex);
+          })
+          .map(([group, groupTasks]) => ({
+            kind: 'lifecycleGroup',
+            context: element.context,
+            module: element.module,
+            group,
+            tasks: groupTasks,
+            isRoot: element.isRoot,
+          }));
+      }
+      case 'lifecycleGroup':
+        return element.tasks.map((task) => ({
           kind: 'goal',
           context: element.context,
           module: element.module,
           task,
           isRoot: element.isRoot,
         }));
+      case 'pluginsFolder':
+        return (element.module.plugins ?? []).map((plugin) => ({
+          kind: 'plugin',
+          context: element.context,
+          module: element.module,
+          plugin,
+        }));
+      case 'plugin':
+        return (element.plugin.executions ?? []).map((execution) => ({
+          kind: 'pluginExecution',
+          context: element.context,
+          module: element.module,
+          plugin: element.plugin,
+          execution,
+        }));
+      case 'pluginExecution':
+        return (element.execution.goals ?? []).map((goal) => ({
+          kind: 'goal',
+          context: element.context,
+          module: element.module,
+          task: pluginGoalTask(element.plugin, goal),
+        }));
+      case 'repositoriesFolder': {
+        const repositories = element.context.repositories ?? [];
+        const result: MavenNode[] = repositories
+          .filter((repository) => repository.type === 'local')
+          .map((repository) => ({ kind: 'repository', repository }));
+        const groups: Array<[string, string]> = [
+          ['central', 'Central'],
+          ['remote', 'Remote Repositories'],
+          ['plugin', 'Plugin Repositories'],
+        ];
+        for (const [type, label] of groups) {
+          const matching = repositories.filter((repository) => repository.type === type);
+          if (matching.length > 0) {
+            result.push({
+              kind: 'repositoryGroup',
+              context: element.context,
+              type: label,
+              repositories: matching,
+            });
+          }
+        }
+        return result;
       }
+      case 'repositoryGroup':
+        return element.repositories.map((repository) => ({ kind: 'repository', repository }));
       case 'depsFolder': {
         if (element.module.dependencies && element.module.dependencies.length > 0) {
           return element.module.dependencies.map((dep) => ({ kind: 'depNode', dep }));

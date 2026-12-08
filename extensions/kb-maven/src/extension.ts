@@ -46,6 +46,7 @@ const MAVEN_CONFIG_KEYS = [
   'kb.maven.userSettingsFile',
   'kb.maven.localRepository',
   'kb.maven.offline',
+  'kb.maven.showBasicPhases',
   'kb.maven.skipTests',
   'kb.maven.activeProfiles',
   'kb.maven.serverPath',
@@ -675,10 +676,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (changed.length > 0) {
         output.show(true);
       }
-      if (changed.some((key) => key !== 'kb.maven.skipTests')) {
+      const requiresImport = changed.some(
+        (key) => key !== 'kb.maven.skipTests' && key !== 'kb.maven.showBasicPhases'
+      );
+      if (requiresImport) {
         void importAllMavenFolders(context, output, treeProvider);
       } else if (changed.includes('kb.maven.skipTests')) {
         treeProvider.setSkipTests(getMavenConfig().get<boolean>('skipTests', false));
+      } else if (changed.includes('kb.maven.showBasicPhases')) {
+        treeProvider.refresh();
       }
     })
   );

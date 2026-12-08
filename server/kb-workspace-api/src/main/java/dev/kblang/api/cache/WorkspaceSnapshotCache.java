@@ -28,7 +28,7 @@ import java.util.TreeMap;
 public final class WorkspaceSnapshotCache {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final int CACHE_SCHEMA_VERSION = 4;
+    private static final int CACHE_SCHEMA_VERSION = 5;
     private static final Set<String> IGNORED_DIRS = Set.of(
             ".git", ".gradle", ".idea", ".vscode", "target", "build", "out", "node_modules"
     );

@@ -18,6 +18,7 @@ public class WorkspaceContext {
     private List<String> availableProfiles = new ArrayList<>();
     private List<String> activeProfiles = new ArrayList<>();
     private String effectiveLocalRepository;
+    private List<RepositoryInfo> repositories = new ArrayList<>();
     private boolean fromCache;
     private long importDurationMs;
 
@@ -102,6 +103,14 @@ public class WorkspaceContext {
         this.effectiveLocalRepository = effectiveLocalRepository;
     }
 
+    public List<RepositoryInfo> getRepositories() {
+        return repositories;
+    }
+
+    public void setRepositories(List<RepositoryInfo> repositories) {
+        this.repositories = repositories != null ? repositories : new ArrayList<>();
+    }
+
     public boolean isFromCache() {
         return fromCache;
     }
@@ -126,11 +135,25 @@ public class WorkspaceContext {
                 && Objects.equals(projectRoot, that.projectRoot)
                 && Objects.equals(buildTool, that.buildTool)
                 && Objects.equals(targetJavaVersion, that.targetJavaVersion)
-                && Objects.equals(modules, that.modules);
+                && Objects.equals(modules, that.modules)
+                && Objects.equals(availableProfiles, that.availableProfiles)
+                && Objects.equals(activeProfiles, that.activeProfiles)
+                && Objects.equals(effectiveLocalRepository, that.effectiveLocalRepository)
+                && Objects.equals(repositories, that.repositories);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(workspaceId, projectRoot, buildTool, targetJavaVersion, modules);
+        return Objects.hash(
+                workspaceId,
+                projectRoot,
+                buildTool,
+                targetJavaVersion,
+                modules,
+                availableProfiles,
+                activeProfiles,
+                effectiveLocalRepository,
+                repositories
+        );
     }
 }

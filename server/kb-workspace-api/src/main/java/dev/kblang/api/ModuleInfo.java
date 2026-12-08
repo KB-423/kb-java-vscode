@@ -20,6 +20,7 @@ public class ModuleInfo {
     private List<String> annotationProcessorPath = new ArrayList<>();
     private List<BuildTaskInfo> tasks = new ArrayList<>();
     private List<DependencyInfo> dependencies = new ArrayList<>();
+    private List<PluginInfo> plugins = new ArrayList<>();
     private String outputDir;
 
     public ModuleInfo() {
@@ -126,6 +127,14 @@ public class ModuleInfo {
         this.dependencies = dependencies != null ? dependencies : new ArrayList<>();
     }
 
+    public List<PluginInfo> getPlugins() {
+        return plugins;
+    }
+
+    public void setPlugins(List<PluginInfo> plugins) {
+        this.plugins = plugins != null ? plugins : new ArrayList<>();
+    }
+
     public String getOutputDir() {
         return outputDir;
     }
@@ -146,6 +155,7 @@ public class ModuleInfo {
                 && Objects.equals(classpath, that.classpath)
                 && Objects.equals(runtimeClasspath, that.runtimeClasspath)
                 && Objects.equals(sourceJars, that.sourceJars)
+                && Objects.equals(plugins, that.plugins)
                 && Objects.equals(outputDir, that.outputDir);
     }
 
@@ -160,6 +170,7 @@ public class ModuleInfo {
                 classpath,
                 runtimeClasspath,
                 sourceJars,
+                plugins,
                 outputDir
         );
     }

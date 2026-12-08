@@ -87,7 +87,33 @@ kb-java-vscode/
       "resourceRoots": ["string (资源目录绝对路径)"],
       "classpath": ["string (依赖 JAR 或 class 目录绝对路径)"],
       "sourceJars": ["string (对应的 -sources.jar 绝对路径)"],
-      "outputDir": "string (编译输出目录绝对路径，可空)"
+      "outputDir": "string (编译输出目录绝对路径，可空)",
+      "plugins": [
+        {
+          "groupId": "string",
+          "artifactId": "string",
+          "version": "string (可空)",
+          "lifecycleBinding": "boolean (是否来自 packaging 默认绑定)",
+          "executions": [
+            {
+              "id": "string",
+              "phase": "string (可空)",
+              "goals": ["string"],
+              "inherited": "boolean"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "repositories": [
+    {
+      "id": "string",
+      "url": "string",
+      "layout": "default",
+      "type": "local | central | remote | plugin",
+      "releasesEnabled": "boolean",
+      "snapshotsEnabled": "boolean"
     }
   ]
 }
