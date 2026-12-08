@@ -13,8 +13,14 @@ export interface DependencyInfo {
   artifactId: string;
   version: string;
   scope?: string;
+  type?: string;
+  classifier?: string;
+  optional?: boolean;
+  direct?: boolean;
+  depth?: number;
   jarPath?: string;
   sourceJarPath?: string;
+  exclusions?: string[];
   children?: DependencyInfo[];
 }
 
@@ -79,6 +85,12 @@ export type MavenNode =
   | { kind: 'profilesFolder'; context: WorkspaceContext }
   | { kind: 'profile'; context: WorkspaceContext; profileId: string; active: boolean }
   | { kind: 'module'; context: WorkspaceContext; module: ModuleInfo }
+  | {
+      kind: 'moduleDirectoryGroup';
+      context: WorkspaceContext;
+      directory: string;
+      modules: ModuleInfo[];
+    }
   | { kind: 'lifecycleFolder'; context: WorkspaceContext; module: ModuleInfo; isRoot?: boolean }
   | {
       kind: 'lifecycleGroup';
@@ -102,6 +114,24 @@ export type MavenNode =
   | { kind: 'repositoryGroup'; context: WorkspaceContext; type: string; repositories: RepositoryInfo[] }
   | { kind: 'repository'; repository: RepositoryInfo }
   | { kind: 'depsFolder'; module: ModuleInfo }
+  | { kind: 'depScopeGroup'; module: ModuleInfo; scope: string; dependencies: DependencyInfo[] }
+  | {
+      kind: 'depConflictGroup';
+      module: ModuleInfo;
+      conflicts: Array<{
+        groupId: string;
+        artifactId: string;
+        versions: string[];
+      }>;
+    }
+  | {
+      kind: 'depConflict';
+      conflict: {
+        groupId: string;
+        artifactId: string;
+        versions: string[];
+      };
+    }
   | { kind: 'depNode'; dep: DependencyInfo }
   | { kind: 'dep'; jarPath: string }
   | { kind: 'sourcesFolder'; module: ModuleInfo }
@@ -169,6 +199,49 @@ function pluginGoalTask(plugin: PluginInfo, goal: string): BuildTaskInfo {
   };
 }
 
+function dependencyScope(dependency: DependencyInfo): string {
+  const scope = (dependency.scope ?? 'compile').toLowerCase();
+  if (scope === 'provided' || scope === 'runtime' || scope === 'test') {
+    return scope;
+  }
+  return scope === 'system' ? 'compile' : scope;
+}
+
+function dependencyConflicts(dependencies: DependencyInfo[]): Array<{
+  groupId: string;
+  artifactId: string;
+  versions: string[];
+}> {
+  const versions = new Map<string, Set<string>>();
+  const visit = (dependency: DependencyInfo): void => {
+    const key = `${dependency.groupId}:${dependency.artifactId}`;
+    const found = versions.get(key) ?? new Set<string>();
+    if (dependency.version) {
+      found.add(dependency.version);
+    }
+    versions.set(key, found);
+    for (const child of dependency.children ?? []) {
+      visit(child);
+    }
+  };
+  for (const dependency of dependencies) {
+    visit(dependency);
+  }
+  return Array.from(versions.entries())
+    .filter(([, found]) => found.size > 1)
+    .map(([key, found]) => {
+      const separator = key.indexOf(':');
+      return {
+        groupId: key.substring(0, separator),
+        artifactId: key.substring(separator + 1),
+        versions: Array.from(found).sort(),
+      };
+    })
+    .sort((left, right) =>
+      `${left.groupId}:${left.artifactId}`.localeCompare(`${right.groupId}:${right.artifactId}`)
+    );
+}
+
 export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<MavenNode | undefined>();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
@@ -229,6 +302,12 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
     return details.join(' · ');
   }
 
+  private groupModulesByDirectory(): boolean {
+    return vscode.workspace
+      .getConfiguration('kb.maven')
+      .get<boolean>('groupModulesByDirectory', false);
+  }
+
   getTreeItem(element: MavenNode): vscode.TreeItem {
     switch (element.kind) {
       case 'workspace': {
@@ -278,6 +357,15 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         item.contextValue = 'mavenModule';
         return item;
       }
+      case 'moduleDirectoryGroup': {
+        const item = new vscode.TreeItem(
+          element.directory,
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.modules.length}`;
+        item.iconPath = new vscode.ThemeIcon('folder');
+        return item;
+      }
       case 'lifecycleFolder': {
         const label = element.isRoot ? 'Lifecycle (Global)' : 'Lifecycle';
         const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
@@ -296,6 +384,20 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
       case 'goal': {
         const item = new vscode.TreeItem(element.task.name, vscode.TreeItemCollapsibleState.None);
         item.tooltip = element.task.description || element.task.path;
+        const cfg = vscode.workspace.getConfiguration(
+          'kb.maven',
+          vscode.Uri.file(element.module.rootDir)
+        );
+        const hookLabels: string[] = [];
+        if (cfg.get<string[]>('beforeBuildGoals', []).includes(element.task.path)) {
+          hookLabels.push('Before');
+        }
+        if (cfg.get<string[]>('afterBuildGoals', []).includes(element.task.path)) {
+          hookLabels.push('After');
+        }
+        item.description = hookLabels.length > 0
+          ? `${hookLabels.join(' / ')} Build`
+          : '';
         item.iconPath = new vscode.ThemeIcon('gear');
         item.contextValue = 'mavenGoal';
         item.command = {
@@ -392,6 +494,34 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         item.iconPath = new vscode.ThemeIcon('library');
         return item;
       }
+      case 'depScopeGroup': {
+        const item = new vscode.TreeItem(
+          `${element.scope.charAt(0).toUpperCase()}${element.scope.slice(1)} Scope`,
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.dependencies.length}`;
+        item.iconPath = new vscode.ThemeIcon('layers');
+        return item;
+      }
+      case 'depConflictGroup': {
+        const item = new vscode.TreeItem(
+          'Version Conflicts',
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.conflicts.length}`;
+        item.iconPath = new vscode.ThemeIcon('warning');
+        return item;
+      }
+      case 'depConflict': {
+        const item = new vscode.TreeItem(
+          `${element.conflict.groupId}:${element.conflict.artifactId}`,
+          vscode.TreeItemCollapsibleState.None
+        );
+        item.description = element.conflict.versions.join(', ');
+        item.tooltip = `Resolved versions: ${element.conflict.versions.join(', ')}`;
+        item.iconPath = new vscode.ThemeIcon('warning');
+        return item;
+      }
       case 'depNode': {
         const hasChildren = (element.dep.children?.length ?? 0) > 0;
         const label = `${element.dep.groupId}:${element.dep.artifactId}:${element.dep.version}`;
@@ -399,8 +529,24 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           label,
           hasChildren ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None
         );
-        item.description = element.dep.scope ? `[${element.dep.scope}]` : '';
-        item.tooltip = element.dep.jarPath || label;
+        const flags = [
+          element.dep.direct ? 'direct' : 'transitive',
+          element.dep.optional ? 'optional' : undefined,
+          element.dep.classifier ? `classifier: ${element.dep.classifier}` : undefined,
+          element.dep.type && element.dep.type !== 'jar' ? element.dep.type : undefined,
+          element.dep.sourceJarPath ? undefined : 'no sources',
+        ].filter(Boolean);
+        item.description = flags.join(' · ');
+        item.tooltip = [
+          label,
+          `scope: ${element.dep.scope || 'compile'}`,
+          `type: ${element.dep.type || 'jar'}`,
+          element.dep.direct ? 'direct dependency' : `transitive dependency (depth ${element.dep.depth ?? '?'})`,
+          element.dep.exclusions?.length
+            ? `exclusions: ${element.dep.exclusions.join(', ')}`
+            : undefined,
+          element.dep.jarPath,
+        ].filter(Boolean).join('\n');
         item.iconPath = new vscode.ThemeIcon(element.dep.sourceJarPath ? 'file-code' : 'file-zip');
         return item;
       }
@@ -466,8 +612,36 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         if ((element.context.repositories?.length ?? 0) > 0) {
           children.push({ kind: 'repositoriesFolder', context: element.context });
         }
-        for (const module of element.context.modules) {
-          children.push({ kind: 'module', context: element.context, module });
+        if (this.groupModulesByDirectory()) {
+          const root = path.resolve(element.context.projectRoot);
+          const groups = new Map<string, ModuleInfo[]>();
+          for (const module of element.context.modules) {
+            const relative = path.relative(root, path.resolve(module.rootDir));
+            const parent = relative && !relative.startsWith('..')
+              ? path.dirname(relative)
+              : '';
+            const directory = parent && parent !== '.' ? parent : '';
+            if (!directory) {
+              children.push({ kind: 'module', context: element.context, module });
+            } else {
+              const modules = groups.get(directory) ?? [];
+              modules.push(module);
+              groups.set(directory, modules);
+            }
+          }
+          for (const [directory, modules] of Array.from(groups.entries())
+            .sort(([left], [right]) => left.localeCompare(right))) {
+            children.push({
+              kind: 'moduleDirectoryGroup',
+              context: element.context,
+              directory,
+              modules,
+            });
+          }
+        } else {
+          for (const module of element.context.modules) {
+            children.push({ kind: 'module', context: element.context, module });
+          }
         }
         return children;
       }
@@ -493,6 +667,12 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           { kind: 'depsFolder', module: element.module },
           { kind: 'sourcesFolder', module: element.module },
         ];
+      case 'moduleDirectoryGroup':
+        return element.modules.map((module) => ({
+          kind: 'module',
+          context: element.context,
+          module,
+        }));
       case 'lifecycleFolder': {
         const tasks = element.module.tasks && element.module.tasks.length > 0
           ? element.module.tasks
@@ -581,10 +761,45 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         return element.repositories.map((repository) => ({ kind: 'repository', repository }));
       case 'depsFolder': {
         if (element.module.dependencies && element.module.dependencies.length > 0) {
-          return element.module.dependencies.map((dep) => ({ kind: 'depNode', dep }));
+          const grouped = new Map<string, DependencyInfo[]>();
+          for (const dependency of element.module.dependencies) {
+            const scope = dependencyScope(dependency);
+            const dependencies = grouped.get(scope) ?? [];
+            dependencies.push(dependency);
+            grouped.set(scope, dependencies);
+          }
+          const order = ['compile', 'runtime', 'provided', 'test'];
+          const result: MavenNode[] = [];
+          const conflicts = dependencyConflicts(element.module.dependencies);
+          if (conflicts.length > 0) {
+            result.push({
+              kind: 'depConflictGroup',
+              module: element.module,
+              conflicts,
+            });
+          }
+          for (const [scope, dependencies] of Array.from(grouped.entries())
+            .sort(([left], [right]) => {
+              const leftIndex = order.indexOf(left);
+              const rightIndex = order.indexOf(right);
+              return (leftIndex < 0 ? order.length : leftIndex)
+                - (rightIndex < 0 ? order.length : rightIndex);
+            })) {
+            result.push({
+              kind: 'depScopeGroup',
+              module: element.module,
+              scope,
+              dependencies,
+            });
+          }
+          return result;
         }
         return element.module.classpath.map((jarPath) => ({ kind: 'dep', jarPath }));
       }
+      case 'depScopeGroup':
+        return element.dependencies.map((dep) => ({ kind: 'depNode', dep }));
+      case 'depConflictGroup':
+        return element.conflicts.map((conflict) => ({ kind: 'depConflict', conflict }));
       case 'depNode':
         return (element.dep.children ?? []).map((dep) => ({ kind: 'depNode', dep }));
       case 'sourcesFolder':

@@ -90,6 +90,22 @@ kb-java-vscode/
       "resourceRoots": ["string (资源目录绝对路径)"],
       "classpath": ["string (依赖 JAR 或 class 目录绝对路径)"],
       "sourceJars": ["string (对应的 -sources.jar 绝对路径)"],
+      "dependencies": [
+        {
+          "groupId": "string",
+          "artifactId": "string",
+          "version": "string",
+          "scope": "string",
+          "type": "string",
+          "classifier": "string (可空)",
+          "optional": "boolean",
+          "direct": "boolean",
+          "depth": "number",
+          "exclusions": ["groupId:artifactId"],
+          "jarPath": "string (可空)",
+          "sourceJarPath": "string (可空)"
+        }
+      ],
       "outputDir": "string (编译输出目录绝对路径，可空)",
       "plugins": [
         {

@@ -90,6 +90,13 @@ class MavenProjectImporterTest {
                             <groupId>org.slf4j</groupId>
                             <artifactId>slf4j-api</artifactId>
                             <version>2.0.16</version>
+                            <optional>true</optional>
+                            <exclusions>
+                                <exclusion>
+                                    <groupId>org.example</groupId>
+                                    <artifactId>excluded-api</artifactId>
+                                </exclusion>
+                            </exclusions>
                         </dependency>
                     </dependencies>
                 </project>
@@ -132,6 +139,14 @@ class MavenProjectImporterTest {
                 .anyMatch(repository -> "test-central".equals(repository.getId())));
         assertTrue(ctx.getRepositories().stream()
                 .anyMatch(repository -> "test-plugins".equals(repository.getId())));
+        var slf4j = module.getDependencies().stream()
+                .filter(dependency -> "slf4j-api".equals(dependency.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(slf4j.isDirect());
+        assertTrue(slf4j.isOptional());
+        assertEquals("jar", slf4j.getType());
+        assertTrue(slf4j.getExclusions().contains("org.example:excluded-api"));
     }
 
     @Test

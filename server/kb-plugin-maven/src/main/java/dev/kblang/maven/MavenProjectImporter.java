@@ -704,6 +704,15 @@ public class MavenProjectImporter implements ProjectImporter {
                 jarPath,
                 srcPath
         );
+        info.setType(a.getExtension());
+        info.setClassifier(a.getClassifier());
+        info.setOptional(node.getDependency().isOptional());
+        info.setDirect(depth == 0);
+        info.setDepth(depth);
+        info.setExclusions(node.getDependency().getExclusions().stream()
+                .map(exclusion -> exclusion.getGroupId() + ":" + exclusion.getArtifactId())
+                .sorted()
+                .toList());
 
         // Limit recursive tree depth to avoid cyclic or oversized JSON payloads
         if (depth < 4) {

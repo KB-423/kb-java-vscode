@@ -12,8 +12,14 @@ public class DependencyInfo {
     private String artifactId;
     private String version;
     private String scope;
+    private String type;
+    private String classifier;
+    private boolean optional;
+    private boolean direct;
+    private int depth;
     private String jarPath;
     private String sourceJarPath;
+    private List<String> exclusions = new ArrayList<>();
     private List<DependencyInfo> children = new ArrayList<>();
 
     public DependencyInfo() {
@@ -67,6 +73,46 @@ public class DependencyInfo {
         this.scope = scope;
     }
 
+    public String getType() {
+        return type;
+    }
+
+    public void setType(String type) {
+        this.type = type;
+    }
+
+    public String getClassifier() {
+        return classifier;
+    }
+
+    public void setClassifier(String classifier) {
+        this.classifier = classifier;
+    }
+
+    public boolean isOptional() {
+        return optional;
+    }
+
+    public void setOptional(boolean optional) {
+        this.optional = optional;
+    }
+
+    public boolean isDirect() {
+        return direct;
+    }
+
+    public void setDirect(boolean direct) {
+        this.direct = direct;
+    }
+
+    public int getDepth() {
+        return depth;
+    }
+
+    public void setDepth(int depth) {
+        this.depth = depth;
+    }
+
     public String getJarPath() {
         return jarPath;
     }
@@ -81,6 +127,14 @@ public class DependencyInfo {
 
     public void setSourceJarPath(String sourceJarPath) {
         this.sourceJarPath = sourceJarPath;
+    }
+
+    public List<String> getExclusions() {
+        return exclusions;
+    }
+
+    public void setExclusions(List<String> exclusions) {
+        this.exclusions = exclusions != null ? exclusions : new ArrayList<>();
     }
 
     public List<DependencyInfo> getChildren() {
@@ -99,11 +153,29 @@ public class DependencyInfo {
                 && Objects.equals(artifactId, that.artifactId)
                 && Objects.equals(version, that.version)
                 && Objects.equals(scope, that.scope)
+                && Objects.equals(type, that.type)
+                && Objects.equals(classifier, that.classifier)
+                && optional == that.optional
+                && direct == that.direct
+                && depth == that.depth
+                && Objects.equals(exclusions, that.exclusions)
                 && Objects.equals(jarPath, that.jarPath);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(groupId, artifactId, version, scope, jarPath);
+        return Objects.hash(
+                groupId,
+                artifactId,
+                version,
+                scope,
+                type,
+                classifier,
+                optional,
+                direct,
+                depth,
+                exclusions,
+                jarPath
+        );
     }
 }

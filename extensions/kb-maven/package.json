@@ -131,6 +131,43 @@
         "command": "kb.maven.analyzeDependencies",
         "title": "Analyze Maven Dependencies",
         "icon": "$(graph)"
+      },
+      {
+        "command": "kb.maven.showDependencyGraph",
+        "title": "Show Maven Dependency Graph",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "kb.maven.ignoreProject",
+        "title": "Ignore Maven Project",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "kb.maven.unignoreProject",
+        "title": "Unignore Maven Project",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "kb.maven.toggleGroupModules",
+        "title": "Toggle Group Modules by Directory",
+        "icon": "$(folder)"
+      },
+      {
+        "command": "kb.maven.setBeforeBuildGoal",
+        "title": "Execute Before Build"
+      },
+      {
+        "command": "kb.maven.setAfterBuildGoal",
+        "title": "Execute After Build"
+      },
+      {
+        "command": "kb.maven.clearBuildHooks",
+        "title": "Clear Maven Build Hooks"
+      },
+      {
+        "command": "kb.maven.createGoalTask",
+        "title": "Create Maven Goal Task",
+        "icon": "$(tasklist)"
       }
     ],
     "menus": {
@@ -199,6 +236,26 @@
           "command": "kb.maven.analyzeDependencies",
           "when": "view == kbMavenProjects",
           "group": "navigation@13"
+        },
+        {
+          "command": "kb.maven.showDependencyGraph",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@14"
+        },
+        {
+          "command": "kb.maven.unignoreProject",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@15"
+        },
+        {
+          "command": "kb.maven.toggleGroupModules",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@16"
+        },
+        {
+          "command": "kb.maven.clearBuildHooks",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@17"
         }
       ],
       "view/item/context": [
@@ -231,6 +288,26 @@
           "command": "kb.maven.copyRepositoryUrl",
           "when": "view == kbMavenProjects && viewItem == mavenRepository",
           "group": "inline@2"
+        },
+        {
+          "command": "kb.maven.ignoreProject",
+          "when": "view == kbMavenProjects && viewItem == mavenWorkspace",
+          "group": "navigation@20"
+        },
+        {
+          "command": "kb.maven.setBeforeBuildGoal",
+          "when": "view == kbMavenProjects && viewItem == mavenGoal",
+          "group": "mavenBuildHooks@1"
+        },
+        {
+          "command": "kb.maven.setAfterBuildGoal",
+          "when": "view == kbMavenProjects && viewItem == mavenGoal",
+          "group": "mavenBuildHooks@2"
+        },
+        {
+          "command": "kb.maven.createGoalTask",
+          "when": "view == kbMavenProjects && viewItem == mavenGoal",
+          "group": "mavenBuildHooks@3"
         }
       ]
     },
@@ -244,6 +321,14 @@
           },
           "default": [],
           "description": "List of Maven project directories (relative to workspace root or absolute). When empty, only workspace roots are checked."
+        },
+        "kb.maven.ignoredProjects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Maven project directories ignored during import. Use the Unignore Maven Project command to restore them."
         },
         "kb.maven.javaHome": {
           "type": "string",
@@ -284,6 +369,27 @@
           "type": "boolean",
           "default": false,
           "description": "Show the Maven project version in module descriptions."
+        },
+        "kb.maven.groupModulesByDirectory": {
+          "type": "boolean",
+          "default": false,
+          "description": "Group Maven modules by their parent directory in the tool window."
+        },
+        "kb.maven.beforeBuildGoals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Maven goals injected before a lifecycle goal run from the tool window."
+        },
+        "kb.maven.afterBuildGoals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Maven goals injected after a lifecycle goal run from the tool window."
         },
         "kb.maven.skipTests": {
           "type": "boolean",

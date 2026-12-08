@@ -34,6 +34,7 @@ let serverProcess: cp.ChildProcess | undefined;
 let rpcConnection: rpc.MessageConnection | undefined;
 let activeBuildProcess: cp.ChildProcess | undefined;
 let mavenDiagnostics: vscode.DiagnosticCollection | undefined;
+let lastMavenCommandOutput = '';
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
 // Matches maven-compiler-plugin lines such as:
@@ -42,6 +43,7 @@ const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
 const MAVEN_DIAG_RE = /^\[(ERROR|WARNING)\]\s+(.+\.java):\[(\d+)(?:,(\d+))?\]\s*(.*)$/;
 const MAVEN_CONFIG_KEYS = [
   'kb.maven.projectPaths',
+  'kb.maven.ignoredProjects',
   'kb.maven.javaHome',
   'kb.maven.mavenHome',
   'kb.maven.userSettingsFile',
@@ -50,6 +52,9 @@ const MAVEN_CONFIG_KEYS = [
   'kb.maven.showBasicPhases',
   'kb.maven.showArtifactId',
   'kb.maven.showVersion',
+  'kb.maven.groupModulesByDirectory',
+  'kb.maven.beforeBuildGoals',
+  'kb.maven.afterBuildGoals',
   'kb.maven.skipTests',
   'kb.maven.activeProfiles',
   'kb.maven.serverPath',
@@ -176,7 +181,21 @@ function resolveConfiguredProjectDirs(): string[] {
   const folders = vscode.workspace.workspaceFolders ?? [];
   const cfg = getMavenConfig();
   const configuredPaths = cfg.get<string[]>('projectPaths', []);
+  const ignoredPaths = cfg.get<string[]>('ignoredProjects', []);
   const resolved = new Set<string>();
+  const isIgnored = (directory: string): boolean => {
+    const normalizedDirectory = path.resolve(directory);
+    return ignoredPaths.some((raw) => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return false;
+      }
+      const ignored = path.isAbsolute(trimmed)
+        ? path.resolve(trimmed)
+        : path.resolve(folders[0]?.uri.fsPath ?? '', trimmed);
+      return normalizedDirectory === ignored;
+    });
+  };
 
   if (configuredPaths && configuredPaths.length > 0) {
     for (const raw of configuredPaths) {
@@ -197,7 +216,7 @@ function resolveConfiguredProjectDirs(): string[] {
         }
       }
     }
-    return Array.from(resolved);
+    return Array.from(resolved).filter((directory) => !isIgnored(directory));
   }
 
   for (const folder of folders) {
@@ -205,7 +224,7 @@ function resolveConfiguredProjectDirs(): string[] {
       resolved.add(path.resolve(folder.uri.fsPath));
     }
   }
-  return Array.from(resolved);
+  return Array.from(resolved).filter((directory) => !isIgnored(directory));
 }
 
 function resolveServerPath(context: vscode.ExtensionContext): BackendLaunchSpec {
@@ -381,6 +400,7 @@ function runMavenCommand(
   output.appendLine(`  activeProfiles=${formatConfigValue(activeProfiles)}`);
   output.appendLine(`  offline=${treeProvider.isOfflineMode() || cfg.get<boolean>('offline', false)}`);
   output.appendLine(`  skipTests=${treeProvider.isSkipTests() || cfg.get<boolean>('skipTests', false)}`);
+  lastMavenCommandOutput = '';
   return new Promise<number | null>((resolve) => {
     const child = cp.spawn(exe, args, {
       cwd,
@@ -393,11 +413,13 @@ function runMavenCommand(
     child.stdout?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       buildOutput += text;
+      lastMavenCommandOutput += text;
       output.append(text);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       buildOutput += text;
+      lastMavenCommandOutput += text;
       output.append(text);
     });
     child.on('error', (err) => {
@@ -438,7 +460,17 @@ function runMavenGoal(
   }
   const root = node.context.projectRoot;
   const cwd = node.isRoot ? root : (node.module.rootDir || root);
-  runMavenCommand(root, cwd, node.task.path.split(/\s+/).filter(Boolean), output, treeProvider);
+  const cfg = getMavenConfig(vscode.Uri.file(root));
+  const before = cfg.get<string[]>('beforeBuildGoals', []);
+  const after = cfg.get<string[]>('afterBuildGoals', []);
+  const selected = node.task.path.split(/\s+/).filter(Boolean);
+  runMavenCommand(
+    root,
+    cwd,
+    [...before, ...selected, ...after],
+    output,
+    treeProvider
+  );
 }
 
 async function executeCustomGoal(
@@ -472,6 +504,156 @@ async function executeCustomGoal(
   }
   const tokens = input.trim().split(/\s+/);
   runMavenCommand(targetRoot, targetRoot, tokens, output, treeProvider);
+}
+
+async function setBuildHook(
+  node: MavenNode | undefined,
+  hook: 'beforeBuildGoals' | 'afterBuildGoals'
+): Promise<void> {
+  if (!node || node.kind !== 'goal') {
+    return;
+  }
+  const cfg = getMavenConfig(vscode.Uri.file(node.context.projectRoot));
+  const values = new Set(cfg.get<string[]>(hook, []));
+  values.add(node.task.path);
+  await cfg.update(
+    hook,
+    Array.from(values).sort(),
+    vscode.ConfigurationTarget.Workspace
+  );
+}
+
+async function clearBuildHooks(): Promise<void> {
+  const cfg = getMavenConfig();
+  await cfg.update('beforeBuildGoals', [], vscode.ConfigurationTarget.Workspace);
+  await cfg.update('afterBuildGoals', [], vscode.ConfigurationTarget.Workspace);
+}
+
+function parseJsonc(text: string): Record<string, unknown> {
+  let result = '';
+  let inString = false;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = 0; index < text.length; index++) {
+    const current = text[index];
+    const next = text[index + 1];
+    if (lineComment) {
+      if (current === '\n') {
+        lineComment = false;
+        result += current;
+      }
+      continue;
+    }
+    if (blockComment) {
+      if (current === '*' && next === '/') {
+        blockComment = false;
+        index++;
+      }
+      continue;
+    }
+    if (!inString && current === '/' && next === '/') {
+      lineComment = true;
+      index++;
+      continue;
+    }
+    if (!inString && current === '/' && next === '*') {
+      blockComment = true;
+      index++;
+      continue;
+    }
+    result += current;
+    if (escaped) {
+      escaped = false;
+    } else if (current === '\\' && inString) {
+      escaped = true;
+    } else if (current === '"') {
+      inString = !inString;
+    }
+  }
+  return JSON.parse(result.replace(/,\s*([}\]])/g, '$1'));
+}
+
+async function createMavenGoalTask(node: MavenNode | undefined): Promise<void> {
+  if (!node || node.kind !== 'goal') {
+    return;
+  }
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(node.context.projectRoot));
+  if (!folder) {
+    return;
+  }
+  const cfg = getMavenConfig(vscode.Uri.file(node.context.projectRoot));
+  const args = node.task.path.split(/\s+/).filter(Boolean);
+  const settingsFile = cfg.get<string>('userSettingsFile', '').trim();
+  if (settingsFile) {
+    args.push('-s', settingsFile);
+  }
+  const localRepository = cfg.get<string>('localRepository', '').trim();
+  if (localRepository) {
+    args.push(`-Dmaven.repo.local=${localRepository}`);
+  }
+  if (cfg.get<boolean>('offline', false)) {
+    args.push('-o');
+  }
+  if (cfg.get<boolean>('skipTests', false)) {
+    args.push('-DskipTests');
+  }
+  const profiles = cfg.get<string[]>('activeProfiles', []);
+  if (profiles.length > 0) {
+    args.push('-P', profiles.join(','));
+  }
+  const env: Record<string, string> = {};
+  const mavenEnv = buildMavenEnv(node.context.projectRoot);
+  for (const key of ['JAVA_HOME', 'JRE_HOME', 'JAVACMD', 'MAVEN_HOME', 'M2_HOME'] as const) {
+    const value = mavenEnv[key];
+    if (value) {
+      env[key] = value;
+    }
+  }
+  const label = `Maven: ${node.task.path}`;
+  const task = {
+    label,
+    type: 'process',
+    command: resolveMavenExecutable(node.context.projectRoot),
+    args,
+    options: {
+      cwd: node.module.rootDir || node.context.projectRoot,
+      env,
+    },
+    problemMatcher: [],
+  };
+  const vsCodeDir = path.join(folder.uri.fsPath, '.vscode');
+  const tasksFile = path.join(vsCodeDir, 'tasks.json');
+  fs.mkdirSync(vsCodeDir, { recursive: true });
+  let document: Record<string, unknown> = { version: '2.0.0', tasks: [] };
+  if (fs.existsSync(tasksFile)) {
+    try {
+      document = parseJsonc(fs.readFileSync(tasksFile, 'utf8'));
+    } catch {
+      void vscode.window.showErrorMessage(
+        `KB Maven: cannot update ${tasksFile}; the file does not contain valid JSONC.`
+      );
+      return;
+    }
+  }
+  const tasks = Array.isArray(document.tasks) ? document.tasks as Array<Record<string, unknown>> : [];
+  const index = tasks.findIndex((entry) => entry.label === label);
+  if (index >= 0) {
+    tasks[index] = task;
+  } else {
+    tasks.push(task);
+  }
+  document.version = document.version ?? '2.0.0';
+  document.tasks = tasks;
+  fs.writeFileSync(tasksFile, `${JSON.stringify(document, null, 2)}\n`, 'utf8');
+  const open = await vscode.window.showInformationMessage(
+    `Maven task "${label}" created in .vscode/tasks.json.`,
+    'Open tasks.json'
+  );
+  if (open === 'Open tasks.json') {
+    const textDocument = await vscode.workspace.openTextDocument(tasksFile);
+    await vscode.window.showTextDocument(textDocument);
+  }
 }
 
 async function pickMavenWorkspace(
@@ -641,8 +823,14 @@ async function analyzeDependencies(
     return;
   }
   const versionsByArtifact = new Map<string, Set<string>>();
+  const directModulesByArtifact = new Map<string, Set<string>>();
+  const optionalArtifacts = new Set<string>();
+  const artifactsWithoutSources = new Set<string>();
   let dependencyCount = 0;
-  const visit = (dependencies: WorkspaceContext['modules'][number]['dependencies']): void => {
+  const visit = (
+    moduleName: string,
+    dependencies: WorkspaceContext['modules'][number]['dependencies']
+  ): void => {
     for (const dependency of dependencies ?? []) {
       dependencyCount++;
       const key = `${dependency.groupId}:${dependency.artifactId}`;
@@ -651,35 +839,226 @@ async function analyzeDependencies(
         versions.add(dependency.version);
       }
       versionsByArtifact.set(key, versions);
-      visit(dependency.children);
+      if (dependency.direct) {
+        const modules = directModulesByArtifact.get(key) ?? new Set<string>();
+        modules.add(moduleName);
+        directModulesByArtifact.set(key, modules);
+      }
+      if (dependency.optional) {
+        optionalArtifacts.add(key);
+      }
+      if (!dependency.sourceJarPath) {
+        artifactsWithoutSources.add(key);
+      }
+      visit(moduleName, dependency.children);
     }
   };
   for (const module of workspace.modules) {
-    visit(module.dependencies);
+    visit(module.name, module.dependencies);
   }
 
+  const issues: Array<{ label: string; description?: string; detail: string }> = [];
   const conflicts = Array.from(versionsByArtifact.entries())
     .filter(([, versions]) => versions.size > 1)
     .map(([artifact, versions]) => ({
-      label: artifact,
+      label: `Conflict: ${artifact}`,
       description: Array.from(versions).join(', '),
       detail: 'Multiple resolved versions were found in the dependency trees.',
     }));
-  output.appendLine(
-    `\n[KB Maven] Dependency analysis: entries=${dependencyCount}, artifacts=${versionsByArtifact.size}, conflicts=${conflicts.length}`
+  issues.push(...conflicts);
+  for (const [artifact, modules] of directModulesByArtifact) {
+    if (modules.size > 1) {
+      issues.push({
+        label: `Duplicate: ${artifact}`,
+        description: Array.from(modules).join(', '),
+        detail: 'The dependency is declared directly by multiple modules.',
+      });
+    }
+  }
+  for (const artifact of optionalArtifacts) {
+    issues.push({
+      label: `Optional: ${artifact}`,
+      description: 'optional=true',
+      detail: 'Optional dependencies are not propagated to consumers.',
+    });
+  }
+  for (const artifact of artifactsWithoutSources) {
+    issues.push({
+      label: `No sources: ${artifact}`,
+      description: 'sources.jar unavailable',
+      detail: 'Open the dependency will use Vineflower decompilation.',
+    });
+  }
+
+  const analyzeCode = await runMavenCommand(
+    workspace.projectRoot,
+    workspace.projectRoot,
+    ['dependency:analyze'],
+    output,
+    treeProvider
   );
-  if (conflicts.length === 0) {
+  if (analyzeCode === 0) {
+    const lines = lastMavenCommandOutput.replace(ANSI_ESCAPE_RE, '').split(/\r?\n/);
+    let section: 'undeclared' | 'unused' | undefined;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.includes('Used undeclared dependencies found')) {
+        section = 'undeclared';
+        continue;
+      }
+      if (line.includes('Unused declared dependencies found')) {
+        section = 'unused';
+        continue;
+      }
+      if (!section || !line.startsWith('[WARNING]')) {
+        continue;
+      }
+      const coordinate = line.replace(/^\[WARNING\]\s+/, '').trim();
+      if (!coordinate || /^---+$/.test(coordinate) || coordinate.includes('For more information')) {
+        section = undefined;
+        continue;
+      }
+      if (/^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:/.test(coordinate)) {
+        issues.push({
+          label: `${section === 'unused' ? 'Unused' : 'Undeclared'}: ${coordinate}`,
+          description: 'dependency:analyze',
+          detail: section === 'unused'
+            ? 'The dependency is declared but was not detected in compiled code references.'
+            : 'Project bytecode references this dependency, but it is not declared directly.',
+        });
+      }
+    }
+  } else {
+    issues.push({
+      label: 'Source usage analysis unavailable',
+      description: 'dependency:analyze did not complete',
+      detail: 'Tree-level conflict, optional and source checks are still available. See the KB Maven output.',
+    });
+  }
+
+  output.appendLine(
+    `\n[KB Maven] Dependency analysis: entries=${dependencyCount}, artifacts=${versionsByArtifact.size}, conflicts=${conflicts.length}, optional=${optionalArtifacts.size}, noSources=${artifactsWithoutSources.size}`
+  );
+  if (issues.length === 0) {
     void vscode.window.showInformationMessage(
-      `KB Maven: ${versionsByArtifact.size} dependencies analyzed; no version conflicts found.`
+      `KB Maven: ${versionsByArtifact.size} dependencies analyzed; no issues found.`
     );
     return;
   }
-  await vscode.window.showQuickPick(conflicts, {
-    title: `Maven Dependency Conflicts (${conflicts.length})`,
-    placeHolder: 'Artifacts with multiple resolved versions',
+  await vscode.window.showQuickPick(issues, {
+    title: `Maven Dependency Analysis (${issues.length} issues)`,
+    placeHolder: 'Conflicts, duplicate declarations, optional dependencies, and missing sources',
     matchOnDescription: true,
     matchOnDetail: true,
   });
+}
+
+async function showDependencyGraph(treeProvider: MavenTreeProvider): Promise<void> {
+  const workspace = await pickMavenWorkspace(treeProvider);
+  if (!workspace) {
+    return;
+  }
+  type GraphNode = {
+    id: number;
+    label: string;
+    scope: string;
+    depth: number;
+    optional: boolean;
+    direct: boolean;
+  };
+  type GraphEdge = { from: number; to: number };
+  const nodes: GraphNode[] = [];
+  const edges: GraphEdge[] = [];
+  let nextId = 1;
+  const addDependency = (
+    parentId: number,
+    dependency: NonNullable<WorkspaceContext['modules'][number]['dependencies']>[number],
+    depth: number
+  ): void => {
+    if (nodes.length >= 250 || depth > 4) {
+      return;
+    }
+    const id = nextId++;
+    nodes.push({
+      id,
+      label: `${dependency.artifactId}${dependency.version ? `:${dependency.version}` : ''}`,
+      scope: dependency.scope || 'compile',
+      depth,
+      optional: Boolean(dependency.optional),
+      direct: Boolean(dependency.direct),
+    });
+    edges.push({ from: parentId, to: id });
+    for (const child of dependency.children ?? []) {
+      addDependency(id, child, depth + 1);
+    }
+  };
+  for (const module of workspace.modules) {
+    const moduleId = nextId++;
+    nodes.push({
+      id: moduleId,
+      label: module.name,
+      scope: 'module',
+      depth: 0,
+      optional: false,
+      direct: true,
+    });
+    for (const dependency of module.dependencies ?? []) {
+      addDependency(moduleId, dependency, 1);
+    }
+  }
+
+  const panel = vscode.window.createWebviewPanel(
+    'kbMavenDependencyGraph',
+    `Maven Dependencies: ${path.basename(workspace.projectRoot)}`,
+    vscode.ViewColumn.Active,
+    { enableScripts: true }
+  );
+  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const payload = JSON.stringify({ nodes, edges }).replace(/</g, '\\u003c');
+  panel.webview.html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
+<style>
+html,body{height:100%;margin:0;background:var(--vscode-editor-background);color:var(--vscode-editor-foreground);font-family:var(--vscode-font-family)}
+#toolbar{padding:8px 12px;border-bottom:1px solid var(--vscode-panel-border);font-size:12px}
+#graph{width:100%;height:calc(100% - 36px);overflow:auto}
+svg{min-width:100%;min-height:100%}
+.edge{stroke:var(--vscode-editorWidget-border,#666);stroke-width:1;fill:none;opacity:.55}
+.node{stroke:var(--vscode-editor-background);stroke-width:2}
+.label{fill:var(--vscode-editor-foreground);font-size:11px}
+.hint{opacity:.7;margin-left:12px}
+</style>
+</head>
+<body>
+<div id="toolbar"><strong>Dependency graph</strong><span class="hint">${nodes.length} nodes, ${edges.length} edges. Hover a node for its scope.</span></div>
+<div id="graph"></div>
+<script nonce="${nonce}">
+const graph=${payload};
+const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+const levels=new Map();
+for(const node of graph.nodes){const list=levels.get(node.depth)||[];list.push(node);levels.set(node.depth,list);}
+const levelKeys=[...levels.keys()].sort((a,b)=>a-b);
+const xGap=260,yGap=56;
+const positions=new Map();
+let maxRows=1;
+for(const depth of levelKeys){const list=levels.get(depth);maxRows=Math.max(maxRows,list.length);list.forEach((node,index)=>positions.set(node.id,{x:80+depth*xGap,y:50+index*yGap}));}
+const width=Math.max(900,80+(Math.max(...levelKeys)+1)*xGap);
+const height=Math.max(400,50+maxRows*yGap);
+svg.setAttribute('viewBox','0 0 '+width+' '+height);
+svg.setAttribute('width',String(width));
+svg.setAttribute('height',String(height));
+for(const edge of graph.edges){const a=positions.get(edge.from),b=positions.get(edge.to);if(!a||!b)continue;const path=document.createElementNS(svg.namespaceURI,'path');path.setAttribute('class','edge');path.setAttribute('d','M'+(a.x+8)+' '+a.y+' C'+(a.x+80)+' '+a.y+','+(b.x-80)+' '+b.y+','+(b.x-8)+' '+b.y);svg.appendChild(path);}
+const colors={module:'#4f8cc9',compile:'#65a86f',runtime:'#c58a3a',provided:'#9b6ac7',test:'#d26464'};
+for(const node of graph.nodes){const pos=positions.get(node.id);if(!pos)continue;const group=document.createElementNS(svg.namespaceURI,'g');
+const circle=document.createElementNS(svg.namespaceURI,'circle');circle.setAttribute('class','node');circle.setAttribute('cx',String(pos.x));circle.setAttribute('cy',String(pos.y));circle.setAttribute('r',node.optional?'8':'7');circle.setAttribute('fill',colors[node.scope]||'#888');if(node.optional)circle.setAttribute('stroke-dasharray','2 2');group.appendChild(circle);
+const text=document.createElementNS(svg.namespaceURI,'text');text.setAttribute('class','label');text.setAttribute('x',String(pos.x+13));text.setAttribute('y',String(pos.y+4));text.textContent=node.label.length>32?node.label.slice(0,29)+'...':node.label;group.appendChild(text);
+const title=document.createElementNS(svg.namespaceURI,'title');title.textContent=node.label+'\\nscope: '+node.scope+(node.direct?'\\ndirect':'')+(node.optional?'\\noptional':'');group.appendChild(title);svg.appendChild(group);}
+document.getElementById('graph').appendChild(svg);
+</script>
+</body>
+</html>`;
 }
 
 function stopRunningBuild(output: vscode.OutputChannel): void {
@@ -744,6 +1123,66 @@ async function linkMavenProject(
     const updated = [...current, storedPath];
     await cfg.update('projectPaths', updated, vscode.ConfigurationTarget.Workspace);
   }
+  await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+}
+
+async function ignoreMavenProject(
+  node: MavenNode | undefined,
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: MavenTreeProvider
+): Promise<void> {
+  const directory =
+    node && (node.kind === 'workspace' || node.kind === 'module')
+      ? node.kind === 'workspace'
+        ? node.context.projectRoot
+        : node.module.rootDir
+      : (await pickMavenWorkspace(treeProvider))?.projectRoot;
+  if (!directory) {
+    return;
+  }
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  let stored = directory;
+  if (folders.length > 0) {
+    const relative = path.relative(folders[0].uri.fsPath, directory);
+    if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+      stored = relative;
+    }
+  }
+  const cfg = getMavenConfig();
+  const ignored = new Set(cfg.get<string[]>('ignoredProjects', []));
+  ignored.add(stored);
+  await cfg.update(
+    'ignoredProjects',
+    Array.from(ignored).sort(),
+    vscode.ConfigurationTarget.Workspace
+  );
+  await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+}
+
+async function unignoreMavenProject(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: MavenTreeProvider
+): Promise<void> {
+  const cfg = getMavenConfig();
+  const ignored = cfg.get<string[]>('ignoredProjects', []);
+  if (ignored.length === 0) {
+    void vscode.window.showInformationMessage('KB Maven: no ignored projects.');
+    return;
+  }
+  const picked = await vscode.window.showQuickPick(
+    ignored.map((value) => ({ label: value })),
+    { placeHolder: 'Select a Maven project to unignore' }
+  );
+  if (!picked) {
+    return;
+  }
+  await cfg.update(
+    'ignoredProjects',
+    ignored.filter((value) => value !== picked.label),
+    vscode.ConfigurationTarget.Workspace
+  );
   await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
 }
 
@@ -862,6 +1301,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('kb.maven.analyzeDependencies', () =>
       analyzeDependencies(output, treeProvider)
     ),
+    vscode.commands.registerCommand('kb.maven.showDependencyGraph', () =>
+      showDependencyGraph(treeProvider)
+    ),
+    vscode.commands.registerCommand('kb.maven.ignoreProject', (node: MavenNode) =>
+      ignoreMavenProject(node, context, output, treeProvider)
+    ),
+    vscode.commands.registerCommand('kb.maven.unignoreProject', () =>
+      unignoreMavenProject(context, output, treeProvider)
+    ),
+    vscode.commands.registerCommand('kb.maven.toggleGroupModules', async () => {
+      const cfg = getMavenConfig();
+      const next = !cfg.get<boolean>('groupModulesByDirectory', false);
+      await cfg.update(
+        'groupModulesByDirectory',
+        next,
+        vscode.ConfigurationTarget.Workspace
+      );
+      treeProvider.refresh();
+    }),
+    vscode.commands.registerCommand('kb.maven.setBeforeBuildGoal', (node: MavenNode) =>
+      setBuildHook(node, 'beforeBuildGoals')
+    ),
+    vscode.commands.registerCommand('kb.maven.setAfterBuildGoal', (node: MavenNode) =>
+      setBuildHook(node, 'afterBuildGoals')
+    ),
+    vscode.commands.registerCommand('kb.maven.clearBuildHooks', () =>
+      clearBuildHooks()
+    ),
+    vscode.commands.registerCommand('kb.maven.createGoalTask', (node: MavenNode) =>
+      createMavenGoalTask(node)
+    ),
     vscode.commands.registerCommand('kb.maven.openRepository', (node: MavenNode) =>
       openRepository(node)
     ),
@@ -940,6 +1410,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           && key !== 'kb.maven.showBasicPhases'
           && key !== 'kb.maven.showArtifactId'
           && key !== 'kb.maven.showVersion'
+          && key !== 'kb.maven.groupModulesByDirectory'
+          && key !== 'kb.maven.beforeBuildGoals'
+          && key !== 'kb.maven.afterBuildGoals'
       );
       if (requiresImport) {
         void importAllMavenFolders(context, output, treeProvider);
@@ -949,6 +1422,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         changed.includes('kb.maven.showBasicPhases')
         || changed.includes('kb.maven.showArtifactId')
         || changed.includes('kb.maven.showVersion')
+        || changed.includes('kb.maven.groupModulesByDirectory')
+        || changed.includes('kb.maven.beforeBuildGoals')
+        || changed.includes('kb.maven.afterBuildGoals')
       ) {
         treeProvider.refresh();
       }
