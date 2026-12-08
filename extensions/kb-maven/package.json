@@ -86,6 +86,51 @@
         "command": "kb.maven.openPom",
         "title": "Open pom.xml",
         "icon": "$(go-to-file)"
+      },
+      {
+        "command": "kb.maven.generateSources",
+        "title": "Generate Sources and Update Folders",
+        "icon": "$(folder-active)"
+      },
+      {
+        "command": "kb.maven.showEffectivePom",
+        "title": "Show Effective POM",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "kb.maven.openSettings",
+        "title": "Open Maven Settings",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "kb.maven.toggleBasicPhases",
+        "title": "Toggle Basic Maven Phases",
+        "icon": "$(list-filter)"
+      },
+      {
+        "command": "kb.maven.collapseAll",
+        "title": "Collapse All",
+        "icon": "$(collapse-all)"
+      },
+      {
+        "command": "kb.maven.openRepository",
+        "title": "Open Maven Repository",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "kb.maven.copyRepositoryUrl",
+        "title": "Copy Repository URL",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "kb.maven.runPluginExecution",
+        "title": "Run Plugin Execution",
+        "icon": "$(play)"
+      },
+      {
+        "command": "kb.maven.analyzeDependencies",
+        "title": "Analyze Maven Dependencies",
+        "icon": "$(graph)"
       }
     ],
     "menus": {
@@ -96,34 +141,64 @@
           "group": "navigation@1"
         },
         {
-          "command": "kb.maven.executeGoal",
+          "command": "kb.maven.generateSources",
           "when": "view == kbMavenProjects",
           "group": "navigation@2"
         },
         {
+          "command": "kb.maven.executeGoal",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@3"
+        },
+        {
           "command": "kb.maven.stopBuild",
           "when": "view == kbMavenProjects && kb.maven.buildRunning",
-          "group": "navigation@3"
+          "group": "navigation@4"
         },
         {
           "command": "kb.maven.downloadSources",
           "when": "view == kbMavenProjects",
-          "group": "navigation@4"
-        },
-        {
-          "command": "kb.maven.toggleOffline",
-          "when": "view == kbMavenProjects",
           "group": "navigation@5"
         },
         {
-          "command": "kb.maven.toggleSkipTests",
+          "command": "kb.maven.showEffectivePom",
           "when": "view == kbMavenProjects",
           "group": "navigation@6"
         },
         {
-          "command": "kb.maven.linkProject",
+          "command": "kb.maven.openSettings",
           "when": "view == kbMavenProjects",
           "group": "navigation@7"
+        },
+        {
+          "command": "kb.maven.toggleOffline",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@8"
+        },
+        {
+          "command": "kb.maven.toggleSkipTests",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@9"
+        },
+        {
+          "command": "kb.maven.toggleBasicPhases",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@10"
+        },
+        {
+          "command": "kb.maven.linkProject",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@11"
+        },
+        {
+          "command": "kb.maven.collapseAll",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@12"
+        },
+        {
+          "command": "kb.maven.analyzeDependencies",
+          "when": "view == kbMavenProjects",
+          "group": "navigation@13"
         }
       ],
       "view/item/context": [
@@ -141,6 +216,21 @@
           "command": "kb.maven.openPom",
           "when": "view == kbMavenProjects && (viewItem == mavenModule || viewItem == mavenWorkspace)",
           "group": "inline"
+        },
+        {
+          "command": "kb.maven.runPluginExecution",
+          "when": "view == kbMavenProjects && viewItem == mavenPluginExecution",
+          "group": "inline@1"
+        },
+        {
+          "command": "kb.maven.openRepository",
+          "when": "view == kbMavenProjects && viewItem == mavenRepository",
+          "group": "inline@1"
+        },
+        {
+          "command": "kb.maven.copyRepositoryUrl",
+          "when": "view == kbMavenProjects && viewItem == mavenRepository",
+          "group": "inline@2"
         }
       ]
     },
@@ -184,6 +274,16 @@
           "type": "boolean",
           "default": true,
           "description": "Show only the commonly used Maven lifecycle phases. Disable to show intermediate phases from the clean, default, and site lifecycles."
+        },
+        "kb.maven.showArtifactId": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show groupId:artifactId in module descriptions."
+        },
+        "kb.maven.showVersion": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the Maven project version in module descriptions."
         },
         "kb.maven.skipTests": {
           "type": "boolean",

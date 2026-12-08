@@ -36,6 +36,7 @@
 ### 2. Maven 插件（`kb-maven` + `kb-maven-server`）
 - **插件托管执行 & Output 面板流式日志**：所有 Goal 直接由插件拉起 `mvn`/`mvnw` 子进程执行，实时 stdout/stderr 输出到 VS Code **`KB Maven`** Output 面板，不占用底部 Terminal。
 - **构建控制**：工具栏支持 **Execute Maven Goal...**（输入任意 Goal/参数）与 **Stop Running Maven Build**（构建运行中一键终止）。
+- **IDEA 风格工具窗口操作**：生成 Sources 并刷新项目、查看 Effective POM、打开/创建 `settings.xml`、运行插件 Execution、打开或复制仓库地址、分析依赖冲突、切换 Basic Phases 以及显示 ArtifactId/Version。
 - **环境与配置文件挂载（导入 & 执行双生效）**：
   - 支持指定 `JAVA_HOME`、`MAVEN_HOME`、自定义 `settings.xml` 与本地仓库路径。
   - 自动解析 `settings.xml` 中的 `<localRepository>`、`<mirrors>`（如国内镜像）、`<offline>` 与 `<activeProfiles>`。
@@ -115,6 +116,8 @@ code --install-extension "./kb-maven/kb-maven-0.1.0.vsix" --force
 | `kb.maven.localRepository` | `string` | `""` | 指定本地仓库路径；为空时自动读取 `settings.xml` 中的 `<localRepository>`，再回退 `~/.m2/repository` |
 | `kb.maven.offline` | `boolean` | `false` | 离线模式（`-o`），同时作用于导入与 Goal 执行 |
 | `kb.maven.showBasicPhases` | `boolean` | `true` | Lifecycle 仅显示常用阶段；关闭后显示 Clean、Default、Site 的完整阶段 |
+| `kb.maven.showArtifactId` | `boolean` | `false` | 在模块描述中显示 `groupId:artifactId` |
+| `kb.maven.showVersion` | `boolean` | `false` | 在模块描述中显示 Maven 项目版本 |
 | `kb.maven.skipTests` | `boolean` | `false` | 执行 Goal 时自动附加 `-DskipTests` |
 | `kb.maven.activeProfiles` | `string[]` | `[]` | 激活的 Maven Profile ID 列表（导入与执行均生效，可在侧边栏点击切换） |
 | `kb.maven.serverPath` | `string` | `"kb-maven-server"` | 可选的外部 `kb-maven-server` 覆盖路径；默认使用内置后端 |

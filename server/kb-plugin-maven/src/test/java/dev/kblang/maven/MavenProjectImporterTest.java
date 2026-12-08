@@ -109,6 +109,9 @@ class MavenProjectImporterTest {
         assertTrue(ctx.getModules().get(0).getClasspath().stream()
                 .anyMatch(cp -> cp.contains("slf4j-api")));
         var module = ctx.getModules().get(0);
+        assertEquals("dev.kblang.test", module.getGroupId());
+        assertEquals("1.0.0", module.getVersion());
+        assertEquals("jar", module.getPackaging());
         assertTrue(module.getTasks().stream().anyMatch(task -> "deploy".equals(task.getName())));
         assertTrue(module.getTasks().stream().anyMatch(task -> "clean".equals(task.getGroup())));
         assertTrue(module.getTasks().stream().anyMatch(task -> "default".equals(task.getGroup())));

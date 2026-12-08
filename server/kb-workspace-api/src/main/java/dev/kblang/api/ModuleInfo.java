@@ -10,6 +10,9 @@ import java.util.Objects;
 public class ModuleInfo {
     private String name;
     private String rootDir;
+    private String groupId;
+    private String version;
+    private String packaging;
     private List<String> sourceRoots = new ArrayList<>();
     private List<String> testSourceRoots = new ArrayList<>();
     private List<String> generatedSourceRoots = new ArrayList<>();
@@ -45,6 +48,30 @@ public class ModuleInfo {
 
     public void setRootDir(String rootDir) {
         this.rootDir = rootDir;
+    }
+
+    public String getGroupId() {
+        return groupId;
+    }
+
+    public void setGroupId(String groupId) {
+        this.groupId = groupId;
+    }
+
+    public String getVersion() {
+        return version;
+    }
+
+    public void setVersion(String version) {
+        this.version = version;
+    }
+
+    public String getPackaging() {
+        return packaging;
+    }
+
+    public void setPackaging(String packaging) {
+        this.packaging = packaging;
     }
 
     public List<String> getSourceRoots() {
@@ -149,6 +176,9 @@ public class ModuleInfo {
         if (!(o instanceof ModuleInfo that)) return false;
         return Objects.equals(name, that.name)
                 && Objects.equals(rootDir, that.rootDir)
+                && Objects.equals(groupId, that.groupId)
+                && Objects.equals(version, that.version)
+                && Objects.equals(packaging, that.packaging)
                 && Objects.equals(sourceRoots, that.sourceRoots)
                 && Objects.equals(testSourceRoots, that.testSourceRoots)
                 && Objects.equals(resourceRoots, that.resourceRoots)
@@ -164,6 +194,9 @@ public class ModuleInfo {
         return Objects.hash(
                 name,
                 rootDir,
+                groupId,
+                version,
+                packaging,
                 sourceRoots,
                 testSourceRoots,
                 resourceRoots,

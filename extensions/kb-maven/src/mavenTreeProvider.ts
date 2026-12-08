@@ -45,6 +45,9 @@ export interface RepositoryInfo {
 export interface ModuleInfo {
   name: string;
   rootDir: string;
+  groupId?: string;
+  version?: string;
+  packaging?: string;
   sourceRoots: string[];
   testSourceRoots: string[];
   resourceRoots: string[];
@@ -211,6 +214,21 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
       .get<boolean>('showBasicPhases', true);
   }
 
+  private moduleDescription(module: ModuleInfo): string {
+    const cfg = vscode.workspace.getConfiguration('kb.maven');
+    const details: string[] = [];
+    if (cfg.get<boolean>('showArtifactId', false)) {
+      details.push(module.groupId ? `${module.groupId}:${module.name}` : module.name);
+    }
+    if (cfg.get<boolean>('showVersion', false) && module.version) {
+      details.push(module.version);
+    }
+    const depCount = module.dependencies?.length || module.classpath.length;
+    const pluginCount = module.plugins?.length ?? 0;
+    details.push(`${depCount} deps`, `${pluginCount} plugins`);
+    return details.join(' · ');
+  }
+
   getTreeItem(element: MavenNode): vscode.TreeItem {
     switch (element.kind) {
       case 'workspace': {
@@ -254,9 +272,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           element.module.name,
           vscode.TreeItemCollapsibleState.Collapsed
         );
-        const depCount = element.module.dependencies?.length || element.module.classpath.length;
-        const pluginCount = element.module.plugins?.length ?? 0;
-        item.description = `${depCount} deps · ${pluginCount} plugins`;
+        item.description = this.moduleDescription(element.module);
         item.tooltip = element.module.rootDir;
         item.iconPath = new vscode.ThemeIcon('symbol-module');
         item.contextValue = 'mavenModule';
@@ -331,6 +347,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           : '';
         item.tooltip = `${element.plugin.artifactId}:${element.execution.goals.join(', ')}`;
         item.iconPath = new vscode.ThemeIcon('symbol-event');
+        item.contextValue = 'mavenPluginExecution';
         return item;
       }
       case 'repositoriesFolder': {
@@ -365,6 +382,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         item.iconPath = new vscode.ThemeIcon(
           element.repository.type === 'local' ? 'folder-library' : 'cloud'
         );
+        item.contextValue = 'mavenRepository';
         return item;
       }
       case 'depsFolder': {

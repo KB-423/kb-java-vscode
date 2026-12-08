@@ -356,6 +356,9 @@ public class MavenProjectImporter implements ProjectImporter {
     ) {
         String name = model.getArtifactId() != null ? model.getArtifactId() : moduleDir.getFileName().toString();
         ModuleInfo info = new ModuleInfo(name, moduleDir.toString());
+        info.setGroupId(model.getGroupId());
+        info.setVersion(model.getVersion());
+        info.setPackaging(model.getPackaging());
 
         Set<String> sourceRoots = new LinkedHashSet<>();
         Set<String> testSourceRoots = new LinkedHashSet<>();

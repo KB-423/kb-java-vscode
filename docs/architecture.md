@@ -82,6 +82,9 @@ kb-java-vscode/
     {
       "name": "string (模块名)",
       "rootDir": "string (模块根目录绝对路径)",
+      "groupId": "string (可空)",
+      "version": "string (可空)",
+      "packaging": "string (可空)",
       "sourceRoots": ["string (main 源码目录绝对路径)"],
       "testSourceRoots": ["string (test 源码目录绝对路径)"],
       "resourceRoots": ["string (资源目录绝对路径)"],
