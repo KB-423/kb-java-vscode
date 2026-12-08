@@ -42,6 +42,8 @@ export interface WorkspaceContext {
   importDurationMs?: number;
 }
 
+export type DependencyLifecycle = 'compile' | 'runtime' | 'testCompile' | 'testRuntime';
+
 export type GradleNode =
   | { kind: 'workspace'; context: WorkspaceContext }
   | { kind: 'module'; context: WorkspaceContext; module: ModuleInfo }
@@ -49,10 +51,83 @@ export type GradleNode =
   | { kind: 'taskGroup'; context: WorkspaceContext; module: ModuleInfo; group: string; tasks: BuildTaskInfo[]; isRoot?: boolean }
   | { kind: 'task'; context: WorkspaceContext; module: ModuleInfo; task: BuildTaskInfo; isRoot?: boolean }
   | { kind: 'depsFolder'; module: ModuleInfo }
+  | {
+      kind: 'depGroup';
+      module: ModuleInfo;
+      lifecycle: DependencyLifecycle;
+      dependencies: DependencyInfo[];
+    }
   | { kind: 'depNode'; dep: DependencyInfo }
   | { kind: 'dep'; jarPath: string }
   | { kind: 'sourcesFolder'; module: ModuleInfo }
   | { kind: 'sourceRoot'; dirPath: string; isTest: boolean };
+
+const LIFECYCLE_LABELS: Record<DependencyLifecycle, string> = {
+  compile: 'Compile Classpath',
+  runtime: 'Runtime Classpath',
+  testCompile: 'Test Compile Classpath',
+  testRuntime: 'Test Runtime Classpath',
+};
+
+function dependencyKey(dep: DependencyInfo): string {
+  return [dep.groupId, dep.artifactId, dep.version, dep.jarPath ?? ''].join(':');
+}
+
+function dependencyCount(module: ModuleInfo): number {
+  return module.dependencies?.length
+    ? new Set(module.dependencies.map(dependencyKey)).size
+    : module.classpath.length;
+}
+
+function dependencyLifecycles(dep: DependencyInfo): DependencyLifecycle[] {
+  const scope = (dep.scope ?? 'COMPILE').toUpperCase().replace(/[-_\s]/g, '');
+  switch (scope) {
+    case 'PROVIDED':
+    case 'COMPILEONLY':
+      return ['compile'];
+    case 'RUNTIME':
+    case 'RUNTIMEONLY':
+      return ['runtime'];
+    case 'TEST':
+      return ['testCompile', 'testRuntime'];
+    case 'TESTRUNTIME':
+    case 'TESTRUNTIMEONLY':
+      return ['testRuntime'];
+    case 'TESTCOMPILE':
+    case 'TESTCOMPILEONLY':
+      return ['testCompile'];
+    case 'COMPILE':
+    case 'IMPLEMENTATION':
+    case 'API':
+    default:
+      return ['compile', 'runtime'];
+  }
+}
+
+function dependencyGroups(module: ModuleInfo): Array<{
+  lifecycle: DependencyLifecycle;
+  dependencies: DependencyInfo[];
+}> {
+  const groups = new Map<DependencyLifecycle, Map<string, DependencyInfo>>([
+    ['compile', new Map()],
+    ['runtime', new Map()],
+    ['testCompile', new Map()],
+    ['testRuntime', new Map()],
+  ]);
+  for (const dep of module.dependencies ?? []) {
+    for (const lifecycle of dependencyLifecycles(dep)) {
+      groups.get(lifecycle)!.set(dependencyKey(dep), dep);
+    }
+  }
+  return (['compile', 'runtime', 'testCompile', 'testRuntime'] as const)
+    .map((lifecycle) => ({
+      lifecycle,
+      dependencies: Array.from(groups.get(lifecycle)!.values()).sort((a, b) =>
+        `${a.groupId}:${a.artifactId}`.localeCompare(`${b.groupId}:${b.artifactId}`)
+      ),
+    }))
+    .filter((group) => group.dependencies.length > 0);
+}
 
 export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<GradleNode | undefined>();
@@ -97,7 +172,7 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           element.module.name,
           vscode.TreeItemCollapsibleState.Collapsed
         );
-        const depCount = element.module.dependencies?.length || element.module.classpath.length;
+        const depCount = dependencyCount(element.module);
         item.description = `${depCount} deps`;
         item.tooltip = element.module.rootDir;
         item.iconPath = new vscode.ThemeIcon('symbol-module');
@@ -130,10 +205,19 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         return item;
       }
       case 'depsFolder': {
-        const count = element.module.dependencies?.length || element.module.classpath.length;
+        const count = dependencyCount(element.module);
         const item = new vscode.TreeItem('Dependencies', vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${count}`;
         item.iconPath = new vscode.ThemeIcon('library');
+        return item;
+      }
+      case 'depGroup': {
+        const item = new vscode.TreeItem(
+          LIFECYCLE_LABELS[element.lifecycle],
+          vscode.TreeItemCollapsibleState.Collapsed
+        );
+        item.description = `${element.dependencies.length}`;
+        item.iconPath = new vscode.ThemeIcon('folder-library');
         return item;
       }
       case 'depNode': {
@@ -235,10 +319,17 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         }));
       case 'depsFolder': {
         if (element.module.dependencies && element.module.dependencies.length > 0) {
-          return element.module.dependencies.map((dep) => ({ kind: 'depNode', dep }));
+          return dependencyGroups(element.module).map((group) => ({
+            kind: 'depGroup',
+            module: element.module,
+            lifecycle: group.lifecycle,
+            dependencies: group.dependencies,
+          }));
         }
         return element.module.classpath.map((jarPath) => ({ kind: 'dep', jarPath }));
       }
+      case 'depGroup':
+        return element.dependencies.map((dep) => ({ kind: 'depNode', dep }));
       case 'sourcesFolder':
         return [
           ...element.module.sourceRoots.map(

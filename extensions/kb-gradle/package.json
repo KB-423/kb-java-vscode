@@ -189,7 +189,7 @@
         "kb.gradle.serverPath": {
           "type": "string",
           "default": "kb-gradle-server",
-          "description": "Path to the kb-gradle-server executable."
+          "description": "Optional external kb-gradle-server executable override. The backend bundled inside the extension is used by default."
         },
         "kb.gradle.socketPort": {
           "type": "number",
@@ -199,7 +199,7 @@
         "kb.gradle.kotlinServerPath": {
           "type": "string",
           "default": "kb-kotlin-server",
-          "description": "Path to the kb-kotlin-server executable for .kt and .gradle.kts LSP."
+          "description": "Optional external kb-kotlin-server executable override. The backend bundled inside the extension is used by default."
         }
       }
     },
@@ -212,7 +212,8 @@
   },
   "scripts": {
     "build": "tsc --noEmit -p tsconfig.json && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "vscode:prepublish": "npm run build"
   },
   "dependencies": {
     "vscode-jsonrpc": "^8.2.0",

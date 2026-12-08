@@ -46,7 +46,7 @@ class GradleProjectImporterTest {
         assertFalse(ctx.getModules().isEmpty());
         assertTrue(ctx.getModules().stream()
                 .flatMap(m -> m.getSourceRoots().stream())
-                .anyMatch(s -> s.endsWith("src/main/java")));
+                .anyMatch(s -> s.replace('\\', '/').endsWith("src/main/java")));
         assertTrue(ctx.getModules().stream()
                 .flatMap(m -> m.getClasspath().stream())
                 .anyMatch(cp -> cp.contains("slf4j-api")));
@@ -60,5 +60,13 @@ class GradleProjectImporterTest {
         assertTrue(ctx.getModules().stream()
                 .flatMap(m -> m.getRuntimeClasspath().stream())
                 .anyMatch(cp -> cp.contains("slf4j-simple")));
+        assertTrue(ctx.getModules().stream()
+                .filter(m -> !m.getSourceRoots().isEmpty())
+                .map(module -> Path.of(module.getOutputDir()).normalize().toString())
+                .anyMatch(output -> output.endsWith(Path.of("build/classes/java/main").toString())));
+        assertTrue(ctx.getModules().stream()
+                .flatMap(m -> m.getDependencies().stream())
+                .filter(dep -> "slf4j-simple".equals(dep.getArtifactId()))
+                .anyMatch(dep -> "RUNTIME".equals(dep.getScope())));
     }
 }

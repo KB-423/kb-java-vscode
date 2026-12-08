@@ -5,6 +5,11 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import * as rpc from 'vscode-jsonrpc/node';
 import { MavenNode, MavenTreeProvider, WorkspaceContext } from './mavenTreeProvider';
+import {
+  BackendLaunchSpec,
+  formatBackendLaunch,
+  resolveBackendLaunch,
+} from './backendRuntime';
 
 interface KbJavaExtensionApi {
   readonly apiVersion: number;
@@ -199,28 +204,17 @@ function resolveConfiguredProjectDirs(): string[] {
   return Array.from(resolved);
 }
 
-function resolveServerPath(context: vscode.ExtensionContext): string {
+function resolveServerPath(context: vscode.ExtensionContext): BackendLaunchSpec {
   const cfg = getMavenConfig();
   const configured = cfg.get<string>('serverPath', 'kb-maven-server');
-  if (configured && path.isAbsolute(configured) && fs.existsSync(configured)) {
-    return configured;
-  }
-  const devCandidate = path.resolve(
-    context.extensionPath,
-    '..',
-    '..',
-    'server',
-    'kb-plugin-maven',
-    'build',
-    'install',
+  return resolveBackendLaunch(
+    context,
     'kb-maven-server',
-    'bin',
-    'kb-maven-server'
+    'kb-plugin-maven',
+    'dev.kblang.maven.Main',
+    [],
+    configured
   );
-  if (fs.existsSync(devCandidate)) {
-    return devCandidate;
-  }
-  return configured;
 }
 
 async function getConnection(
@@ -248,9 +242,13 @@ async function getConnection(
     return rpcConnection;
   }
 
-  const cmd = resolveServerPath(context);
-  output.appendLine(`Starting kb-maven-server: ${cmd} --stdio`);
-  serverProcess = cp.spawn(cmd, ['--stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const launch = resolveServerPath(context);
+  output.appendLine(
+    `Starting kb-maven-server (${launch.origin}${launch.javaHome ? `, JDK=${launch.javaHome}` : ''}): ${formatBackendLaunch(launch)}`
+  );
+  serverProcess = cp.spawn(launch.command, launch.args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   serverProcess.on('error', (err) => {
     output.appendLine(`kb-maven-server failed to start: ${err.message}`);
     rpcConnection = undefined;

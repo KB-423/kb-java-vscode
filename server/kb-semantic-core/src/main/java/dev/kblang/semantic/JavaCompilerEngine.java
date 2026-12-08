@@ -1830,7 +1830,7 @@ public class JavaCompilerEngine {
             return Optional.empty();
         }
         String jarPathStr = s.substring(prefix.length(), bang);
-        Path jarPath = Path.of(jarPathStr);
+        Path jarPath = JarSourceResolver.localPath(jarPathStr);
         return Files.isRegularFile(jarPath) ? Optional.of(jarPath.toFile()) : Optional.empty();
     }
 

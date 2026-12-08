@@ -20,6 +20,20 @@ export interface GradleMainLaunchRequest {
   name?: string;
 }
 
+export interface GradleMainLaunchPlan {
+  title: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  debugPort?: number;
+  initScriptPath: string;
+  mainClass: string;
+  projectName?: string;
+  consoleMode: string;
+  noDebug: boolean;
+}
+
 export interface GradleTaskDebugRequest {
   projectRoot: string;
   moduleRootDir: string;
@@ -142,24 +156,67 @@ function safeUnlink(filePath: string): void {
   }
 }
 
-function killProcessTree(proc: cp.ChildProcess | undefined): void {
+export function killProcessTree(proc: cp.ChildProcess | undefined): void {
   if (!proc || proc.killed || proc.exitCode !== null) {
     return;
   }
-  try {
-    proc.kill('SIGTERM');
-  } catch {
-    // ignore
+  const pid = proc.pid;
+  if (!pid) {
+    return;
   }
-  setTimeout(() => {
-    if (proc.exitCode === null && !proc.killed) {
+
+  if (process.platform === 'win32') {
+    const killer = cp.spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    killer.on('error', () => {
       try {
-        proc.kill('SIGKILL');
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    });
+    return;
+  }
+
+  const signalGroup = (signal: NodeJS.Signals): void => {
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      try {
+        proc.kill(signal);
       } catch {
         // ignore
       }
     }
-  }, 1500);
+  };
+
+  signalGroup('SIGTERM');
+  setTimeout(() => {
+    if (proc.exitCode === null) {
+      signalGroup('SIGKILL');
+    }
+  }, 2000);
+}
+
+function spawnGradleProcess(
+  exe: string,
+  args: string[],
+  options: cp.SpawnOptions
+): cp.ChildProcess {
+  const spawnOptions: cp.SpawnOptions = {
+    ...options,
+    detached: process.platform !== 'win32',
+  };
+  if (process.platform === 'win32' && /\.(?:bat|cmd)$/i.test(exe)) {
+    return cp.spawn(
+      process.env.ComSpec || 'cmd.exe',
+      ['/d', '/s', '/c', exe, ...args],
+      spawnOptions
+    );
+  }
+  return cp.spawn(exe, args, spawnOptions);
 }
 
 export function buildMainExecInitScript(opts: {
@@ -316,7 +373,7 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
 
   private startGradleProcess(): void {
     this.emitOutput('console', `[KB Gradle] > ${this.spec.exe} ${this.spec.args.join(' ')}\n`);
-    const child = cp.spawn(this.spec.exe, this.spec.args, {
+    const child = spawnGradleProcess(this.spec.exe, this.spec.args, {
       cwd: this.spec.cwd,
       env: this.spec.env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -394,7 +451,7 @@ function createGradlePtyTerminal(
     onDidClose: closeEmitter.event,
     open: () => {
       writeEmitter.fire(`\x1b[36m[KB Gradle] > ${exe} ${args.join(' ')}\x1b[0m\r\n`);
-      proc = cp.spawn(exe, args, {
+      proc = spawnGradleProcess(exe, args, {
         cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -570,7 +627,7 @@ async function launchGradleDebugSession(opts: {
         };
 
         opts.output.appendLine(`\n[KB Gradle Debug] > ${opts.exe} ${opts.args.join(' ')}`);
-        const child = cp.spawn(opts.exe, opts.args, {
+        const child = spawnGradleProcess(opts.exe, opts.args, {
           cwd: opts.cwd,
           env: opts.env,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -622,17 +679,16 @@ async function launchGradleDebugSession(opts: {
   );
 }
 
-export async function launchMainWithGradle(
+export async function prepareMainLaunch(
   req: GradleMainLaunchRequest,
   helpers: GradleRunnerHelpers
-): Promise<boolean> {
+): Promise<GradleMainLaunchPlan> {
   const moduleDir = req.moduleRootDir || req.projectRoot;
   const simpleName = req.mainClass.split('.').pop() ?? req.mainClass;
   const noDebug = Boolean(req.noDebug);
   const title = req.name || `${noDebug ? 'Run' : 'Debug'} ${simpleName} (Gradle)`;
   const consoleMode =
     req.console || vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
-  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(moduleDir));
 
   let debugPort: number | undefined;
   if (!noDebug) {
@@ -654,20 +710,53 @@ export async function launchMainWithGradle(
   const exe = helpers.resolveGradleExecutable(req.projectRoot);
   const args = ['kbJavaMainExec', '--init-script', initScriptPath, ...helpers.buildGradleBaseArgs(helpers.isOffline())];
   const env = helpers.buildGradleEnv(req.env);
+  return {
+    title,
+    command: exe,
+    args,
+    cwd: req.projectRoot,
+    env: Object.fromEntries(
+      Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    ),
+    debugPort,
+    initScriptPath,
+    mainClass: req.mainClass,
+    projectName: req.projectName,
+    consoleMode,
+    noDebug,
+  };
+}
+
+export async function launchMainWithGradle(
+  req: GradleMainLaunchRequest,
+  helpers: GradleRunnerHelpers
+): Promise<boolean> {
+  const plan = await prepareMainLaunch(req, helpers);
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(req.moduleRootDir || req.projectRoot));
+  const noDebug = plan.noDebug;
+  const title = plan.title;
+  const consoleMode = plan.consoleMode;
 
   if (noDebug) {
     if (consoleMode === 'integratedTerminal' || consoleMode === 'externalTerminal') {
-      createGradlePtyTerminal(title, exe, args, req.projectRoot, env, initScriptPath);
+      createGradlePtyTerminal(
+        title,
+        plan.command,
+        plan.args,
+        plan.cwd,
+        plan.env,
+        plan.initScriptPath
+      );
       return true;
     }
     const runId = `kb-gradle-run-${++inlineRunCounter}`;
     pendingInlineRuns.set(runId, {
       title,
-      exe,
-      args,
-      cwd: req.projectRoot,
-      env,
-      initScriptPath,
+      exe: plan.command,
+      args: plan.args,
+      cwd: plan.cwd,
+      env: plan.env,
+      initScriptPath: plan.initScriptPath,
     });
     return vscode.debug.startDebugging(
       folder,
@@ -683,12 +772,12 @@ export async function launchMainWithGradle(
 
   return launchGradleDebugSession({
     title,
-    exe,
-    args,
-    cwd: req.projectRoot,
-    env,
-    initScriptPath,
-    debugPort: debugPort!,
+    exe: plan.command,
+    args: plan.args,
+    cwd: plan.cwd,
+    env: plan.env,
+    initScriptPath: plan.initScriptPath,
+    debugPort: plan.debugPort!,
     consoleMode,
     folder,
     projectName: req.projectName,

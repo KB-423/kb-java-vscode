@@ -2,6 +2,13 @@ plugins {
     java
 }
 
+data class VsixBackend(
+    val module: String,
+    val application: String,
+    val extension: String,
+    val copyTaskName: String
+)
+
 allprojects {
     group = "dev.kblang"
     version = "0.1.0-SNAPSHOT"
@@ -9,6 +16,50 @@ allprojects {
     repositories {
         mavenCentral()
         maven { url = uri("https://repo.gradle.org/gradle/libs-releases") }
+    }
+}
+
+val extensionsDir = rootProject.layout.projectDirectory.dir("../extensions").asFile
+val isWindowsHost = System.getProperty("os.name").lowercase().contains("windows")
+val vsixBackends = listOf(
+    VsixBackend("kb-semantic-core", "kb-java-server", "kb-java", "copyKbJavaServerRuntime"),
+    VsixBackend("kb-plugin-gradle", "kb-gradle-server", "kb-gradle", "copyKbGradleServerRuntime"),
+    VsixBackend("kb-kotlin-core", "kb-kotlin-server", "kb-gradle", "copyKbKotlinServerRuntime"),
+    VsixBackend("kb-plugin-maven", "kb-maven-server", "kb-maven", "copyKbMavenServerRuntime")
+)
+
+val copyBackendTasks = vsixBackends.map { backend ->
+    tasks.register<Sync>(backend.copyTaskName) {
+        group = "distribution"
+        description = "Copies ${backend.application} runtime JARs into the ${backend.extension} extension."
+        dependsOn(":${backend.module}:installDist")
+        from(layout.projectDirectory.dir(
+            "${backend.module}/build/install/${backend.application}/lib"
+        )) {
+            include("*.jar")
+            into("lib")
+        }
+        into(extensionsDir.resolve("${backend.extension}/server/${backend.application}"))
+    }
+}
+
+tasks.register<Exec>("packageVsix") {
+    group = "distribution"
+    description = "Builds non-fat backend distributions, copies runtime JARs, and packages all VSIX files."
+    dependsOn(copyBackendTasks)
+    workingDir(extensionsDir)
+
+    val packageArgs = listOf(
+        "run",
+        "package:vsix",
+        "--",
+        "--skip-server-build",
+        "--skip-stage"
+    )
+    if (isWindowsHost) {
+        commandLine("cmd.exe", "/d", "/s", "/c", "npm.cmd", *packageArgs.toTypedArray())
+    } else {
+        commandLine("npm", *packageArgs.toTypedArray())
     }
 }
 

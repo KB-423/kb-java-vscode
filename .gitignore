@@ -6,6 +6,7 @@ server/**/build/
 extensions/node_modules/
 extensions/**/node_modules/
 extensions/**/dist/
+extensions/kb-*/server/
 extensions/**/*.vsix
 
 # IDE / OS

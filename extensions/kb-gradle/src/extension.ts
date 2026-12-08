@@ -7,10 +7,18 @@ import * as rpc from 'vscode-jsonrpc/node';
 import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
 import { GradleNode, GradleTreeProvider, WorkspaceContext } from './gradleTreeProvider';
 import {
+  BackendLaunchSpec,
+  formatBackendLaunch,
+  resolveBackendLaunch,
+} from './backendRuntime';
+import {
   debugGradleTask,
+  GradleMainLaunchPlan,
   GradleMainLaunchRequest,
   GradleRunnerHelpers,
+  killProcessTree,
   launchMainWithGradle,
+  prepareMainLaunch,
   registerGradleInlineRunAdapter,
 } from './gradleRunner';
 
@@ -18,6 +26,11 @@ interface KbJavaExtensionApi {
   readonly apiVersion: number;
   updateWorkspace(context: WorkspaceContext): void;
   removeWorkspace(workspaceId: string): void;
+}
+
+export interface KbGradleExtensionApi {
+  readonly apiVersion: number;
+  prepareMainLaunch(request: GradleMainLaunchRequest): Promise<GradleMainLaunchPlan>;
 }
 
 interface GradleImportParams {
@@ -148,28 +161,17 @@ function resolveConfiguredProjectDirs(): string[] {
   return Array.from(resolved);
 }
 
-function resolveServerPath(context: vscode.ExtensionContext): string {
+function resolveServerPath(context: vscode.ExtensionContext): BackendLaunchSpec {
   const cfg = getGradleConfig();
   const configured = cfg.get<string>('serverPath', 'kb-gradle-server');
-  if (configured && path.isAbsolute(configured) && fs.existsSync(configured)) {
-    return configured;
-  }
-  const devCandidate = path.resolve(
-    context.extensionPath,
-    '..',
-    '..',
-    'server',
-    'kb-plugin-gradle',
-    'build',
-    'install',
+  return resolveBackendLaunch(
+    context,
     'kb-gradle-server',
-    'bin',
-    'kb-gradle-server'
+    'kb-plugin-gradle',
+    'dev.kblang.gradle.Main',
+    [],
+    configured
   );
-  if (fs.existsSync(devCandidate)) {
-    return devCandidate;
-  }
-  return configured;
 }
 
 async function getConnection(
@@ -197,9 +199,13 @@ async function getConnection(
     return rpcConnection;
   }
 
-  const cmd = resolveServerPath(context);
-  output.appendLine(`Starting kb-gradle-server: ${cmd} --stdio`);
-  serverProcess = cp.spawn(cmd, ['--stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const launch = resolveServerPath(context);
+  output.appendLine(
+    `Starting kb-gradle-server (${launch.origin}${launch.javaHome ? `, JDK=${launch.javaHome}` : ''}): ${formatBackendLaunch(launch)}`
+  );
+  serverProcess = cp.spawn(launch.command, launch.args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   serverProcess.on('error', (err) => {
     output.appendLine(`kb-gradle-server failed to start: ${err.message}`);
     rpcConnection = undefined;
@@ -338,6 +344,7 @@ function runGradleCommand(
     cwd: projectRoot,
     env: gradleEnv,
     shell: process.platform === 'win32',
+    detached: process.platform !== 'win32',
   });
   activeBuildProcess = child;
   void vscode.commands.executeCommand('setContext', 'kb.gradle.buildRunning', true);
@@ -417,13 +424,7 @@ function stopRunningBuild(output: vscode.OutputChannel): void {
   }
   const proc = activeBuildProcess;
   output.appendLine('\n[KB Gradle] Stopping running build...');
-  proc.kill('SIGTERM');
-  setTimeout(() => {
-    if (activeBuildProcess === proc && proc.exitCode === null && proc.signalCode === null) {
-      output.appendLine('[KB Gradle] Process did not exit after SIGTERM; sending SIGKILL.');
-      proc.kill('SIGKILL');
-    }
-  }, 2000);
+  killProcessTree(proc);
 }
 
 async function openBuildFile(node: GradleNode | undefined): Promise<void> {
@@ -548,7 +549,7 @@ async function importAllGradleFolders(
   treeProvider.setWorkspaces(imported);
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
+export async function activate(context: vscode.ExtensionContext): Promise<KbGradleExtensionApi> {
   const output = vscode.window.createOutputChannel('KB Gradle');
   const treeProvider = new GradleTreeProvider();
   const treeView = vscode.window.createTreeView('kbGradleProjects', {
@@ -662,15 +663,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Start kb-kotlin-server for full .kt / .gradle.kts LSP semantics
   const kotlinCfg = getGradleConfig();
   const configuredKotlin = kotlinCfg.get<string>('kotlinServerPath', 'kb-kotlin-server');
-  const devKotlin = path.resolve(
-    context.extensionPath, '..', '..', 'server', 'kb-kotlin-core',
-    'build', 'install', 'kb-kotlin-server', 'bin', 'kb-kotlin-server'
+  const kotlinLaunch = resolveBackendLaunch(
+    context,
+    'kb-kotlin-server',
+    'kb-kotlin-core',
+    'dev.kblang.kotlin.Main',
+    [],
+    configuredKotlin
   );
-  const kotlinCmd = (configuredKotlin && path.isAbsolute(configuredKotlin) && fs.existsSync(configuredKotlin))
-    ? configuredKotlin
-    : (fs.existsSync(devKotlin) ? devKotlin : configuredKotlin);
-
-  const kotlinServerOptions: ServerOptions = { command: kotlinCmd, args: ['--stdio'] };
+  output.appendLine(
+    `Starting kb-kotlin-server (${kotlinLaunch.origin}${kotlinLaunch.javaHome ? `, JDK=${kotlinLaunch.javaHome}` : ''}): ${formatBackendLaunch(kotlinLaunch)}`
+  );
+  const kotlinServerOptions: ServerOptions = {
+    command: kotlinLaunch.command,
+    args: kotlinLaunch.args,
+  };
   const kotlinClientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: 'file', language: 'kotlin' }],
     synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher('**/*.{kt,kts}') },
@@ -684,10 +691,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
 
   await importAllGradleFolders(context, output, treeProvider);
+  return {
+    apiVersion: 1,
+    prepareMainLaunch: (request) => prepareMainLaunch(request, runnerHelpers),
+  };
 }
 
 export async function deactivate(): Promise<void> {
-  activeBuildProcess?.kill('SIGTERM');
+  killProcessTree(activeBuildProcess);
   activeBuildProcess = undefined;
   kotlinClientReady = false;
   if (kotlinClient) {

@@ -196,7 +196,7 @@
         "kb.maven.serverPath": {
           "type": "string",
           "default": "kb-maven-server",
-          "description": "Path to the kb-maven-server executable."
+          "description": "Optional external kb-maven-server executable override. The backend bundled inside the extension is used by default."
         },
         "kb.maven.socketPort": {
           "type": "number",
@@ -208,7 +208,8 @@
   },
   "scripts": {
     "build": "tsc --noEmit -p tsconfig.json && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "vscode:prepublish": "npm run build"
   },
   "dependencies": {
     "vscode-jsonrpc": "^8.2.0"

@@ -57,24 +57,26 @@
 
 ## 怎么使用
 
-### 1. 构建后端与安装扩展
+Windows 下可运行根目录的 `install.ps1`，它会依次完成后端打包、三个 VSIX 生成和覆盖安装。由于 Windows 会锁定已加载的扩展目录，覆盖安装前需要关闭所有 VS Code 窗口。
+
+### 1. 构建自带后端的 VSIX
 ```bash
-# 1. 编译测试后端并生成可执行分发包
-cd server
-./gradlew test installDist
+# 1. 安装扩展构建依赖
+cd extensions
+npm install
 
-# 2. 将后端加入 PATH（或软链到 ~/.local/bin）
-ln -sf "$(pwd)/kb-semantic-core/build/install/kb-java-server/bin/kb-java-server" ~/.local/bin/
-ln -sf "$(pwd)/kb-kotlin-core/build/install/kb-kotlin-server/bin/kb-kotlin-server" ~/.local/bin/
-ln -sf "$(pwd)/kb-plugin-gradle/build/install/kb-gradle-server/bin/kb-gradle-server" ~/.local/bin/
-ln -sf "$(pwd)/kb-plugin-maven/build/install/kb-maven-server/bin/kb-maven-server" ~/.local/bin/
+# 2. 在 server 目录使用 Gradle 一键完成后端构建、JAR 拷贝和 VSIX 打包
+cd ../server
+./gradlew packageVsix
 
-# 3. 编译并打包安装 VS Code 扩展
+# 3. 安装
 cd ../extensions
-for ext in kb-java kb-gradle kb-maven; do
-  (cd "$ext" && npm install && npm run build && npx -y @vscode/vsce package --no-dependencies --allow-missing-repository && code --install-extension "./${ext}-0.1.0.vsix" --force)
-done
+code --install-extension "./kb-java/kb-java-0.1.0.vsix" --force
+code --install-extension "./kb-gradle/kb-gradle-0.1.0.vsix" --force
+code --install-extension "./kb-maven/kb-maven-0.1.0.vsix" --force
 ```
+
+打包流程只复制 Gradle `application` 插件生成的运行时 `lib/*.jar`，不创建 Fat JAR。扩展默认使用 VSIX 内置后端；`kb.java.serverPath`、`kb.gradle.serverPath`、`kb.maven.serverPath` 等配置仍可覆盖为外部后端程序。
 
 ### 2. 日常使用
 - **打开项目**：用 VS Code 打开包含 `pom.xml` 或 `build.gradle(.kts)` 的项目根目录，插件会自动导入并同步 classpath 给 Java / Kotlin LSP；若项目位于子目录，可在侧边栏点击 `+`（Link Project）或配置 `projectPaths`。
@@ -94,8 +96,9 @@ done
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `kb.java.serverPath` | `string` | `"kb-java-server"` | `kb-java-server` 可执行文件路径 |
-| `kb.java.javaHome` | `string` | `""` | 项目 JDK 目录，同时用于启动/调试 Java 进程；为空时使用 VS Code 进程的 JDK |
+| `kb.backend.javaHome` | `string` | `""` | 仅用于启动 KB 后端的 JDK 21+ 目录，不影响项目编译/运行 JDK |
+| `kb.java.serverPath` | `string` | `"kb-java-server"` | 可选的外部 `kb-java-server` 覆盖路径；默认使用内置后端 |
+| `kb.java.javaHome` | `string` | `""` | 项目 JDK 目录，用于增量编译、Run/Debug 和项目级兼容性；为空时使用 VS Code 进程的 JDK |
 | `kb.java.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-java-server --socket` 实例（`0` 表示使用 stdio） |
 | `kb.java.inlayHints.parameterNames` | `"literals" \| "none"` | `"literals"` | 方法与构造器调用的参数名 Inlay Hints 开关 |
 | `kb.java.run.buildBeforeLaunch` | `boolean` | `true` | 启动或重启前增量编译目标模块，确保断点与最新源码一致 |
@@ -113,7 +116,7 @@ done
 | `kb.maven.offline` | `boolean` | `false` | 离线模式（`-o`），同时作用于导入与 Goal 执行 |
 | `kb.maven.skipTests` | `boolean` | `false` | 执行 Goal 时自动附加 `-DskipTests` |
 | `kb.maven.activeProfiles` | `string[]` | `[]` | 激活的 Maven Profile ID 列表（导入与执行均生效，可在侧边栏点击切换） |
-| `kb.maven.serverPath` | `string` | `"kb-maven-server"` | `kb-maven-server` 可执行文件路径 |
+| `kb.maven.serverPath` | `string` | `"kb-maven-server"` | 可选的外部 `kb-maven-server` 覆盖路径；默认使用内置后端 |
 | `kb.maven.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-maven-server --socket` 实例（`0` 表示使用 stdio） |
 
 ### KB Gradle（`kb.gradle.*`）
@@ -126,8 +129,8 @@ done
 | `kb.gradle.gradleUserHome` | `string` | `""` | 挂载自定义 `GRADLE_USER_HOME` 缓存与 Wrapper 分发目录 |
 | `kb.gradle.vmOptions` | `string` | `""` | Gradle Daemon 与任务执行的 JVM 参数（例如 `"-Xmx2g -Dfile.encoding=UTF-8"`） |
 | `kb.gradle.offline` | `boolean` | `false` | 离线模式（`--offline`），同时作用于导入与 Task 执行 |
-| `kb.gradle.serverPath` | `string` | `"kb-gradle-server"` | `kb-gradle-server` 可执行文件路径 |
-| `kb.gradle.kotlinServerPath` | `string` | `"kb-kotlin-server"` | `kb-kotlin-server` 可执行文件路径（用于 `.kt` 与 `.gradle.kts` LSP） |
+| `kb.gradle.serverPath` | `string` | `"kb-gradle-server"` | 可选的外部 `kb-gradle-server` 覆盖路径；默认使用内置后端 |
+| `kb.gradle.kotlinServerPath` | `string` | `"kb-kotlin-server"` | 可选的外部 `kb-kotlin-server` 覆盖路径；默认使用内置后端（用于 `.kt` 与 `.gradle.kts` LSP） |
 | `kb.gradle.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-gradle-server --socket` 实例（`0` 表示使用 stdio） |
 
 ### `.vscode/settings.json` 配置示例

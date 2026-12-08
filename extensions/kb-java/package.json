@@ -67,10 +67,15 @@
     "configuration": {
       "title": "KB Java",
       "properties": {
+        "kb.backend.javaHome": {
+          "type": "string",
+          "default": "",
+          "description": "JDK 21+ home used only to launch the bundled KB backend processes. This does not select the JDK used to compile or run the project; use kb.java.javaHome, kb.gradle.javaHome, or kb.maven.javaHome for the project JDK."
+        },
         "kb.java.serverPath": {
           "type": "string",
           "default": "kb-java-server",
-          "description": "Path to the kb-java-server executable (clangd-style standalone distribution)."
+          "description": "Optional external kb-java-server executable override. The backend bundled inside the extension is used by default."
         },
         "kb.java.javaHome": {
           "type": "string",
@@ -314,7 +319,8 @@
   },
   "scripts": {
     "build": "tsc --noEmit -p tsconfig.json && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "vscode:prepublish": "npm run build"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

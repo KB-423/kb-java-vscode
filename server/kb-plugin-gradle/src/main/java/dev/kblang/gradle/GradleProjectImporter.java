@@ -10,6 +10,7 @@ import dev.kblang.api.rpc.ImportProjectParams;
 import org.gradle.tooling.GradleConnector;
 import org.gradle.tooling.ModelBuilder;
 import org.gradle.tooling.ProjectConnection;
+import org.gradle.tooling.model.UnsupportedMethodException;
 import org.gradle.tooling.model.GradleTask;
 import org.gradle.tooling.model.idea.IdeaContentRoot;
 import org.gradle.tooling.model.idea.IdeaDependency;
@@ -269,6 +270,7 @@ public class GradleProjectImporter implements ProjectImporter {
         }
 
         ModuleInfo moduleInfo = new ModuleInfo(ideaModule.getName(), moduleRoot);
+        Path moduleRootPath = Path.of(moduleRoot);
 
         Set<String> sourceRoots = new LinkedHashSet<>();
         Set<String> testSourceRoots = new LinkedHashSet<>();
@@ -293,6 +295,12 @@ public class GradleProjectImporter implements ProjectImporter {
                 addExistingOrDeclaredDir(resourceRoots, dir.getDirectory());
             }
         }
+        addExistingOrDeclaredDir(sourceRoots, moduleRootPath.resolve("src/main/java").toFile());
+        addExistingOrDeclaredDir(sourceRoots, moduleRootPath.resolve("src/main/kotlin").toFile());
+        addExistingOrDeclaredDir(testSourceRoots, moduleRootPath.resolve("src/test/java").toFile());
+        addExistingOrDeclaredDir(testSourceRoots, moduleRootPath.resolve("src/test/kotlin").toFile());
+        addExistingOrDeclaredDir(resourceRoots, moduleRootPath.resolve("src/main/resources").toFile());
+        addExistingOrDeclaredDir(resourceRoots, moduleRootPath.resolve("src/test/resources").toFile());
 
         for (IdeaDependency dep : ideaModule.getDependencies()) {
             if (dep instanceof IdeaSingleEntryLibraryDependency libDep) {
@@ -328,20 +336,15 @@ public class GradleProjectImporter implements ProjectImporter {
             if (compileScoped || (scopes.contains("TEST") && !scopes.contains("RUNTIME"))) {
                 classpath.add(entry.getKey());
             }
-            if (compileScoped || scopes.contains("RUNTIME")) {
+            if (scopes.contains("COMPILE") || scopes.contains("RUNTIME")) {
                 runtimeClasspath.add(entry.getKey());
             }
         }
 
-        if (ideaModule.getCompilerOutput() != null && ideaModule.getCompilerOutput().getOutputDir() != null) {
-            moduleInfo.setOutputDir(
-                    ideaModule.getCompilerOutput().getOutputDir().toPath().toAbsolutePath().normalize().toString()
-            );
-        }
+        moduleInfo.setOutputDir(resolveMainOutputDir(ideaModule, Path.of(moduleRoot)).toString());
 
         moduleInfo.getSourceRoots().addAll(sourceRoots);
         moduleInfo.getTestSourceRoots().addAll(testSourceRoots);
-        Path moduleRootPath = Path.of(moduleRoot);
         moduleInfo.getGeneratedSourceRoots().add(
                 moduleRootPath.resolve("build/generated/sources/annotationProcessor/java/main").toAbsolutePath().normalize().toString()
         );
@@ -366,6 +369,27 @@ public class GradleProjectImporter implements ProjectImporter {
             }
         }
         return moduleInfo;
+    }
+
+    private static Path resolveMainOutputDir(IdeaModule ideaModule, Path moduleRoot) {
+        if (ideaModule.getCompilerOutput() != null
+                && ideaModule.getCompilerOutput().getOutputDir() != null) {
+            return ideaModule.getCompilerOutput().getOutputDir().toPath()
+                    .toAbsolutePath().normalize();
+        }
+
+        Path buildDir = moduleRoot.resolve("build");
+        if (ideaModule.getGradleProject() != null) {
+            try {
+                File configuredBuildDir = ideaModule.getGradleProject().getBuildDirectory();
+                if (configuredBuildDir != null) {
+                    buildDir = configuredBuildDir.toPath().toAbsolutePath().normalize();
+                }
+            } catch (UnsupportedMethodException ignored) {
+                // Older Gradle tooling models may not expose buildDirectory.
+            }
+        }
+        return buildDir.resolve("classes/java/main");
     }
 
     private static void addExistingOrDeclaredDir(Set<String> target, File dir) {

@@ -121,10 +121,7 @@ public class JarSourceResolver {
         if (pathText == null || pathText.isBlank()) {
             throw new IllegalArgumentException("Invalid class URI: " + uri);
         }
-        if (pathText.matches("^/[A-Za-z]:/.*")) {
-            pathText = pathText.substring(1);
-        }
-        Path classFile = Path.of(pathText).toAbsolutePath().normalize();
+        Path classFile = localPath(pathText);
         if (!Files.isRegularFile(classFile)) {
             throw new IOException("Class file not found: " + classFile);
         }
@@ -147,6 +144,25 @@ public class JarSourceResolver {
             return SCHEME + "://" + decoded.substring((SCHEME + ":").length());
         }
         return decoded;
+    }
+
+    /**
+     * VS Code typically serializes a Windows local path as {@code /c:/...}.
+     * Java's Windows path parser rejects that leading slash before the drive letter.
+     */
+    static String normalizeLocalPathText(String rawPath) {
+        if (rawPath != null
+                && rawPath.length() >= 3
+                && rawPath.charAt(0) == '/'
+                && Character.isLetter(rawPath.charAt(1))
+                && rawPath.charAt(2) == ':') {
+            return rawPath.substring(1);
+        }
+        return rawPath;
+    }
+
+    static Path localPath(String rawPath) {
+        return Path.of(normalizeLocalPathText(rawPath)).toAbsolutePath().normalize();
     }
 
     /**
@@ -282,7 +298,7 @@ public class JarSourceResolver {
         }
         String jarPathStr = withoutScheme.substring(0, bangIdx);
         String entryPath = withoutScheme.substring(bangIdx + 2);
-        Path jarPath = Path.of(jarPathStr).toAbsolutePath().normalize();
+        Path jarPath = localPath(jarPathStr);
         String javaEntryPath = toTopLevelJavaPath(entryPath);
 
         // 1. Try matching -sources.jar
@@ -327,7 +343,7 @@ public class JarSourceResolver {
         }
         String jarPathStr = withoutScheme.substring(0, bangIdx);
         String entryPath = withoutScheme.substring(bangIdx + 2);
-        Path jarPath = Path.of(jarPathStr).toAbsolutePath().normalize();
+        Path jarPath = localPath(jarPathStr);
 
         // Fallback: decompile .class with Vineflower
         String classEntryPath = entryPath.endsWith(".java")

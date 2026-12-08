@@ -12,6 +12,16 @@ import {
   StreamInfo,
 } from 'vscode-languageclient/node';
 import { KbJavaExtensionApi, ModuleInfo, WorkspaceContext } from './api';
+import {
+  formatBackendLaunch,
+  resolveBackendLaunch,
+} from './backendRuntime';
+import {
+  GradleLaunchSessionAdapter,
+  GradleMainLaunchPlan,
+  GradleMainLaunchRequest,
+  KbGradleExtensionApi,
+} from './gradleLaunch';
 
 interface ResolveJarEntryResult {
   content: string;
@@ -30,6 +40,19 @@ interface CompileWorkspaceResult {
 
 const JAVA_DEBUG_TYPE = 'java';
 const JAVA_DEBUG_TYPES = [JAVA_DEBUG_TYPE, 'kb-java'] as const;
+const KB_JAVA_SERVER_JVM_ARGS = [
+  '--add-opens=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.code=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.comp=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.jvm=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.main=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.model=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.parser=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.processing=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.tree=ALL-UNNAMED',
+  '--add-opens=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED',
+];
 
 let client: LanguageClient | undefined;
 let clientReady = false;
@@ -94,51 +117,55 @@ function isTestSourcePath(fsPath: string | undefined, mod: ModuleInfo | undefine
   return normalized.replace(/\\/g, '/').includes('/src/test/');
 }
 
-async function delegateMainLaunchToGradle(req: {
-  projectRoot: string;
-  moduleRootDir?: string;
-  projectName?: string;
-  mainClass: string;
-  isTestSource?: boolean;
-  args?: string | string[];
-  vmArgs?: string | string[];
-  cwd?: string;
-  env?: Record<string, string>;
-  console?: string;
-  noDebug?: boolean;
-  name?: string;
-}): Promise<boolean> {
-  const gradleExt = vscode.extensions.getExtension('kb-lang.kb-gradle');
+async function prepareGradleMainLaunch(
+  req: GradleMainLaunchRequest
+): Promise<GradleMainLaunchPlan | undefined> {
+  const gradleExt =
+    vscode.extensions.getExtension<KbGradleExtensionApi>('kb-lang.kb-gradle');
   if (!gradleExt) {
     void vscode.window.showErrorMessage(
       'KB Java: "runUsing: gradle" requires the KB Gradle extension (kb-lang.kb-gradle) to be installed.'
     );
+    return undefined;
+  }
+  const api = await gradleExt.activate();
+  if (!api || api.apiVersion < 1 || typeof api.prepareMainLaunch !== 'function') {
+    void vscode.window.showErrorMessage(
+      'KB Java: the installed KB Gradle extension does not support Gradle launch plans. Update all KB extensions together.'
+    );
+    return undefined;
+  }
+  return api.prepareMainLaunch(req);
+}
+
+async function delegateMainLaunchToGradle(
+  req: GradleMainLaunchRequest
+): Promise<boolean> {
+  const plan = await prepareGradleMainLaunch(req);
+  if (!plan) {
     return false;
   }
-  if (!gradleExt.isActive) {
-    await gradleExt.activate();
-  }
-  const ok = await vscode.commands.executeCommand<boolean>('kb.gradle._launchMain', req);
-  return Boolean(ok);
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(req.moduleRootDir || req.projectRoot));
+  return vscode.debug.startDebugging(
+    folder,
+    {
+      type: JAVA_DEBUG_TYPE,
+      name: req.name || plan.title,
+      request: 'launch',
+      mainClass: req.mainClass,
+      projectName: req.projectName,
+      cwd: req.cwd || plan.cwd,
+      console: req.console || plan.consoleMode,
+      __gradleLaunchPlan: plan,
+    },
+    { noDebug: Boolean(req.noDebug) }
+  );
 }
 
-function resolveServerCommand(
-  configuredPath: string,
-  devRelativeSegments: string[],
-  context: vscode.ExtensionContext
-): string {
-  if (configuredPath && path.isAbsolute(configuredPath) && fs.existsSync(configuredPath)) {
-    return configuredPath;
-  }
-  // Dev monorepo fallback for Extension Development Host
-  const devCandidate = path.resolve(context.extensionPath, '..', '..', ...devRelativeSegments);
-  if (fs.existsSync(devCandidate)) {
-    return devCandidate;
-  }
-  return configuredPath;
-}
-
-function createServerOptions(context: vscode.ExtensionContext): ServerOptions {
+function createServerOptions(
+  context: vscode.ExtensionContext,
+  outputChannel: vscode.OutputChannel
+): ServerOptions {
   const cfg = vscode.workspace.getConfiguration('kb.java');
   const socketPort = cfg.get<number>('socketPort', 0);
 
@@ -153,15 +180,21 @@ function createServerOptions(context: vscode.ExtensionContext): ServerOptions {
   }
 
   const configured = cfg.get<string>('serverPath', 'kb-java-server');
-  const command = resolveServerCommand(
-    configured,
-    ['server', 'kb-semantic-core', 'build', 'install', 'kb-java-server', 'bin', 'kb-java-server'],
-    context
+  const launch = resolveBackendLaunch(
+    context,
+    'kb-java-server',
+    'kb-semantic-core',
+    'dev.kblang.semantic.Main',
+    KB_JAVA_SERVER_JVM_ARGS,
+    configured
+  );
+  outputChannel.appendLine(
+    `[KB Java] Backend (${launch.origin}${launch.javaHome ? `, JDK=${launch.javaHome}` : ''}): ${formatBackendLaunch(launch)}`
   );
 
   return {
-    command,
-    args: ['--stdio'],
+    command: launch.command,
+    args: launch.args,
   };
 }
 
@@ -216,9 +249,23 @@ function collectLaunchClassPaths(ws: WorkspaceContext, mod?: ModuleInfo): string
     }
   };
   const addModuleOutput = (m: ModuleInfo): void => {
-    const hasOut = Boolean(m.outputDir && fs.existsSync(m.outputDir));
-    if (hasOut) {
-      addIfExists(m.outputDir);
+    const outputCandidates = new Set<string>();
+    if (m.outputDir) {
+      outputCandidates.add(m.outputDir);
+    }
+    if (m.rootDir) {
+      outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'java', 'main'));
+      outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'kotlin', 'main'));
+      outputCandidates.add(path.join(m.rootDir, 'target', 'classes'));
+    }
+    let addedOutput = false;
+    for (const candidate of outputCandidates) {
+      if (fs.existsSync(candidate)) {
+        addIfExists(candidate);
+        addedOutput = true;
+      }
+    }
+    if (addedOutput) {
       // For Gradle, processed resources live in build/resources/main separately from build/classes/java/main.
       // For Maven, resources are already copied & filtered into target/classes; do NOT add raw src/main/resources
       // alongside target/classes or MyBatis/Spring will scan duplicate XML/YAML resources.
@@ -431,7 +478,7 @@ function writeClasspathArgFile(classPaths: string[], mainClass: string): string 
 
 export async function activate(context: vscode.ExtensionContext): Promise<KbJavaExtensionApi> {
   const outputChannel = vscode.window.createOutputChannel('KB Java');
-  const serverOptions = createServerOptions(context);
+  const serverOptions = createServerOptions(context, outputChannel);
 
   const javaWatcher = vscode.workspace.createFileSystemWatcher('**/*.java');
   const clientOptions: LanguageClientOptions = {
@@ -486,6 +533,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
       if (config.request !== 'launch') {
         return config;
       }
+      if (config.__gradleLaunchPlan) {
+        return config;
+      }
 
       const activeFsPath =
         typeof config.__fileUri === 'string'
@@ -508,7 +558,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
           typeof config.console === 'string' && config.console
             ? config.console
             : vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
-        await delegateMainLaunchToGradle({
+        const plan = await prepareGradleMainLaunch({
           projectRoot: ws!.projectRoot,
           moduleRootDir: mod?.rootDir ?? ws!.projectRoot,
           projectName: config.projectName || mod?.name,
@@ -522,7 +572,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
           noDebug: Boolean(config.noDebug),
           name: config.name,
         });
-        return undefined;
+        if (!plan) {
+          return undefined;
+        }
+        config.__gradleLaunchPlan = plan;
+        config.console = plan.consoleMode;
+        config.noDebug = plan.noDebug;
+        return config;
       }
 
       // The Java DAP core expects strings, while launch.json also permits arrays.
@@ -576,11 +632,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
 
   const debugAdapterDescriptorFactory: vscode.DebugAdapterDescriptorFactory = {
     async createDebugAdapterDescriptor(
-      _session: vscode.DebugSession
+      session: vscode.DebugSession
     ): Promise<vscode.DebugAdapterDescriptor | undefined> {
       if (!client || !clientReady) {
         void vscode.window.showErrorMessage('KB Java Language Server is not ready yet.');
         return undefined;
+      }
+      const gradlePlan = session.configuration.__gradleLaunchPlan as
+        | GradleMainLaunchPlan
+        | undefined;
+      if (gradlePlan) {
+        return new vscode.DebugAdapterInlineImplementation(
+          new GradleLaunchSessionAdapter(session, gradlePlan, outputChannel)
+        );
       }
       const port = await client.sendRequest<number>('kb/startDebugSession');
       return new vscode.DebugAdapterServer(port, '127.0.0.1');
