@@ -1,5 +1,7 @@
 package dev.kblang.gradle;
 
+import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
 import dev.kblang.api.BuildTaskInfo;
 import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
@@ -8,6 +10,7 @@ import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.cache.WorkspaceSnapshotCache;
 import dev.kblang.api.rpc.ImportProjectParams;
 import org.gradle.tooling.GradleConnector;
+import org.gradle.tooling.BuildLauncher;
 import org.gradle.tooling.ModelBuilder;
 import org.gradle.tooling.ProjectConnection;
 import org.gradle.tooling.model.UnsupportedMethodException;
@@ -20,6 +23,8 @@ import org.gradle.tooling.model.idea.IdeaSingleEntryLibraryDependency;
 import org.gradle.tooling.model.idea.IdeaSourceDirectory;
 
 import java.io.File;
+import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -145,6 +150,7 @@ public class GradleProjectImporter implements ProjectImporter {
                 ModuleInfo moduleInfo = convertModule(ideaModule, normalizedRoot);
                 context.getModules().add(moduleInfo);
             }
+            populateFallbackClasspaths(connection, context, params);
         }
 
         context.getScriptClasspath().addAll(discoverGradleScriptClasspath(normalizedRoot, params));
@@ -254,6 +260,278 @@ public class GradleProjectImporter implements ProjectImporter {
             System.err.println("[kb-gradle-server] Warning: cannot read " + props + ": " + e.getMessage());
         }
         return null;
+    }
+
+    private static final class ClasspathArtifactModel {
+        String group = "";
+        String name = "";
+        String version = "";
+        String file = "";
+    }
+
+    private static final class ClasspathConfigurationModel {
+        List<String> files = new ArrayList<>();
+        List<ClasspathArtifactModel> artifacts = new ArrayList<>();
+        List<ClasspathArtifactModel> direct = new ArrayList<>();
+    }
+
+    private static final class ProjectClasspathModel {
+        String rootDir;
+        ClasspathConfigurationModel compile;
+        ClasspathConfigurationModel runtime;
+    }
+
+    private static void populateFallbackClasspaths(
+            ProjectConnection connection,
+            WorkspaceContext context,
+            ImportProjectParams params
+    ) {
+        boolean missingAllDependencies = !context.getModules().isEmpty()
+                && context.getModules().stream()
+                .filter(module -> !module.getSourceRoots().isEmpty())
+                .anyMatch(module -> module.getClasspath().isEmpty()
+                        && module.getRuntimeClasspath().isEmpty());
+        if (!missingAllDependencies) {
+            return;
+        }
+
+        Path initScript = null;
+        Path outputFile = null;
+        try {
+            initScript = Files.createTempFile("kb-gradle-classpaths-", ".gradle");
+            outputFile = Files.createTempFile("kb-gradle-classpaths-", ".json");
+            String escapedOutput = outputFile.toAbsolutePath().normalize().toString()
+                    .replace("\\", "\\\\")
+                    .replace("'", "\\'");
+            String script = """
+                    if (gradle.parent == null) {
+                      gradle.rootProject { root ->
+                        root.tasks.register('kbDumpClasspathModel') {
+                          doLast {
+                            def result = [:]
+                            def preferredVariant = 'release'
+                            def localProperties = new File(root.projectDir, 'local.properties')
+                            if (localProperties.isFile()) {
+                              def properties = new java.util.Properties()
+                              localProperties.withInputStream { properties.load(it) }
+                              preferredVariant = properties.getProperty('flutter.buildMode', preferredVariant)
+                            }
+                            root.allprojects.each { p ->
+                              def pickConfig = { names ->
+                                for (name in names) {
+                                  def c = p.configurations.findByName(name)
+                                  if (c != null && c.canBeResolved) return c
+                                }
+                                return null
+                              }
+                              def readConfig = { config ->
+                                def files = []
+                                def artifacts = []
+                                def direct = []
+                                if (config != null) {
+                                  try {
+                                    config.dependencies.each { d ->
+                                      direct << [
+                                        group: d.group ?: '',
+                                        name: d.name,
+                                        version: d.version ?: ''
+                                      ]
+                                    }
+                                    config.incoming.resolutionResult.allComponents.each { c ->
+                                      def id = c.id
+                                      if (id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier) {
+                                        artifacts << [
+                                          group: id.group ?: '',
+                                          name: id.module ?: '',
+                                          version: id.version ?: '',
+                                          file: ''
+                                        ]
+                                      } else if (id instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier) {
+                                        artifacts << [
+                                          group: 'project',
+                                          name: id.projectPath,
+                                          version: '',
+                                          file: ''
+                                        ]
+                                      }
+                                    }
+                                    files = config.incoming.artifactView {
+                                      lenient(true)
+                                    }.files.files.findAll { it != null }.collect { it.absolutePath }
+                                  } catch (Throwable ignored) {
+                                    p.logger.warn("[kb-gradle-server] classpath fallback failed for ${p.path}/${config.name}: ${ignored.message}")
+                                    def cause = ignored.cause
+                                    while (cause != null) {
+                                      p.logger.warn("[kb-gradle-server] classpath cause: ${cause.message}")
+                                      cause = cause.cause
+                                    }
+                                  }
+                                }
+                                return [files: files, artifacts: artifacts, direct: direct]
+                              }
+                              def compile = pickConfig([
+                                "${preferredVariant}CompileClasspath",
+                                'releaseCompileClasspath',
+                                'debugCompileClasspath',
+                                'profileCompileClasspath',
+                                'compileClasspath'
+                              ])
+                              def runtime = pickConfig([
+                                "${preferredVariant}RuntimeClasspath",
+                                'releaseRuntimeClasspath',
+                                'debugRuntimeClasspath',
+                                'profileRuntimeClasspath',
+                                'runtimeClasspath'
+                              ])
+                              result[p.path] = [
+                                rootDir: p.projectDir.absolutePath,
+                                compile: readConfig(compile),
+                                runtime: readConfig(runtime)
+                              ]
+                            }
+                            def output = new File('%s')
+                            output.parentFile?.mkdirs()
+                            output.text = groovy.json.JsonOutput.toJson(result)
+                          }
+                        }
+                      }
+                    }
+                    """.formatted(escapedOutput);
+            Files.writeString(initScript, script, StandardCharsets.UTF_8);
+            List<String> buildArguments = new ArrayList<>(List.of(
+                    "--init-script", initScript.toString(),
+                    "--no-configuration-cache",
+                    "--console=plain"
+            ));
+            if (params != null && params.isOffline()) {
+                buildArguments.add("--offline");
+            }
+            BuildLauncher launcher = connection.newBuild()
+                    .forTasks("kbDumpClasspathModel")
+                    .withArguments(buildArguments)
+                    .setStandardOutput(System.err)
+                    .setStandardError(System.err);
+            if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
+                launcher.setJavaHome(Path.of(params.getJavaHome().trim()).toFile());
+            }
+            System.err.println("[kb-gradle-server] Idea model returned no classpath; resolving Gradle configurations");
+            launcher.run();
+
+            Type type = new TypeToken<Map<String, ProjectClasspathModel>>() { }.getType();
+            Map<String, ProjectClasspathModel> models = new Gson()
+                    .fromJson(Files.readString(outputFile, StandardCharsets.UTF_8), type);
+            mergeClasspathModels(context, models);
+        } catch (Exception e) {
+            System.err.println("[kb-gradle-server] Warning: classpath fallback failed: " + e.getMessage());
+        } finally {
+            try {
+                if (initScript != null) Files.deleteIfExists(initScript);
+                if (outputFile != null) Files.deleteIfExists(outputFile);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static void mergeClasspathModels(
+            WorkspaceContext context,
+            Map<String, ProjectClasspathModel> models
+    ) {
+        if (models == null || models.isEmpty()) {
+            return;
+        }
+        Map<Path, ModuleInfo> modulesByRoot = new LinkedHashMap<>();
+        for (ModuleInfo module : context.getModules()) {
+            modulesByRoot.put(Path.of(module.getRootDir()).toAbsolutePath().normalize(), module);
+        }
+        int mergedDependencies = 0;
+        for (ProjectClasspathModel project : models.values()) {
+            if (project == null || project.rootDir == null) {
+                continue;
+            }
+            ModuleInfo module = modulesByRoot.get(
+                    Path.of(project.rootDir).toAbsolutePath().normalize()
+            );
+            if (module == null) {
+                continue;
+            }
+            Map<String, DependencyInfo> dependencies = new LinkedHashMap<>();
+            for (DependencyInfo dependency : module.getDependencies()) {
+                dependencies.put(dependencyKey(dependency), dependency);
+            }
+            mergeConfiguration(
+                    module,
+                    project.compile,
+                    "compile",
+                    module.getClasspath(),
+                    dependencies
+            );
+            mergeConfiguration(
+                    module,
+                    project.runtime,
+                    "runtime",
+                    module.getRuntimeClasspath(),
+                    dependencies
+            );
+            module.getDependencies().clear();
+            module.getDependencies().addAll(dependencies.values());
+            mergedDependencies += dependencies.size();
+        }
+        System.err.println("[kb-gradle-server] Classpath fallback merged "
+                + models.size() + " project(s), " + mergedDependencies + " dependency entries");
+    }
+
+    private static void mergeConfiguration(
+            ModuleInfo module,
+            ClasspathConfigurationModel configuration,
+            String scope,
+            List<String> classpath,
+            Map<String, DependencyInfo> dependencies
+    ) {
+        if (configuration == null) {
+            return;
+        }
+        for (String file : configuration.files) {
+            if (file != null && !file.isBlank() && !classpath.contains(file)) {
+                classpath.add(file);
+            }
+        }
+        Set<String> directKeys = new LinkedHashSet<>();
+        for (ClasspathArtifactModel direct : configuration.direct) {
+            directKeys.add(direct.group + ":" + direct.name);
+        }
+        for (ClasspathArtifactModel artifact : configuration.artifacts) {
+            if (artifact == null) {
+                continue;
+            }
+            String key = artifact.group + ":" + artifact.name + ":" + artifact.version + ":" + artifact.file;
+            if (dependencies.containsKey(key)) {
+                continue;
+            }
+            DependencyInfo dependency = new DependencyInfo(
+                    artifact.group,
+                    artifact.name,
+                    artifact.version,
+                    scope,
+                    artifact.file == null || artifact.file.isBlank() ? null : artifact.file,
+                    null
+            );
+            dependency.setType(artifact.file == null || artifact.file.isBlank()
+                    ? "jar"
+                    : extension(artifact.file));
+            dependency.setDirect(directKeys.contains(artifact.group + ":" + artifact.name));
+            dependency.setDepth(dependency.isDirect() ? 0 : 1);
+            dependencies.put(key, dependency);
+        }
+    }
+
+    private static String dependencyKey(DependencyInfo dependency) {
+        return dependency.getGroupId() + ":" + dependency.getArtifactId() + ":"
+                + dependency.getVersion() + ":" + dependency.getJarPath();
+    }
+
+    private static String extension(String file) {
+        int dot = file.lastIndexOf('.');
+        return dot >= 0 ? file.substring(dot + 1) : "jar";
     }
 
     private ModuleInfo convertModule(IdeaModule ideaModule, Path fallbackRoot) {
