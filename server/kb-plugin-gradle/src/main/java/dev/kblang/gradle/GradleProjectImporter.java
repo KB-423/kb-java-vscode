@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import dev.kblang.api.BuildDiagnosticInfo;
 import dev.kblang.api.BuildTaskInfo;
 import dev.kblang.api.DependencyInfo;
+import dev.kblang.api.KotlinDslScriptInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.ProjectImporter;
 import dev.kblang.api.WorkspaceContext;
@@ -20,6 +21,8 @@ import org.gradle.tooling.model.idea.IdeaModule;
 import org.gradle.tooling.model.idea.IdeaProject;
 import org.gradle.tooling.model.idea.IdeaSingleEntryLibraryDependency;
 import org.gradle.tooling.model.idea.IdeaSourceDirectory;
+import org.gradle.tooling.model.kotlin.dsl.KotlinDslScriptModel;
+import org.gradle.tooling.model.kotlin.dsl.KotlinDslScriptsModel;
 
 import java.io.File;
 import java.io.InputStream;
@@ -108,11 +111,13 @@ public class GradleProjectImporter implements ProjectImporter {
                         connection, normalizedRoot, params
                 );
                 mapAuthoritativeResult(context, result, params);
+                context.getScriptClasspath().addAll(result.scriptClasspath);
             } catch (Exception actionError) {
                 System.err.println("[kb-gradle-server] Authoritative BuildAction failed: "
                         + actionError.getMessage());
                 importIdeaFallback(connection, context, params);
             }
+            fetchKotlinDslScripts(connection, normalizedRoot, params, context);
         }
 
         context.getScriptClasspath().addAll(discoverGradleScriptClasspath(normalizedRoot, params));
@@ -120,6 +125,7 @@ public class GradleProjectImporter implements ProjectImporter {
         WorkspaceSnapshotCache.save(getBuildTool(), normalizedRoot, params, context);
         System.err.println("[kb-gradle-server] Import complete: " + context.getModules().size()
                 + " module(s), scriptClasspath=" + context.getScriptClasspath().size()
+                + ", ktsModels=" + context.getKotlinDslScripts().size()
                 + ", " + context.getImportDurationMs() + "ms");
         return context;
     }
@@ -198,6 +204,102 @@ public class GradleProjectImporter implements ProjectImporter {
         return executer.run();
     }
 
+    private static void fetchKotlinDslScripts(
+            ProjectConnection connection,
+            Path rootDir,
+            ImportProjectParams params,
+            WorkspaceContext context
+    ) {
+        if (!hasKotlinDslScripts(rootDir)) {
+            return;
+        }
+        try {
+            ModelBuilder<KotlinDslScriptsModel> builder = connection.model(KotlinDslScriptsModel.class);
+            builder.forTasks("prepareKotlinBuildScriptModel");
+            List<String> args = new ArrayList<>(List.of(
+                    "--no-configuration-cache",
+                    "--console=plain"
+            ));
+            boolean offline = params != null && (params.isOffline() || !params.isForceRefresh());
+            if (offline) {
+                args.add("--offline");
+            }
+            builder.withArguments(args);
+            builder.setStandardOutput(System.err);
+            builder.setStandardError(System.err);
+            builder.setColorOutput(false);
+
+            if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
+                Path javaHome = Path.of(params.getJavaHome().trim()).toAbsolutePath().normalize();
+                if (Files.isDirectory(javaHome)) {
+                    builder.setJavaHome(javaHome.toFile());
+                }
+            }
+            List<String> jvmArgs = new ArrayList<>();
+            jvmArgs.add("-Dorg.gradle.kotlin.dsl.provider.mode=classpath");
+            if (params != null && params.getVmOptions() != null && !params.getVmOptions().isBlank()) {
+                for (String arg : params.getVmOptions().trim().split("\\s+")) {
+                    if (!arg.isBlank() && !arg.startsWith("-Dorg.gradle.kotlin.dsl.provider.mode=")) {
+                        jvmArgs.add(arg);
+                    }
+                }
+            }
+            builder.setJvmArguments(jvmArgs);
+
+            KotlinDslScriptsModel model = builder.get();
+            if (model == null || model.getScriptModels() == null) {
+                return;
+            }
+            Set<String> mergedClasspath = new LinkedHashSet<>(context.getScriptClasspath());
+            for (Map.Entry<File, KotlinDslScriptModel> entry : model.getScriptModels().entrySet()) {
+                if (entry.getKey() == null || entry.getValue() == null) {
+                    continue;
+                }
+                String scriptPath = entry.getKey().toPath().toAbsolutePath().normalize().toString();
+                KotlinDslScriptModel raw = entry.getValue();
+                KotlinDslScriptInfo info = new KotlinDslScriptInfo(scriptPath);
+                if (raw.getClassPath() != null) {
+                    for (File cpFile : raw.getClassPath()) {
+                        if (cpFile != null && cpFile.exists()) {
+                            String abs = cpFile.toPath().toAbsolutePath().normalize().toString();
+                            info.getClassPath().add(abs);
+                            mergedClasspath.add(abs);
+                        }
+                    }
+                }
+                if (raw.getSourcePath() != null) {
+                    for (File srcFile : raw.getSourcePath()) {
+                        if (srcFile != null && srcFile.exists()) {
+                            info.getSourcePath().add(srcFile.toPath().toAbsolutePath().normalize().toString());
+                        }
+                    }
+                }
+                if (raw.getImplicitImports() != null) {
+                    info.getImplicitImports().addAll(raw.getImplicitImports());
+                }
+                if (raw.getExceptions() != null) {
+                    info.getExceptions().addAll(raw.getExceptions());
+                }
+                context.getKotlinDslScripts().put(scriptPath, info);
+            }
+            context.setScriptClasspath(new ArrayList<>(mergedClasspath));
+            System.err.println("[kb-gradle-server] Loaded KotlinDslScriptsModel for "
+                    + context.getKotlinDslScripts().size() + " script(s)");
+        } catch (Exception e) {
+            System.err.println("[kb-gradle-server] KotlinDslScriptsModel unavailable (falling back to generic script classpath): "
+                    + e.getMessage());
+        }
+    }
+
+    private static boolean hasKotlinDslScripts(Path rootDir) {
+        try (var stream = Files.walk(rootDir, 4)) {
+            return stream.filter(Files::isRegularFile)
+                    .anyMatch(p -> p.getFileName().toString().endsWith(".gradle.kts"));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static Path materializeInitScript() throws Exception {
         try (InputStream input = GradleProjectImporter.class.getResourceAsStream(
                 INIT_SCRIPT_RESOURCE
@@ -230,6 +332,22 @@ public class GradleProjectImporter implements ProjectImporter {
         if (result.idea != null && result.idea.targetJavaVersion != null) {
             context.setTargetJavaVersion(result.idea.targetJavaVersion);
         }
+        result.androidByPath.entrySet().stream()
+                .filter(entry -> entry.getValue().javaTargetVersion != null
+                        && !entry.getValue().javaTargetVersion.isBlank())
+                .sorted((left, right) -> {
+                    if (":app".equals(left.getKey())) {
+                        return -1;
+                    }
+                    if (":app".equals(right.getKey())) {
+                        return 1;
+                    }
+                    return left.getKey().compareTo(right.getKey());
+                })
+                .findFirst()
+                .ifPresent(entry -> context.setTargetJavaVersion(
+                        entry.getValue().javaTargetVersion
+                ));
         Map<String, ModuleInfo> modulesByProjectPath = new LinkedHashMap<>();
         Map<String, KbProjectJsonData> jvmDataByPath = new LinkedHashMap<>();
         Path gradleUserHome = resolveGradleUserHome(params);
@@ -242,7 +360,9 @@ public class GradleProjectImporter implements ProjectImporter {
             ModuleInfo module;
             KbImportBuildAction.AndroidRaw android = result.androidByPath.get(project.path);
             if (android != null) {
-                module = buildAndroidModule(project, android, sourcesLocator);
+                module = buildAndroidModule(
+                        project, android, result.projects, sourcesLocator
+                );
             } else {
                 String json = result.jvmJsonByPath.get(project.path);
                 if (json != null) {
@@ -272,6 +392,7 @@ public class GradleProjectImporter implements ProjectImporter {
         Set<String> testSourceRoots = new LinkedHashSet<>();
         Set<String> resourceRoots = new LinkedHashSet<>();
         Set<String> classesDirs = new LinkedHashSet<>();
+        Set<String> testClassesDirs = new LinkedHashSet<>();
         Set<String> mainClassesDirs = new LinkedHashSet<>();
         Set<String> sourceJars = new LinkedHashSet<>();
 
@@ -280,7 +401,7 @@ public class GradleProjectImporter implements ProjectImporter {
                     && sourceSet.name.toLowerCase(Locale.ROOT).contains("test");
             (test ? testSourceRoots : sourceRoots).addAll(sourceSet.sourceDirs);
             resourceRoots.addAll(sourceSet.resourceSrcDirs);
-            classesDirs.addAll(sourceSet.classesDirs);
+            (test ? testClassesDirs : classesDirs).addAll(sourceSet.classesDirs);
             if ("main".equals(sourceSet.name)) {
                 mainClassesDirs.addAll(sourceSet.classesDirs);
                 if (sourceSet.resourcesDir != null) {
@@ -292,6 +413,19 @@ public class GradleProjectImporter implements ProjectImporter {
         module.getTestSourceRoots().addAll(testSourceRoots);
         module.getResourceRoots().addAll(resourceRoots);
         module.getClassesDirs().addAll(classesDirs);
+        module.getTestClassesDirs().addAll(testClassesDirs);
+        Set<String> languages = new LinkedHashSet<>();
+        Set<String> languageRoots = new LinkedHashSet<>(sourceRoots);
+        languageRoots.addAll(testSourceRoots);
+        for (String root : languageRoots) {
+            String normalized = root.replace('\\', '/').toLowerCase(Locale.ROOT);
+            if (containsSourceDir(normalized, "kotlin")) {
+                languages.add("kotlin");
+            } else if (containsSourceDir(normalized, "java")) {
+                languages.add("java");
+            }
+        }
+        module.getLanguages().addAll(languages.isEmpty() ? List.of("java") : languages);
 
         KbImportBuildAction.IdeaModuleRaw ideaModule = idea != null
                 ? idea.modulesByProjectDir.get(project.projectDir)
@@ -345,14 +479,18 @@ public class GradleProjectImporter implements ProjectImporter {
             }
             DependencyInfo dependency = new DependencyInfo(
                     "PROJECT".equals(entry.kind) ? "project" : entry.group,
-                    "PROJECT".equals(entry.kind) ? entry.projectPath : entry.name,
+                    "PROJECT".equals(entry.kind)
+                            ? projectDisplayName(entry.projectPath)
+                            : entry.name,
                     entry.version,
                     configuration.role,
                     entry.file,
                     source
             );
             dependency.setConfigurationName(configuration.name);
-            dependency.setType(fileExtension(entry.file));
+            dependency.setType("PROJECT".equals(entry.kind)
+                    ? "project"
+                    : fileExtension(entry.file));
             dependency.setDirect(directKeys.contains(key));
             dependency.setDepth(dependency.isDirect() ? 0 : 1);
             module.getDependencies().add(dependency);
@@ -377,6 +515,7 @@ public class GradleProjectImporter implements ProjectImporter {
     private static ModuleInfo buildAndroidModule(
             KbImportBuildAction.ProjectRaw project,
             KbImportBuildAction.AndroidRaw android,
+            Map<String, KbImportBuildAction.ProjectRaw> projectsByPath,
             LocalSourcesLocator sourcesLocator
     ) {
         ModuleInfo module = new ModuleInfo(project.name, project.projectDir);
@@ -388,7 +527,22 @@ public class GradleProjectImporter implements ProjectImporter {
         addAllUnique(module.getTestSourceRoots(), android.testSourceDirs);
         addAllUnique(module.getResourceRoots(), android.testResourceDirs);
         addAllUnique(module.getClassesDirs(), android.classesDirs);
+        addAllUnique(module.getTestClassesDirs(), android.testClassesDirs);
+        addAllUnique(module.getResourceRoots(), android.testOutputResourceDirs);
         addAllUnique(module.getGeneratedSourceRoots(), android.generatedSourceDirs);
+        addAllUnique(module.getTestGeneratedSourceRoots(), android.testGeneratedSourceDirs);
+        Set<String> androidLanguages = new LinkedHashSet<>();
+        for (String source : android.mainSourceDirs) {
+            String normalized = source.replace('\\', '/').toLowerCase(Locale.ROOT);
+            if (containsSourceDir(normalized, "kotlin")) {
+                androidLanguages.add("kotlin");
+            } else if (containsSourceDir(normalized, "java")) {
+                androidLanguages.add("java");
+            }
+        }
+        module.getLanguages().addAll(
+                androidLanguages.isEmpty() ? List.of("java") : androidLanguages
+        );
         if (!android.resourceDirs.isEmpty()) {
             module.setResourcesDir(android.resourceDirs.get(0));
         }
@@ -404,13 +558,26 @@ public class GradleProjectImporter implements ProjectImporter {
                 ));
                 continue;
             }
+            if ("PROJECT".equals(raw.kind) && project.path.equals(raw.projectPath)) {
+                continue;
+            }
             List<String> compileFiles = raw.compileFiles;
             List<String> runtimeFiles = raw.runtimeFiles;
-            if (!raw.compileConfigurations.isEmpty()) {
+            boolean hasCompileMain = hasMainConfiguration(raw.compileConfigurations);
+            boolean hasCompileTest = hasTestConfiguration(raw.compileConfigurations);
+            boolean hasRuntimeMain = hasMainConfiguration(raw.runtimeConfigurations);
+            boolean hasRuntimeTest = hasTestConfiguration(raw.runtimeConfigurations);
+            if (hasCompileMain) {
                 addAllUnique(module.getClasspath(), compileFiles);
             }
-            if (!raw.runtimeConfigurations.isEmpty()) {
+            if (hasCompileTest) {
+                addAllUnique(module.getTestClasspath(), compileFiles);
+            }
+            if (hasRuntimeMain) {
                 addAllUnique(module.getRuntimeClasspath(), runtimeFiles);
+            }
+            if (hasRuntimeTest) {
+                addAllUnique(module.getTestRuntimeClasspath(), runtimeFiles);
             }
             String source = raw.sourceJar;
             if (source == null && raw.groupId != null) {
@@ -424,18 +591,28 @@ public class GradleProjectImporter implements ProjectImporter {
                     ? compileFiles.get(0)
                     : runtimeFiles.isEmpty() ? null : runtimeFiles.get(0);
             addAllUnique(module.getSourceJars(), raw.sourceJars);
+            KbImportBuildAction.ProjectRaw projectDependency =
+                    "PROJECT".equals(raw.kind)
+                            ? projectsByPath.get(raw.projectPath)
+                            : null;
             DependencyInfo dependency = new DependencyInfo(
-                    raw.groupId,
-                    raw.artifactId,
+                    "PROJECT".equals(raw.kind) ? "project" : raw.groupId,
+                    "PROJECT".equals(raw.kind) && projectDependency != null
+                            ? projectDependency.name
+                            : raw.artifactId,
                     raw.version,
-                    null,
+                    hasCompileMain ? "COMPILE"
+                            : hasRuntimeMain ? "RUNTIME"
+                            : hasCompileTest ? "TEST_COMPILE" : "TEST_RUNTIME",
                     dependencyFile,
                     source
             );
             dependency.setConfigurationName(firstOrNull(
                     raw.compileConfigurations, raw.runtimeConfigurations
             ));
-            dependency.setType("ANDROID_LIBRARY".equals(raw.kind) ? "aar" : "jar");
+            dependency.setType("PROJECT".equals(raw.kind)
+                    ? "project"
+                    : "ANDROID_LIBRARY".equals(raw.kind) ? "aar" : "jar");
             dependency.setDirect(raw.direct);
             dependency.setDepth(raw.depth == Integer.MAX_VALUE ? 1 : raw.depth);
             module.getDependencies().add(dependency);
@@ -535,15 +712,33 @@ public class GradleProjectImporter implements ProjectImporter {
                     continue;
                 }
                 if (!dependency.compileConfigurations.isEmpty()) {
-                    module.getClasspath().addAll(dependencyModule.getClassesDirs());
-                    if (dependencyModule.getResourcesDir() != null) {
-                        module.getClasspath().add(dependencyModule.getResourcesDir());
+                    if (hasMainConfiguration(dependency.compileConfigurations)) {
+                        module.getClasspath().addAll(dependencyModule.getClassesDirs());
+                        if (dependencyModule.getResourcesDir() != null) {
+                            module.getClasspath().add(dependencyModule.getResourcesDir());
+                        }
+                    }
+                    if (hasTestConfiguration(dependency.compileConfigurations)) {
+                        module.getTestClasspath().addAll(dependencyModule.getClassesDirs());
+                        module.getTestClasspath().addAll(dependencyModule.getTestClassesDirs());
+                        if (dependencyModule.getResourcesDir() != null) {
+                            module.getTestClasspath().add(dependencyModule.getResourcesDir());
+                        }
                     }
                 }
                 if (!dependency.runtimeConfigurations.isEmpty()) {
-                    module.getRuntimeClasspath().addAll(dependencyModule.getClassesDirs());
-                    if (dependencyModule.getResourcesDir() != null) {
-                        module.getRuntimeClasspath().add(dependencyModule.getResourcesDir());
+                    if (hasMainConfiguration(dependency.runtimeConfigurations)) {
+                        module.getRuntimeClasspath().addAll(dependencyModule.getClassesDirs());
+                        if (dependencyModule.getResourcesDir() != null) {
+                            module.getRuntimeClasspath().add(dependencyModule.getResourcesDir());
+                        }
+                    }
+                    if (hasTestConfiguration(dependency.runtimeConfigurations)) {
+                        module.getTestRuntimeClasspath().addAll(dependencyModule.getClassesDirs());
+                        module.getTestRuntimeClasspath().addAll(dependencyModule.getTestClassesDirs());
+                        if (dependencyModule.getResourcesDir() != null) {
+                            module.getTestRuntimeClasspath().add(dependencyModule.getResourcesDir());
+                        }
                     }
                 }
             }
@@ -558,6 +753,41 @@ public class GradleProjectImporter implements ProjectImporter {
             return second.iterator().next();
         }
         return null;
+    }
+
+    private static boolean hasMainConfiguration(Collection<String> configurations) {
+        return configurations != null && configurations.stream().anyMatch(
+                configuration -> !isTestConfiguration(configuration)
+        );
+    }
+
+    private static boolean hasTestConfiguration(Collection<String> configurations) {
+        return configurations != null && configurations.stream().anyMatch(
+                GradleProjectImporter::isTestConfiguration
+        );
+    }
+
+    private static boolean isTestConfiguration(String configuration) {
+        if (configuration == null) {
+            return false;
+        }
+        String normalized = configuration.toLowerCase(Locale.ROOT);
+        return normalized.startsWith("test")
+                || normalized.startsWith("unittest")
+                || normalized.startsWith("androidtest");
+    }
+
+    private static String projectDisplayName(String projectPath) {
+        if (projectPath == null || projectPath.isBlank() || ":".equals(projectPath)) {
+            return "root";
+        }
+        int separator = projectPath.lastIndexOf(':');
+        return separator >= 0 ? projectPath.substring(separator + 1) : projectPath;
+    }
+
+    private static boolean containsSourceDir(String normalizedPath, String directoryName) {
+        return normalizedPath.contains("/" + directoryName + "/")
+                || normalizedPath.endsWith("/" + directoryName);
     }
 
     private static String fileExtension(String file) {

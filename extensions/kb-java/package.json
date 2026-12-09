@@ -1,7 +1,7 @@
 {
   "name": "kb-java",
   "displayName": "KB Java Language Support",
-  "description": "Lightweight Java LSP client and workspace bus powered by kb-java-server",
+  "description": "Lightweight Java LSP client powered by kb-java-server and the sticky KB workspace bus",
   "version": "0.1.0",
   "publisher": "kb-lang",
   "license": "Apache-2.0",
@@ -16,6 +16,9 @@
     "onDebugResolve:java",
     "onDebugResolve:kb-java",
     "onCommand:kb.java.openDecompiledClass"
+  ],
+  "extensionDependencies": [
+    "kb-lang.kb-workspace"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -323,6 +326,7 @@
     "vscode:prepublish": "npm run build"
   },
   "dependencies": {
+    "@kb-lang/workspace-protocol": "0.1.0",
     "vscode-languageclient": "^9.0.1"
   }
 }

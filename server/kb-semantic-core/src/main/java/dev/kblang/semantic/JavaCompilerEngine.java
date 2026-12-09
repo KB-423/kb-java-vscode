@@ -1337,9 +1337,7 @@ public class JavaCompilerEngine {
             String overrideContent,
             WorkspaceContext workspace
     ) throws IOException {
-        String wsKey = workspace != null && workspace.getWorkspaceId() != null
-                ? workspace.getWorkspaceId()
-                : targetUri.toString();
+        String wsKey = analysisScopeKey(workspace, targetUri);
         synchronized (compileLock) {
             String previous = openDocuments.put(targetUri, overrideContent);
             try {
@@ -1568,6 +1566,12 @@ public class JavaCompilerEngine {
                 Path jarPath = Path.of(URI.create(jarFileUri));
                 String entryPath = s.substring(bangIdx + 2);
                 return Optional.of(JarSourceResolver.toJarUri(jarPath, entryPath));
+            }
+        }
+        if ("file".equalsIgnoreCase(rawUri.getScheme()) && s.endsWith(".class")) {
+            Path classFile = Path.of(rawUri);
+            if (Files.isRegularFile(classFile)) {
+                return Optional.of(JarSourceResolver.toClassUri(classFile));
             }
         }
         return Optional.empty();
@@ -1867,11 +1871,25 @@ public class JavaCompilerEngine {
         return Files.isRegularFile(jarPath) ? Optional.of(jarPath.toFile()) : Optional.empty();
     }
 
-    private AnalysisSession getOrCreateSession(URI targetUri, WorkspaceContext workspace) throws IOException {
-        long rev = stateRevision.get();
-        String wsKey = workspace != null && workspace.getWorkspaceId() != null
+    private String analysisScopeKey(WorkspaceContext workspace, URI targetUri) {
+        String workspaceKey = workspace != null && workspace.getWorkspaceId() != null
                 ? workspace.getWorkspaceId()
                 : targetUri.toString();
+        if (workspace == null || targetUri == null || !"file".equals(targetUri.getScheme())) {
+            return workspaceKey;
+        }
+        Path targetPath = Path.of(targetUri);
+        ModuleInfo module = workspaceIndex.findModuleForFile(workspace, targetPath).orElse(null);
+        if (module == null) {
+            return workspaceKey;
+        }
+        boolean test = workspaceIndex.isTestFile(module, targetPath);
+        return workspaceKey + "::" + module.getRootDir() + (test ? "#test" : "#main");
+    }
+
+    private AnalysisSession getOrCreateSession(URI targetUri, WorkspaceContext workspace) throws IOException {
+        long rev = stateRevision.get();
+        String wsKey = analysisScopeKey(workspace, targetUri);
 
         CachedSnapshot snap = sessionCache.get(targetUri);
         if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
@@ -1898,9 +1916,7 @@ public class JavaCompilerEngine {
             List<Path> candidateFiles,
             WorkspaceContext workspace
     ) throws IOException {
-        String wsKey = workspace != null && workspace.getWorkspaceId() != null
-                ? workspace.getWorkspaceId()
-                : targetUri.toString();
+        String wsKey = analysisScopeKey(workspace, targetUri);
         synchronized (compileLock) {
             return createSessionFresh(targetUri, workspace, wsKey, candidateFiles);
         }
@@ -1917,7 +1933,15 @@ public class JavaCompilerEngine {
         if (sourceText == null) {
             return List.of();
         }
-        List<Path> srcRoots = workspaceIndex.collectAllSourceRoots(workspace);
+        ModuleInfo targetModule = workspaceIndex.findModuleForFile(
+                workspace, Path.of(targetUri)
+        ).orElse(null);
+        boolean testSource = workspaceIndex.isTestFile(
+                targetModule, Path.of(targetUri)
+        );
+        List<Path> srcRoots = workspaceIndex.collectSourceRoots(
+                workspace, targetModule, testSource
+        );
         if (srcRoots.isEmpty()) {
             return List.of();
         }
@@ -2068,9 +2092,17 @@ public class JavaCompilerEngine {
 
         DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
         StandardJavaFileManager baseFileManager = workspaceFileManagers.get(wsKey);
+        ModuleInfo targetModule = workspaceIndex.findModuleForFile(
+                workspace, Path.of(targetUri)
+        ).orElse(null);
+        boolean testSource = workspaceIndex.isTestFile(
+                targetModule, Path.of(targetUri)
+        );
         if (baseFileManager == null) {
             baseFileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
-            List<Path> classpath = workspace != null ? workspaceIndex.collectClasspath(workspace) : List.of();
+            List<Path> classpath = workspace != null
+                    ? workspaceIndex.collectClasspath(workspace, targetModule, testSource)
+                    : List.of();
             List<File> cpFiles = new ArrayList<>(classpath.stream().map(Path::toFile).toList());
             // For JDK 8 projects with configuredJavaHome, append JDK 8 rt.jar / jce.jar / jsse.jar so
             // removed/internal JDK 8 packages (e.g. javax.xml.bind, sun.misc) resolve cleanly in LSP analysis.
@@ -2086,7 +2118,9 @@ public class JavaCompilerEngine {
             if (!cpFiles.isEmpty()) {
                 baseFileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
             }
-            List<Path> processorPath = workspace != null ? workspaceIndex.collectAnnotationProcessorPath(workspace) : List.of();
+            List<Path> processorPath = workspace != null
+                    ? workspaceIndex.collectAnnotationProcessorPath(workspace, targetModule)
+                    : List.of();
             List<File> lombokJars = collectLombokProcessorJars(processorPath);
             if (!lombokJars.isEmpty()) {
                 baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
@@ -2094,10 +2128,12 @@ public class JavaCompilerEngine {
             workspaceFileManagers.put(wsKey, baseFileManager);
         }
 
-        // Configure SOURCE_PATH with all workspace source/test/generated roots so javac lazily loads
-        // only the referenced sibling classes instead of compiling the entire multi-module workspace.
+        // Configure SOURCE_PATH with the owning module and its project dependencies so javac lazily
+        // loads referenced siblings without mixing unrelated modules from the same workspace.
         if (workspace != null) {
-            List<Path> srcRoots = workspaceIndex.collectAllSourceRoots(workspace);
+            List<Path> srcRoots = workspaceIndex.collectSourceRoots(
+                    workspace, targetModule, testSource
+            );
             if (!srcRoots.isEmpty()) {
                 baseFileManager.setLocation(StandardLocation.SOURCE_PATH, srcRoots.stream().map(Path::toFile).toList());
             }
@@ -2138,7 +2174,9 @@ public class JavaCompilerEngine {
         //   which are on SOURCE_PATH.
         // - In-memory AST-injecting APTs (Lombok) run live inside LSP javac on the active file and any lazily
         //   loaded sibling sources from SOURCE_PATH.
-        List<Path> processorPath = workspace != null ? workspaceIndex.collectAnnotationProcessorPath(workspace) : List.of();
+        List<Path> processorPath = workspace != null
+                ? workspaceIndex.collectAnnotationProcessorPath(workspace, targetModule)
+                : List.of();
         List<File> lombokJars = collectLombokProcessorJars(processorPath);
         boolean hasLiveProcessors = !lombokJars.isEmpty();
         if (hasLiveProcessors) {

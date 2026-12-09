@@ -16,6 +16,7 @@ public class ModuleInfo {
     private List<String> sourceRoots = new ArrayList<>();
     private List<String> testSourceRoots = new ArrayList<>();
     private List<String> generatedSourceRoots = new ArrayList<>();
+    private List<String> testGeneratedSourceRoots = new ArrayList<>();
     private List<String> resourceRoots = new ArrayList<>();
     private List<String> classpath = new ArrayList<>();
     private List<String> runtimeClasspath = new ArrayList<>();
@@ -24,6 +25,7 @@ public class ModuleInfo {
     private List<String> sourceJars = new ArrayList<>();
     private List<String> annotationProcessorPath = new ArrayList<>();
     private List<String> classesDirs = new ArrayList<>();
+    private List<String> testClassesDirs = new ArrayList<>();
     private String resourcesDir;
     private List<BuildTaskInfo> tasks = new ArrayList<>();
     private List<DependencyInfo> dependencies = new ArrayList<>();
@@ -31,6 +33,7 @@ public class ModuleInfo {
     private List<BuildDiagnosticInfo> diagnostics = new ArrayList<>();
     private String activeVariant;
     private List<String> availableVariants = new ArrayList<>();
+    private List<String> languages = new ArrayList<>();
     private String outputDir;
 
     public ModuleInfo() {
@@ -105,6 +108,15 @@ public class ModuleInfo {
         this.generatedSourceRoots = generatedSourceRoots != null ? generatedSourceRoots : new ArrayList<>();
     }
 
+    public List<String> getTestGeneratedSourceRoots() {
+        return testGeneratedSourceRoots;
+    }
+
+    public void setTestGeneratedSourceRoots(List<String> testGeneratedSourceRoots) {
+        this.testGeneratedSourceRoots =
+                testGeneratedSourceRoots != null ? testGeneratedSourceRoots : new ArrayList<>();
+    }
+
     public List<String> getResourceRoots() {
         return resourceRoots;
     }
@@ -169,6 +181,14 @@ public class ModuleInfo {
         this.classesDirs = classesDirs != null ? classesDirs : new ArrayList<>();
     }
 
+    public List<String> getTestClassesDirs() {
+        return testClassesDirs;
+    }
+
+    public void setTestClassesDirs(List<String> testClassesDirs) {
+        this.testClassesDirs = testClassesDirs != null ? testClassesDirs : new ArrayList<>();
+    }
+
     public String getResourcesDir() {
         return resourcesDir;
     }
@@ -225,6 +245,14 @@ public class ModuleInfo {
         this.availableVariants = availableVariants != null ? availableVariants : new ArrayList<>();
     }
 
+    public List<String> getLanguages() {
+        return languages;
+    }
+
+    public void setLanguages(List<String> languages) {
+        this.languages = languages != null ? languages : new ArrayList<>();
+    }
+
     public String getOutputDir() {
         return outputDir;
     }
@@ -244,6 +272,8 @@ public class ModuleInfo {
                 && Objects.equals(packaging, that.packaging)
                 && Objects.equals(sourceRoots, that.sourceRoots)
                 && Objects.equals(testSourceRoots, that.testSourceRoots)
+                && Objects.equals(generatedSourceRoots, that.generatedSourceRoots)
+                && Objects.equals(testGeneratedSourceRoots, that.testGeneratedSourceRoots)
                 && Objects.equals(resourceRoots, that.resourceRoots)
                 && Objects.equals(classpath, that.classpath)
                 && Objects.equals(runtimeClasspath, that.runtimeClasspath)
@@ -251,11 +281,13 @@ public class ModuleInfo {
                 && Objects.equals(testRuntimeClasspath, that.testRuntimeClasspath)
                 && Objects.equals(sourceJars, that.sourceJars)
                 && Objects.equals(classesDirs, that.classesDirs)
+                && Objects.equals(testClassesDirs, that.testClassesDirs)
                 && Objects.equals(resourcesDir, that.resourcesDir)
                 && Objects.equals(plugins, that.plugins)
                 && Objects.equals(diagnostics, that.diagnostics)
                 && Objects.equals(activeVariant, that.activeVariant)
                 && Objects.equals(availableVariants, that.availableVariants)
+                && Objects.equals(languages, that.languages)
                 && Objects.equals(outputDir, that.outputDir);
     }
 
@@ -269,6 +301,8 @@ public class ModuleInfo {
                 packaging,
                 sourceRoots,
                 testSourceRoots,
+                generatedSourceRoots,
+                testGeneratedSourceRoots,
                 resourceRoots,
                 classpath,
                 runtimeClasspath,
@@ -276,11 +310,13 @@ public class ModuleInfo {
                 testRuntimeClasspath,
                 sourceJars,
                 classesDirs,
+                testClassesDirs,
                 resourcesDir,
                 plugins,
                 diagnostics,
                 activeVariant,
                 availableVariants,
+                languages,
                 outputDir
         );
     }

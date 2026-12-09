@@ -174,7 +174,7 @@ try {
   }
 
   if (!stageOnly) {
-    for (const extensionName of ['kb-java', 'kb-gradle', 'kb-maven']) {
+    for (const extensionName of ['kb-workspace', 'kb-java', 'kb-gradle', 'kb-maven']) {
       packageExtension(extensionName);
     }
   }

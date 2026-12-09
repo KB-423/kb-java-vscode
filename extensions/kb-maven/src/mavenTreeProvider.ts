@@ -1,91 +1,25 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import type {
+  BuildTaskInfo,
+  DependencyInfo,
+  ModuleInfo,
+  PluginGoalInfo,
+  PluginInfo,
+  RepositoryInfo,
+  WorkspaceContext,
+} from '@kb-lang/workspace-protocol';
 
-export interface BuildTaskInfo {
-  name: string;
-  path: string;
-  group: string;
-  description?: string;
-}
-
-export interface DependencyInfo {
-  groupId: string;
-  artifactId: string;
-  version: string;
-  scope?: string;
-  type?: string;
-  classifier?: string;
-  optional?: boolean;
-  direct?: boolean;
-  depth?: number;
-  jarPath?: string;
-  sourceJarPath?: string;
-  exclusions?: string[];
-  children?: DependencyInfo[];
-}
-
-export interface PluginExecutionInfo {
-  id: string;
-  phase?: string;
-  goals: string[];
-  inherited?: boolean;
-}
-
-export interface PluginGoalInfo {
-  goal: string;
-  description?: string;
-  phase?: string;
-}
-
-export interface PluginInfo {
-  groupId: string;
-  artifactId: string;
-  version?: string;
-  lifecycleBinding?: boolean;
-  executions: PluginExecutionInfo[];
-  goals?: PluginGoalInfo[];
-}
-
-export interface RepositoryInfo {
-  id: string;
-  url: string;
-  layout?: string;
-  type: string;
-  releasesEnabled?: boolean;
-  snapshotsEnabled?: boolean;
-}
-
-export interface ModuleInfo {
-  name: string;
-  rootDir: string;
-  groupId?: string;
-  version?: string;
-  packaging?: string;
-  sourceRoots: string[];
-  testSourceRoots: string[];
-  resourceRoots: string[];
-  classpath: string[];
-  runtimeClasspath?: string[];
-  sourceJars: string[];
-  tasks?: BuildTaskInfo[];
-  dependencies?: DependencyInfo[];
-  plugins?: PluginInfo[];
-  outputDir?: string;
-}
-
-export interface WorkspaceContext {
-  workspaceId: string;
-  projectRoot: string;
-  buildTool: string;
-  targetJavaVersion?: string;
-  modules: ModuleInfo[];
-  availableProfiles?: string[];
-  activeProfiles?: string[];
-  effectiveLocalRepository?: string;
-  repositories?: RepositoryInfo[];
-  fromCache?: boolean;
-  importDurationMs?: number;
-}
+export type {
+  BuildTaskInfo,
+  DependencyInfo,
+  ModuleInfo,
+  PluginExecutionInfo,
+  PluginGoalInfo,
+  PluginInfo,
+  RepositoryInfo,
+  WorkspaceContext,
+} from '@kb-lang/workspace-protocol';
 
 export type MavenNode =
   | { kind: 'workspace'; context: WorkspaceContext }

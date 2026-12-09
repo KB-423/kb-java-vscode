@@ -55,7 +55,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         Map<String, ProjectRaw> projects = new LinkedHashMap<>();
         Map<String, String> jvmJsonByPath = new LinkedHashMap<>();
         Map<String, AndroidRaw> androidByPath = new LinkedHashMap<>();
-        boolean hasNonAndroid = false;
+        Set<String> scriptClasspath = new LinkedHashSet<>();
 
         for (BasicGradleProject project : build.getProjects()) {
             ProjectRaw projectRaw = new ProjectRaw();
@@ -75,6 +75,12 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             }
             projects.put(project.getPath(), projectRaw);
 
+            KbScriptClasspathModel classpathModel = find(
+                    controller, project, KbScriptClasspathModel.class
+            );
+            if (classpathModel != null && classpathModel.getScriptClasspath() != null) {
+                scriptClasspath.addAll(classpathModel.getScriptClasspath());
+            }
             AndroidRaw android = readAndroid(controller, project);
             if (android != null) {
                 androidByPath.put(project.getPath(), android);
@@ -84,11 +90,11 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             if (jsonModel != null && jsonModel.getJson() != null) {
                 jvmJsonByPath.put(project.getPath(), jsonModel.getJson());
             }
-            hasNonAndroid = true;
         }
 
-        IdeaSnapshot idea = hasNonAndroid ? readIdea(controller) : null;
-        return new Result(projects, jvmJsonByPath, androidByPath, idea);
+        // The IDEA model also carries the Java language level for pure Android builds.
+        IdeaSnapshot idea = readIdea(controller);
+        return new Result(projects, jvmJsonByPath, androidByPath, idea, scriptClasspath);
     }
 
     private AndroidRaw readAndroid(BuildController controller, BasicGradleProject project) {
@@ -115,6 +121,9 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
 
         String activeVariant = pickVariant(project.getPath(), android);
         raw.activeVariant = activeVariant;
+        if (android != null && android.getJavaCompileOptions() != null) {
+            raw.javaTargetVersion = android.getJavaCompileOptions().getTargetCompatibility();
+        }
         Variant variant = findVariant(android, activeVariant);
         BasicVariant basicVariant = findBasicVariant(basic, activeVariant);
         if (android != null) {
@@ -137,12 +146,36 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         }
 
         if (variant != null) {
-            addAndroidArtifact(raw, variant.getMainArtifact(), "ANDROID_MAIN");
-            addJavaArtifact(raw, variant.getUnitTestArtifact(), "ANDROID_UNIT_TEST");
+            addAndroidArtifact(
+                    raw.classesDirs,
+                    raw.generatedSourceDirs,
+                    raw.generatedClasspath,
+                    raw.resourceDirs,
+                    variant.getMainArtifact()
+            );
+            addJavaArtifact(
+                    raw.testClassesDirs,
+                    raw.testGeneratedSourceDirs,
+                    raw.testGeneratedClasspath,
+                    raw.testOutputResourceDirs,
+                    variant.getUnitTestArtifact()
+            );
             variant.getHostTestArtifacts().forEach((name, artifact) ->
-                    addJavaArtifact(raw, artifact, "ANDROID_HOST_TEST:" + name));
+                    addJavaArtifact(
+                            raw.testClassesDirs,
+                            raw.testGeneratedSourceDirs,
+                            raw.testGeneratedClasspath,
+                            raw.testOutputResourceDirs,
+                            artifact
+                    ));
             variant.getDeviceTestArtifacts().forEach((name, artifact) ->
-                    addAndroidArtifact(raw, artifact, "ANDROID_DEVICE_TEST:" + name));
+                    addAndroidArtifact(
+                            raw.testClassesDirs,
+                            raw.testGeneratedSourceDirs,
+                            raw.testGeneratedClasspath,
+                            raw.testOutputResourceDirs,
+                            artifact
+                    ));
         }
 
         if (variant != null) {
@@ -197,46 +230,48 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
     }
 
     private static void addAndroidArtifact(
-            AndroidRaw raw,
-            AndroidArtifact artifact,
-            String role
+            List<String> classesDirs,
+            List<String> generatedSourceDirs,
+            List<String> generatedClasspath,
+            List<String> resourceDirs,
+            AndroidArtifact artifact
     ) {
         if (artifact == null) {
             return;
         }
         for (File file : artifact.getClassesFolders()) {
-            raw.classesDirs.add(absolute(file));
+            classesDirs.add(absolute(file));
         }
         for (File file : artifact.getGeneratedSourceFolders()) {
-            raw.generatedSourceDirs.add(absolute(file));
+            generatedSourceDirs.add(absolute(file));
         }
         for (File file : artifact.getGeneratedClassPaths().values()) {
-            raw.generatedClasspath.add(absolute(file));
+            generatedClasspath.add(absolute(file));
         }
-        raw.artifactRoles.add(role);
     }
 
     private static void addJavaArtifact(
-            AndroidRaw raw,
-            JavaArtifact artifact,
-            String role
+            List<String> classesDirs,
+            List<String> generatedSourceDirs,
+            List<String> generatedClasspath,
+            List<String> resourceDirs,
+            JavaArtifact artifact
     ) {
         if (artifact == null) {
             return;
         }
         for (File file : artifact.getClassesFolders()) {
-            raw.classesDirs.add(absolute(file));
+            classesDirs.add(absolute(file));
         }
         for (File file : artifact.getGeneratedSourceFolders()) {
-            raw.generatedSourceDirs.add(absolute(file));
+            generatedSourceDirs.add(absolute(file));
         }
         for (File file : artifact.getGeneratedClassPaths().values()) {
-            raw.generatedClasspath.add(absolute(file));
+            generatedClasspath.add(absolute(file));
         }
         if (artifact.getRuntimeResourceFolder() != null) {
-            raw.resourceDirs.add(absolute(artifact.getRuntimeResourceFolder()));
+            resourceDirs.add(absolute(artifact.getRuntimeResourceFolder()));
         }
-        raw.artifactRoles.add(role);
     }
 
     private static VariantDependencies findVariantDependencies(
@@ -336,7 +371,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             Library library = libraries.get(item.getKey());
             if (library != null) {
                 AndroidDependencyRaw raw = result.computeIfAbsent(
-                        library.getKey(),
+                        dependencyIdentity(library),
                         ignored -> toDependency(library)
                 );
                 raw.direct = raw.direct || depth == 0;
@@ -350,6 +385,20 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             walkGraph(item.getDependencies(), libraries, result, visited,
                     configurationName, depth + 1, compile);
         }
+    }
+
+    private static String dependencyIdentity(Library library) {
+        if (library.getProjectInfo() != null) {
+            return "project:" + library.getProjectInfo().getProjectPath();
+        }
+        if (library.getLibraryInfo() != null) {
+            var info = library.getLibraryInfo();
+            return "module:" + info.getGroup() + ":" + info.getName() + ":" + info.getVersion();
+        }
+        if (library.getArtifact() != null) {
+            return "file:" + absolute(library.getArtifact());
+        }
+        return "library:" + library.getKey();
     }
 
     private static AndroidDependencyRaw toDependency(Library library) {
@@ -509,17 +558,20 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         public final Map<String, String> jvmJsonByPath;
         public final Map<String, AndroidRaw> androidByPath;
         public final IdeaSnapshot idea;
+        public final Set<String> scriptClasspath;
 
         Result(
                 Map<String, ProjectRaw> projects,
                 Map<String, String> jvmJsonByPath,
                 Map<String, AndroidRaw> androidByPath,
-                IdeaSnapshot idea
+                IdeaSnapshot idea,
+                Set<String> scriptClasspath
         ) {
             this.projects = projects;
             this.jvmJsonByPath = jvmJsonByPath;
             this.androidByPath = androidByPath;
             this.idea = idea;
+            this.scriptClasspath = scriptClasspath;
         }
     }
 
@@ -553,6 +605,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         public String projectDir;
         public String buildFolder;
         public String activeVariant;
+        public String javaTargetVersion;
         public List<String> availableVariants = new ArrayList<>();
         public List<String> bootClasspath = new ArrayList<>();
         public List<String> mainSourceDirs = new ArrayList<>();
@@ -560,10 +613,13 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         public List<String> testSourceDirs = new ArrayList<>();
         public List<String> testResourceDirs = new ArrayList<>();
         public List<String> classesDirs = new ArrayList<>();
+        public List<String> testClassesDirs = new ArrayList<>();
         public List<String> resourceDirs = new ArrayList<>();
+        public List<String> testOutputResourceDirs = new ArrayList<>();
         public List<String> generatedClasspath = new ArrayList<>();
+        public List<String> testGeneratedClasspath = new ArrayList<>();
         public List<String> generatedSourceDirs = new ArrayList<>();
-        public List<String> artifactRoles = new ArrayList<>();
+        public List<String> testGeneratedSourceDirs = new ArrayList<>();
         public List<AndroidDependencyRaw> dependencies = new ArrayList<>();
     }
 

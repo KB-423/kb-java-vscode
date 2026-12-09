@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -125,8 +126,41 @@ public class JarSourceResolver {
         if (!Files.isRegularFile(classFile)) {
             throw new IOException("Class file not found: " + classFile);
         }
-        String decompiled = decompileClassBytes(classFile.getFileName().toString(), Files.readAllBytes(classFile));
-        return new ResolveJarEntryResult(decompiled, true, "vineflower");
+        try {
+            String decompiled = decompileClassBytes(
+                    classFile.getFileName().toString(), Files.readAllBytes(classFile)
+            );
+            return new ResolveJarEntryResult(decompiled, true, "vineflower");
+        } catch (IOException decompileError) {
+            String outline = readJavapOutline(classFile);
+            if (outline.isBlank()) {
+                throw decompileError;
+            }
+            return new ResolveJarEntryResult(outline, true, "javap");
+        }
+    }
+
+    private static String readJavapOutline(Path classFile) {
+        try {
+            String executable = System.getProperty("os.name", "")
+                    .toLowerCase()
+                    .contains("win") ? "javap.exe" : "javap";
+            Path javap = Path.of(System.getProperty("java.home"), "bin", executable);
+            if (!Files.isRegularFile(javap)) {
+                return "";
+            }
+            Process process = new ProcessBuilder(
+                    javap.toString(), "-p", classFile.toAbsolutePath().normalize().toString()
+            ).redirectErrorStream(true).start();
+            if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                return "";
+            }
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            return process.exitValue() == 0 ? output : "";
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static String normalizeKbJarUri(String rawUri) {
@@ -134,6 +168,9 @@ public class JarSourceResolver {
             return "";
         }
         String decoded = java.net.URLDecoder.decode(rawUri, StandardCharsets.UTF_8);
+        if (decoded.startsWith(CLASS_SCHEME + ":")) {
+            return decoded;
+        }
         if (decoded.startsWith(SCHEME + "://jrt/")) {
             return decoded;
         }
@@ -180,7 +217,9 @@ public class JarSourceResolver {
         }
         try {
             Optional<ResolveJarEntryResult> found;
-            if (uri.startsWith(SCHEME + "://jrt/")) {
+            if (uri.startsWith(CLASS_SCHEME + ":")) {
+                return Optional.empty();
+            } else if (uri.startsWith(SCHEME + "://jrt/")) {
                 found = resolveJrtFromSourcesOnly(uri);
             } else if (uri.startsWith(SCHEME + "://")) {
                 found = resolveJarFileFromSourcesOnly(uri);
@@ -207,6 +246,15 @@ public class JarSourceResolver {
     public Range locateSymbolFast(String rawUri, String targetSymbolName) {
         String uri = normalizeKbJarUri(rawUri);
         ResolveJarEntryResult cached = cache.get(uri);
+        if (cached == null && uri.startsWith(CLASS_SCHEME + ":")) {
+            try {
+                cached = resolve(uri);
+            } catch (IOException e) {
+                System.err.println("[kb-java-server] Failed to resolve class file "
+                        + uri + ": " + e.getMessage());
+                return new Range(new Position(0, 0), new Position(0, 0));
+            }
+        }
         if (cached != null) {
             return lookupCachedSymbolRange(uri, cached.getContent(), targetSymbolName);
         }

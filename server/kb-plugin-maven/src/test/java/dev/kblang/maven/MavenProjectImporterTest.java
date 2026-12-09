@@ -124,6 +124,7 @@ class MavenProjectImporterTest {
         assertEquals("dev.kblang.test", module.getGroupId());
         assertEquals("1.0.0", module.getVersion());
         assertEquals("jar", module.getPackaging());
+        assertTrue(module.getLanguages().contains("java"));
         assertTrue(module.getTasks().stream().anyMatch(task -> "deploy".equals(task.getName())));
         assertTrue(module.getTasks().stream().anyMatch(task -> "clean".equals(task.getGroup())));
         assertTrue(module.getTasks().stream().anyMatch(task -> "default".equals(task.getGroup())));

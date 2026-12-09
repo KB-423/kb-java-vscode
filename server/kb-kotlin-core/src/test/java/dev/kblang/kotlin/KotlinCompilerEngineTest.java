@@ -1,0 +1,510 @@
+package dev.kblang.kotlin;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonParser;
+import dev.kblang.api.KotlinDslScriptInfo;
+import dev.kblang.api.ModuleInfo;
+import dev.kblang.api.WorkspaceContext;
+import org.eclipse.lsp4j.DefinitionParams;
+import org.eclipse.lsp4j.Hover;
+import org.eclipse.lsp4j.Location;
+import org.eclipse.lsp4j.LocationLink;
+import org.eclipse.lsp4j.Position;
+import org.eclipse.lsp4j.Range;
+import org.eclipse.lsp4j.TextDocumentIdentifier;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class KotlinCompilerEngineTest {
+
+    @Test
+    void resolvesDefinitionInsideOwningModule(@TempDir Path tempDir) throws Exception {
+        Path alphaRoot = tempDir.resolve("alpha");
+        Path betaRoot = tempDir.resolve("beta");
+        Path alphaSource = alphaRoot.resolve("src/main/kotlin/demo");
+        Path betaSource = betaRoot.resolve("src/main/kotlin/demo");
+        Files.createDirectories(alphaSource);
+        Files.createDirectories(betaSource);
+
+        Path alphaHelper = alphaSource.resolve("Helper.kt");
+        Files.writeString(alphaHelper, """
+                package demo
+                class Helper {
+                    fun greet(): String = "alpha"
+                }
+                """);
+        Path betaHelper = betaSource.resolve("Helper.kt");
+        Files.writeString(betaHelper, """
+                package demo
+                class Helper {
+                    fun greet(): String = "beta"
+                }
+                """);
+        Path caller = betaSource.resolve("Caller.kt");
+        String callerText = """
+                package demo
+                fun use(helper: Helper): String {
+                    return helper.greet()
+                }
+                """;
+        Files.writeString(caller, callerText);
+
+        WorkspaceContext context = new WorkspaceContext(
+                tempDir.toString(), tempDir.toString(), "gradle"
+        );
+        context.setTargetJavaVersion("17");
+        ModuleInfo alpha = module("alpha", alphaRoot);
+        ModuleInfo beta = module("beta", betaRoot);
+        context.setModules(List.of(alpha, beta));
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.updateWorkspace(context);
+        engine.openDocument(caller.toUri(), callerText);
+        engine.openDocument(alphaHelper.toUri(), Files.readString(alphaHelper));
+        engine.openDocument(betaHelper.toUri(), Files.readString(betaHelper));
+
+        int line = 2;
+        int column = callerText.lines().skip(line).findFirst().orElseThrow().indexOf("greet") + 1;
+        List<Location> locations = engine.goToDefinition(caller.toUri(), new Position(line, column));
+
+        assertFalse(locations.isEmpty(), "Expected Kotlin definition navigation result");
+        assertTrue(locations.get(0).getUri().endsWith("/beta/src/main/kotlin/demo/Helper.kt"),
+                () -> "Expected beta module definition, got " + locations.get(0).getUri());
+
+        Hover hover = engine.hover(caller.toUri(), new Position(line, column));
+        assertTrue(hover != null && hover.getContents().getRight().getValue().contains("greet"),
+                "Expected Kotlin hover documentation for greet");
+
+        List<Location> references = engine.references(
+                caller.toUri(), new Position(line, column), true
+        );
+        assertTrue(references.size() >= 2, "Expected declaration and call references");
+
+        List<LocationLink> classLinks = engine.goToDefinitionLinks(
+                caller.toUri(),
+                new Position(1, callerText.lines().skip(1).findFirst().orElseThrow().lastIndexOf("Helper") + 1)
+        );
+        assertEquals(1, classLinks.size(), "Expected a class definition link");
+        assertEquals("Helper", textAt(callerText, classLinks.get(0).getOriginSelectionRange()));
+        assertEquals("Helper", textAt(Files.readString(betaHelper), classLinks.get(0).getTargetSelectionRange()));
+
+        List<LocationLink> methodLinks = engine.goToDefinitionLinks(caller.toUri(), new Position(line, column));
+        assertEquals(1, methodLinks.size(), "Expected a method definition link");
+        assertEquals("greet", textAt(callerText, methodLinks.get(0).getOriginSelectionRange()));
+        assertEquals("greet", textAt(Files.readString(betaHelper), methodLinks.get(0).getTargetSelectionRange()));
+
+        List<LocationLink> variableLinks = engine.goToDefinitionLinks(caller.toUri(), new Position(line, 12));
+        assertEquals(1, variableLinks.size(), "Expected a variable definition link");
+        assertEquals("helper", textAt(callerText, variableLinks.get(0).getOriginSelectionRange()));
+        assertEquals("helper", textAt(callerText, variableLinks.get(0).getTargetSelectionRange()));
+
+        KbKotlinTextDocumentService service = new KbKotlinTextDocumentService(engine);
+        var definitionResponse = service.definition(new DefinitionParams(
+                new TextDocumentIdentifier(caller.toUri().toString()),
+                new Position(line, column)
+        )).get();
+        assertTrue(definitionResponse.isRight(), "LSP definition must use LocationLink responses");
+        assertEquals("greet", textAt(
+                Files.readString(betaHelper),
+                definitionResponse.getRight().get(0).getTargetSelectionRange()
+        ));
+    }
+
+    @Test
+    void resolvesDependencyJarThroughKotlinOwnedVirtualDocument() throws Exception {
+        Path dependencyJar = Path.of(
+                Location.class.getProtectionDomain().getCodeSource().getLocation().toURI()
+        );
+        String uri = KotlinJarSourceResolver.toKotlinJarUri(
+                "kb-jar://" + dependencyJar + "!/org/eclipse/lsp4j/Location.class"
+        );
+        KotlinJarSourceResolver resolver = new KotlinJarSourceResolver();
+
+        var resolved = resolver.resolve(uri);
+        assertTrue(resolved.getContent().contains("class Location"));
+        Range target = resolver.locateSymbol(uri, "Location", false);
+        assertTrue(target.getStart().getLine() >= 0);
+        assertTrue(textAt(resolved.getContent(), target).contains("Location"));
+
+        KbKotlinLanguageServer server = new KbKotlinLanguageServer();
+        var response = server.resolveJarEntry(
+                new dev.kblang.api.rpc.ResolveJarEntryParams(uri)
+        ).get();
+        assertNotNull(response);
+        assertTrue(response.getContent().contains("class Location"));
+    }
+
+    @Test
+    void reusesModuleAnalysisWhenOpeningAnotherSourceFile(@TempDir Path tempDir) throws Exception {
+        Path root = tempDir.resolve("module");
+        Path sourceRoot = root.resolve("src/main/kotlin/demo");
+        Files.createDirectories(sourceRoot);
+        Path alpha = sourceRoot.resolve("Alpha.kt");
+        Path beta = sourceRoot.resolve("Beta.kt");
+        String alphaText = """
+                package demo
+                class Alpha {
+                    fun value(): String = "alpha"
+                }
+                """;
+        String betaText = """
+                package demo
+                class Beta {
+                    fun use(alpha: Alpha): String = alpha.value()
+                }
+                """;
+        Files.writeString(alpha, alphaText);
+        Files.writeString(beta, betaText);
+
+        WorkspaceContext context = new WorkspaceContext(
+                tempDir.toString(), tempDir.toString(), "gradle"
+        );
+        context.setTargetJavaVersion("17");
+        context.setModules(List.of(module("module", root)));
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.updateWorkspace(context);
+        engine.openDocument(alpha.toUri(), alphaText);
+        engine.analyzeSession(alpha.toUri()).close();
+        engine.openDocument(beta.toUri(), betaText);
+
+        assertTrue(engine.hasCachedAnalysis(beta.toUri()),
+                "Opening another file in the same module must reuse the analyzed snapshot");
+        long startedAt = System.nanoTime();
+        engine.analyzeSession(beta.toUri()).close();
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+        assertTrue(elapsedMs < 500, "Reused Kotlin analysis took " + elapsedMs + "ms");
+    }
+
+    @Test
+    void ktsDefinitionRangesAreShiftedBackToOriginalDocument(@TempDir Path tempDir) throws Exception {
+        Path script = tempDir.resolve("build.gradle.kts");
+        String scriptText = """
+                val localValue = 1
+                println(localValue)
+                """;
+        Files.writeString(script, scriptText);
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.openDocument(script.toUri(), scriptText);
+        List<LocationLink> links = engine.goToDefinitionLinks(
+                script.toUri(),
+                new Position(1, scriptText.lines().skip(1).findFirst().orElseThrow().indexOf("localValue") + 1)
+        );
+
+        assertEquals(1, links.size(), "Expected a local KTS definition");
+        assertEquals("localValue", textAt(scriptText, links.get(0).getOriginSelectionRange()));
+        assertEquals("localValue", textAt(scriptText, links.get(0).getTargetSelectionRange()));
+        assertEquals(
+                "kb-kt-jar:///tmp/dependency.jar!/demo/Example.class",
+                KotlinJarSourceResolver.toKotlinJarUri(
+                        "kb-kt-jar:/tmp/dependency.jar!/demo/Example.class"
+                )
+        );
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "KB_KOTLIN_KTS_FILE", matches = ".+")
+    void resolvesRealAndroidKtsSymbols() throws Exception {
+        Path file = Path.of(System.getenv("KB_KOTLIN_KTS_FILE"))
+                .toAbsolutePath()
+                .normalize();
+        Path snapshot = Path.of(System.getenv("KB_KOTLIN_SNAPSHOT"));
+        WorkspaceContext context = new Gson().fromJson(
+                JsonParser.parseString(Files.readString(snapshot))
+                        .getAsJsonObject()
+                        .getAsJsonObject("context"),
+                WorkspaceContext.class
+        );
+        String source = Files.readString(file);
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.updateWorkspace(context);
+        engine.openDocument(file.toUri(), source);
+
+        List<String> unresolved = new java.util.ArrayList<>();
+        List<String> lines = source.lines().toList();
+        Map<String, String> probes = Map.of(
+                "android", "android {",
+                "namespace", "namespace =",
+                "compileSdk", "compileSdk =",
+                "kotlin", "kotlin {",
+                "sourceCompatibility", "sourceCompatibility =",
+                "targetCompatibility", "targetCompatibility ="
+        );
+        for (Map.Entry<String, String> probe : probes.entrySet()) {
+            String token = probe.getKey();
+            int line = lines.indexOf(lines.stream()
+                    .filter(text -> text.contains(probe.getValue()))
+                    .findFirst()
+                    .orElseThrow());
+            int character = source.lines().skip(line).findFirst().orElseThrow().indexOf(token) + 1;
+            List<LocationLink> links = engine.goToDefinitionLinks(
+                    file.toUri(), new Position(line, character)
+            );
+            if (links.isEmpty()) {
+                unresolved.add(token);
+            }
+        }
+        int sourceLine = lines.indexOf(lines.stream()
+                .filter(text -> text.contains("sourceCompatibility ="))
+                .findFirst()
+                .orElseThrow());
+        List<LocationLink> sourceLinks = engine.goToDefinitionLinks(
+                file.toUri(),
+                new Position(sourceLine, lines.get(sourceLine).indexOf("sourceCompatibility") + 1)
+        );
+        assertEquals(1, sourceLinks.size());
+        String resolvedSource = engine.resolveJarEntry(sourceLinks.get(0).getTargetUri()).getContent();
+        assertTrue(textAt(resolvedSource, sourceLinks.get(0).getTargetSelectionRange())
+                .contains("setSourceCompatibility"));
+        try (var session = engine.analyzeSession(file.toUri())) {
+            StringBuilder diagnostics = new StringBuilder();
+            int count = 0;
+            for (var diagnostic : session.bindingContext().getDiagnostics()) {
+                if (count++ > 0) {
+                    diagnostics.append(", ");
+                }
+                diagnostics.append(diagnostic.getFactory().getName())
+                        .append('@').append(diagnostic.getTextRanges());
+                if (count >= 30) {
+                    break;
+                }
+            }
+            assertTrue(unresolved.isEmpty(), () -> "Unresolved KTS symbols " + unresolved
+                    + " diagnostics=" + diagnostics);
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "kb.gradle.integration.project", matches = ".+")
+    void resolvesRealBiliTvKotlinClassWithinResponseBudget() throws Exception {
+        Path androidRoot = Path.of(System.getProperty("kb.gradle.integration.project"))
+                .toAbsolutePath()
+                .normalize();
+        Path snapshotRoot = Path.of(
+                System.getProperty("user.home"), ".cache", "kb-lang", "snapshots"
+        );
+        Path snapshot;
+        try (var files = Files.list(snapshotRoot)) {
+            snapshot = files
+                    .filter(path -> path.getFileName().toString().startsWith("gradle-"))
+                    .filter(path -> path.toString().endsWith(".json"))
+                    .filter(path -> {
+                        try {
+                            var root = JsonParser.parseString(Files.readString(path))
+                                    .getAsJsonObject()
+                                    .getAsJsonObject("context")
+                                    .get("projectRoot");
+                            return root != null && androidRoot.toString().equals(root.getAsString());
+                        } catch (Exception ignored) {
+                            return false;
+                        }
+                    })
+                    .max(Comparator.comparing(path -> {
+                        try {
+                            return Files.getLastModifiedTime(path);
+                        } catch (Exception ignored) {
+                            return FileTime.fromMillis(0);
+                        }
+                    }))
+                    .orElseThrow();
+        }
+        WorkspaceContext context = new Gson().fromJson(
+                JsonParser.parseString(Files.readString(snapshot))
+                        .getAsJsonObject()
+                        .getAsJsonObject("context"),
+                WorkspaceContext.class
+        );
+        Path mainActivity = androidRoot.resolve(
+                "app/src/main/kotlin/cloud/kitasaitamablues/bili_tv/MainActivity.kt"
+        );
+        String source = Files.readString(mainActivity);
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.updateWorkspace(context);
+        engine.openDocument(mainActivity.toUri(), source);
+        engine.diagnose(mainActivity.toUri());
+
+        String[] lines = source.split("\n", -1);
+        int line = -1;
+        for (int i = 0; i < lines.length; i++) {
+            if (lines[i].contains("TvInlineNativeImeProxy(")) {
+                line = i;
+                break;
+            }
+        }
+        assertTrue(line >= 0);
+        int column = lines[line].indexOf("TvInlineNativeImeProxy") + 1;
+        long startedAt = System.nanoTime();
+        List<Location> locations = engine.goToDefinition(
+                mainActivity.toUri(), new Position(line, column)
+        );
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+
+        assertFalse(locations.isEmpty(), "Expected real bili_tv Kotlin class navigation");
+        assertTrue(locations.get(0).getUri().endsWith("/TvInlineNativeImeProxy.kt"));
+        assertTrue(elapsedMs < 10_000, "Kotlin definition took " + elapsedMs + "ms");
+
+        long cachedStartedAt = System.nanoTime();
+        List<Location> cachedLocations = engine.goToDefinition(
+                mainActivity.toUri(), new Position(line, column)
+        );
+        long cachedElapsedMs = (System.nanoTime() - cachedStartedAt) / 1_000_000;
+        assertFalse(cachedLocations.isEmpty());
+        assertTrue(cachedElapsedMs < 500,
+                "Cached Kotlin definition took " + cachedElapsedMs + "ms");
+    }
+
+    @Test
+    void gradleKtsCompilesWithNativeKotlinProjectScriptTemplate(@TempDir Path tempDir) throws Exception {
+        Path gradleLib = Path.of(System.getProperty("user.home"),
+                ".gradle/wrapper/dists/gradle-9.7.1-bin/1w1c7tv4s851m17nbqdsro2tv/gradle-9.7.1/lib");
+        Path genApi = Path.of(System.getProperty("user.home"),
+                ".gradle/caches/9.7.1/generated-gradle-jars/gradle-api-9.7.1.jar");
+        if (!Files.isDirectory(gradleLib) || !Files.isRegularFile(genApi)) {
+            return;
+        }
+        List<String> scriptCp = new java.util.ArrayList<>();
+        scriptCp.add(genApi.toString());
+        try (var stream = Files.walk(gradleLib, 2)) {
+            stream.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".jar"))
+                    .forEach(p -> scriptCp.add(p.toString()));
+        }
+
+        Path buildKts = tempDir.resolve("build.gradle.kts");
+        String buildText = """
+                plugins {
+                    java
+                }
+                repositories {
+                    mavenCentral()
+                }
+                tasks.register("hello") {
+                    doLast {
+                        println(project.name)
+                    }
+                }
+                """;
+        Files.writeString(buildKts, buildText);
+
+        KotlinDslScriptInfo info = new KotlinDslScriptInfo(buildKts.toAbsolutePath().normalize().toString());
+        info.setClassPath(scriptCp);
+        info.setImplicitImports(List.of("org.gradle.api.*", "org.gradle.kotlin.dsl.*"));
+
+        Path settingsKts = tempDir.resolve("settings.gradle.kts");
+        String settingsText = """
+                rootProject.name = "demo"
+                include("app")
+                """;
+        Files.writeString(settingsKts, settingsText);
+
+        KotlinDslScriptInfo settingsInfo = new KotlinDslScriptInfo(settingsKts.toAbsolutePath().normalize().toString());
+        settingsInfo.setClassPath(scriptCp);
+        settingsInfo.setImplicitImports(List.of("org.gradle.api.*", "org.gradle.api.initialization.*", "org.gradle.kotlin.dsl.*"));
+
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+        ctx.setScriptClasspath(scriptCp);
+        ctx.setKotlinDslScripts(java.util.Map.of(
+                info.getScriptFile(), info,
+                settingsInfo.getScriptFile(), settingsInfo
+        ));
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.updateWorkspace(ctx);
+        engine.openDocument(buildKts.toUri(), buildText);
+        engine.openDocument(settingsKts.toUri(), settingsText);
+
+        List<org.eclipse.lsp4j.Diagnostic> errors = engine.diagnose(buildKts.toUri()).stream()
+                .filter(d -> d.getSeverity() == org.eclipse.lsp4j.DiagnosticSeverity.Error)
+                .toList();
+        assertTrue(errors.isEmpty(), "Expected no errors in build.gradle.kts, got: " + errors);
+
+        List<org.eclipse.lsp4j.Diagnostic> settingsErrors = engine.diagnose(settingsKts.toUri()).stream()
+                .filter(d -> d.getSeverity() == org.eclipse.lsp4j.DiagnosticSeverity.Error)
+                .toList();
+        assertTrue(settingsErrors.isEmpty(), "Expected no errors in settings.gradle.kts, got: " + settingsErrors);
+
+        try (KotlinCompilerEngine.Session session = engine.analyzeSession(buildKts.toUri())) {
+            assertNotNull(session.targetFile());
+            assertTrue(session.targetFile().isScript(), "Expected real KtScript node");
+        }
+    }
+
+    @Test
+    void suppressesSemanticDiagnosticsBeforeAndDuringSync(@TempDir Path tempDir) throws Exception {
+        Path gradleLib = Path.of(System.getProperty("user.home"),
+                ".gradle/wrapper/dists/gradle-9.7.1-bin/1w1c7tv4s851m17nbqdsro2tv/gradle-9.7.1/lib");
+        Path genApi = Path.of(System.getProperty("user.home"),
+                ".gradle/caches/9.7.1/generated-gradle-jars/gradle-api-9.7.1.jar");
+        if (!Files.isDirectory(gradleLib) || !Files.isRegularFile(genApi)) {
+            return;
+        }
+        List<String> scriptCp = new java.util.ArrayList<>();
+        scriptCp.add(genApi.toString());
+        try (var stream = Files.walk(gradleLib, 2)) {
+            stream.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".jar"))
+                    .forEach(p -> scriptCp.add(p.toString()));
+        }
+
+        Path buildKts = tempDir.resolve("build.gradle.kts");
+        String buildText = "val bad: String = 123\n";
+        Files.writeString(buildKts, buildText);
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.openDocument(buildKts.toUri(), buildText);
+
+        // 1. Before first sync finishes (workspaces empty), no semantic errors should be published
+        assertTrue(engine.diagnose(buildKts.toUri()).isEmpty(),
+                "Expected no semantic errors in build.gradle.kts before first sync");
+
+        // 2. After sync completes with real KotlinDslScriptInfo, semantic errors should be reported
+        KotlinDslScriptInfo info = new KotlinDslScriptInfo(buildKts.toAbsolutePath().normalize().toString());
+        info.setClassPath(scriptCp);
+        info.setImplicitImports(List.of("org.gradle.api.*", "org.gradle.kotlin.dsl.*"));
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+        ctx.setScriptClasspath(scriptCp);
+        ctx.setKotlinDslScripts(java.util.Map.of(info.getScriptFile(), info));
+        engine.updateWorkspace(ctx);
+        assertFalse(engine.diagnose(buildKts.toUri()).isEmpty(),
+                "Expected semantic error in build.gradle.kts after sync completes");
+
+        // 3. While a re-sync is in progress, diagnostics must be suppressed
+        engine.setSyncInProgress(true);
+        assertTrue(engine.diagnose(buildKts.toUri()).isEmpty(),
+                "Expected diagnostics suppressed while syncInProgress=true");
+
+        // 4. After re-sync finishes, semantic errors return
+        engine.setSyncInProgress(false);
+        assertFalse(engine.diagnose(buildKts.toUri()).isEmpty(),
+                "Expected semantic error after syncInProgress returns to false");
+    }
+
+    private static ModuleInfo module(String name, Path root) {
+        ModuleInfo module = new ModuleInfo(name, root.toString());
+        module.setSourceRoots(List.of(root.resolve("src/main/kotlin").toString()));
+        module.setLanguages(List.of("kotlin"));
+        return module;
+    }
+
+    private static String textAt(String source, Range range) {
+        String[] lines = source.split("\n", -1);
+        String line = lines[range.getStart().getLine()];
+        return line.substring(range.getStart().getCharacter(), range.getEnd().getCharacter());
+    }
+}

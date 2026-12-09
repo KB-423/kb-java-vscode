@@ -26,6 +26,7 @@ class KbModelRegisterPlugin implements org.gradle.api.Plugin<Project> {
     @Override
     void apply(Project project) {
         registry.register(new KbJsonModelBuilder())
+        registry.register(new KbScriptClasspathModelBuilder())
     }
 }
 
@@ -38,6 +39,56 @@ class KbJsonModelImpl implements Serializable {
 
     String getJson() {
         return json
+    }
+}
+
+class KbScriptClasspathModelImpl implements Serializable {
+    private final List<String> scriptClasspath
+
+    KbScriptClasspathModelImpl(List<String> scriptClasspath) {
+        this.scriptClasspath = scriptClasspath
+    }
+
+    List<String> getScriptClasspath() {
+        return scriptClasspath
+    }
+}
+
+class KbScriptClasspathModelBuilder implements ToolingModelBuilder {
+    @Override
+    boolean canBuild(String modelName) {
+        return modelName == 'dev.kblang.gradle.KbScriptClasspathModel'
+    }
+
+    @Override
+    Object buildAll(String modelName, Project project) {
+        Set<String> paths = new LinkedHashSet<String>()
+        project.buildscript.configurations.each { configuration ->
+            if (!configuration.canBeResolved) {
+                return
+            }
+            try {
+                configuration.resolve().each { file ->
+                    if (file != null && file.exists()) {
+                        paths << file.absolutePath
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        project.plugins.each { plugin ->
+            try {
+                def source = plugin.class.protectionDomain?.codeSource?.location
+                if (source != null) {
+                    def file = java.nio.file.Paths.get(source.toURI())
+                    if (java.nio.file.Files.exists(file)) {
+                        paths << file.toAbsolutePath().normalize().toString()
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return new KbScriptClasspathModelImpl(paths.toList())
     }
 }
 

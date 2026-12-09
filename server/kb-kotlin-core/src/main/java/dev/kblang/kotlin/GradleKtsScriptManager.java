@@ -1,0 +1,455 @@
+package dev.kblang.kotlin;
+
+import dev.kblang.api.KotlinDslScriptInfo;
+import dev.kblang.api.WorkspaceContext;
+import kotlin.Unit;
+import kotlin.jvm.JvmClassMappingKt;
+import kotlin.reflect.KClass;
+import kotlin.script.experimental.api.KotlinType;
+import kotlin.script.experimental.api.ResultWithDiagnostics;
+import kotlin.script.experimental.api.ScriptCompilationConfiguration;
+import kotlin.script.experimental.api.ScriptCompilationKt;
+import kotlin.script.experimental.api.SourceCode;
+import kotlin.script.experimental.host.ConfigurationFromTemplateKt;
+import kotlin.script.experimental.host.GetScriptingClass;
+import kotlin.script.experimental.host.HostConfigurationKt;
+import kotlin.script.experimental.host.ScriptingHostConfiguration;
+import kotlin.script.experimental.jvm.JvmDependency;
+import kotlin.script.experimental.jvm.JvmScriptingHostConfigurationKt;
+import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
+import org.jetbrains.kotlin.com.intellij.mock.MockProject;
+import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar;
+import org.jetbrains.kotlin.config.CompilerConfiguration;
+import org.jetbrains.kotlin.extensions.CompilerConfigurationExtension;
+import org.jetbrains.kotlin.extensions.StorageComponentContainerContributor;
+import org.jetbrains.kotlin.cli.FrontendConfigurationKeysKt;
+import org.jetbrains.kotlin.resolve.extensions.ExtraImportsProviderExtension;
+import org.jetbrains.kotlin.resolve.extensions.SyntheticResolveExtension;
+import org.jetbrains.kotlin.scripting.compiler.plugin.ScriptingCompilerConfigurationExtension;
+import org.jetbrains.kotlin.scripting.compiler.plugin.definitions.CliScriptDefinitionProvider;
+import org.jetbrains.kotlin.scripting.compiler.plugin.impl.ScriptingSamWithReceiverComponentContributor;
+import org.jetbrains.kotlin.scripting.configuration.ScriptingConfigurationKeys;
+import org.jetbrains.kotlin.scripting.definitions.ScriptConfigurationsProvider;
+import org.jetbrains.kotlin.scripting.definitions.ScriptDefinition;
+import org.jetbrains.kotlin.scripting.definitions.ScriptDefinitionProvider;
+import org.jetbrains.kotlin.scripting.extensions.ScriptExtraImportsProviderExtension;
+import org.jetbrains.kotlin.scripting.extensions.ScriptingResolveExtension;
+import org.jetbrains.kotlin.scripting.resolve.ScriptCompilationConfigurationWrapper;
+
+import java.io.File;
+import java.io.IOException;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Manages real Gradle Kotlin DSL {@link ScriptDefinition} instances loaded from Gradle's
+ * {@code KotlinDslScriptsModel} classpath and caches their {@link URLClassLoader}s cleanly.
+ */
+final class GradleKtsScriptManager {
+
+    private static final String[] PROJECT_TEMPLATES = {
+            "org.gradle.kotlin.dsl.KotlinProjectScriptTemplate",
+            "org.gradle.kotlin.dsl.KotlinBuildScript"
+    };
+    private static final String[] SETTINGS_TEMPLATES = {
+            "org.gradle.kotlin.dsl.KotlinSettingsScriptTemplate",
+            "org.gradle.kotlin.dsl.KotlinSettingsScript"
+    };
+    private static final String[] INIT_TEMPLATES = {
+            "org.gradle.kotlin.dsl.KotlinInitScriptTemplate",
+            "org.gradle.kotlin.dsl.KotlinInitScript"
+    };
+
+    record ResolvedScriptDef(ScriptDefinition definition, boolean gradleBacked) {
+    }
+
+    private record CachedScriptDef(
+            String key,
+            URLClassLoader classLoader,
+            ScriptDefinition definition,
+            boolean gradleBacked
+    ) {
+        void closeQuietly() {
+            try {
+                classLoader.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private final Map<String, CachedScriptDef> cache = new LinkedHashMap<>();
+
+    static boolean isGradleKts(URI uri) {
+        if (uri == null || uri.getPath() == null) {
+            return false;
+        }
+        return uri.getPath().endsWith(".gradle.kts");
+    }
+
+    static boolean isKts(URI uri) {
+        return uri != null && uri.getPath() != null && uri.getPath().endsWith(".kts");
+    }
+
+    /**
+     * Resolves the per-script {@link KotlinDslScriptInfo} for {@code targetUri} from {@code ws},
+     * or returns {@code null} if unavailable.
+     */
+    static KotlinDslScriptInfo findScriptInfo(WorkspaceContext ws, URI targetUri) {
+        if (ws == null || targetUri == null || ws.getKotlinDslScripts() == null
+                || ws.getKotlinDslScripts().isEmpty()) {
+            return null;
+        }
+        String normalized = Path.of(targetUri).toAbsolutePath().normalize().toString();
+        KotlinDslScriptInfo exact = ws.getKotlinDslScripts().get(normalized);
+        if (exact != null) {
+            return exact;
+        }
+        for (Map.Entry<String, KotlinDslScriptInfo> entry : ws.getKotlinDslScripts().entrySet()) {
+            if (entry.getKey() != null
+                    && Path.of(entry.getKey()).toAbsolutePath().normalize().toString().equals(normalized)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resolves or creates a cached {@link ScriptDefinition} for {@code targetUri}.
+     * Returns {@code null} if no Gradle template class can be loaded from {@code classpath}.
+     */
+    synchronized ResolvedScriptDef resolveDefinition(
+            URI targetUri,
+            List<File> classpath,
+            List<String> implicitImports
+    ) {
+        String[] candidates = templateCandidates(targetUri);
+        List<File> safeClasspath = classpath != null ? classpath : List.of();
+        String cacheKey = buildCacheKey(candidates[0], safeClasspath, implicitImports);
+        CachedScriptDef cached = cache.get(cacheKey);
+        if (cached != null) {
+            return new ResolvedScriptDef(cached.definition(), cached.gradleBacked());
+        }
+
+        // Evict stale entries for the same template family when classpath changes on re-sync
+        cache.entrySet().removeIf(entry -> {
+            if (entry.getKey().startsWith(candidates[0] + "|")) {
+                entry.getValue().closeQuietly();
+                return true;
+            }
+            return false;
+        });
+
+        try {
+            List<URL> urls = new ArrayList<>(safeClasspath.size());
+            for (File f : safeClasspath) {
+                if (f != null && f.exists()) {
+                    urls.add(f.toURI().toURL());
+                }
+            }
+
+            URLClassLoader classLoader = new URLClassLoader(
+                    urls.toArray(URL[]::new),
+                    ScriptDefinition.class.getClassLoader()
+            );
+            Class<?> templateClass = urls.isEmpty() ? null : loadFirstAvailable(classLoader, candidates);
+            boolean gradleBacked = templateClass != null;
+            if (templateClass == null) {
+                templateClass = kotlin.script.templates.standard.ScriptTemplateWithArgs.class;
+            }
+
+            ScriptingHostConfiguration baseHost =
+                    JvmScriptingHostConfigurationKt.getDefaultJvmScriptingHostConfiguration();
+            GetScriptingClass fallbackGetter = baseHost.get(
+                    HostConfigurationKt.getGetScriptingClass(ScriptingHostConfiguration.Companion)
+            );
+            GetScriptingClass customGetter = (type, contextClass, hc) -> {
+                if (type.getFromClass() != null) {
+                    return type.getFromClass();
+                }
+                try {
+                    Class<?> loaded = classLoader.loadClass(type.getTypeName());
+                    return JvmClassMappingKt.getKotlinClass(loaded);
+                } catch (ClassNotFoundException e) {
+                    if (fallbackGetter != null) {
+                        return fallbackGetter.invoke(type, contextClass, hc);
+                    }
+                    throw new RuntimeException(e);
+                }
+            };
+            ScriptingHostConfiguration hostConfig = new ScriptingHostConfiguration(
+                    new ScriptingHostConfiguration[]{baseHost},
+                    builder -> {
+                        var jvm = JvmScriptingHostConfigurationKt.getJvm(builder);
+                        jvm.put(JvmScriptingHostConfigurationKt.getBaseClassLoader(jvm), classLoader);
+                        builder.put(HostConfigurationKt.getGetScriptingClass(builder), customGetter);
+                        return Unit.INSTANCE;
+                    }
+            );
+            KClass<?> hostDefClass = JvmClassMappingKt.getKotlinClass(
+                    kotlin.script.experimental.host.ScriptDefinition.class
+            );
+
+            kotlin.script.experimental.host.ScriptDefinition baseDef;
+            try {
+                KClass<?> templateKClass = JvmClassMappingKt.getKotlinClass(templateClass);
+                baseDef = ConfigurationFromTemplateKt.createScriptDefinitionFromTemplate(
+                        new KotlinType(templateKClass),
+                        hostConfig,
+                        templateKClass,
+                        builder -> Unit.INSTANCE,
+                        builder -> Unit.INSTANCE
+                );
+            } catch (Exception templateErr) {
+                gradleBacked = false;
+                System.err.println("[kb-kotlin-server] Template " + templateClass.getName()
+                        + " failed (" + templateErr.getMessage() + "), falling back to ScriptTemplateWithArgs");
+                KClass<?> fallbackKClass = JvmClassMappingKt.getKotlinClass(
+                        kotlin.script.templates.standard.ScriptTemplateWithArgs.class
+                );
+                baseDef = ConfigurationFromTemplateKt.createScriptDefinitionFromTemplate(
+                        new KotlinType(fallbackKClass),
+                        baseHost,
+                        hostDefClass,
+                        builder -> Unit.INSTANCE,
+                        builder -> Unit.INSTANCE
+                );
+            }
+
+            List<String> safeImports = implicitImports != null ? implicitImports : List.of();
+            ScriptCompilationConfiguration refinedConfig = ScriptCompilationKt.with(
+                    baseDef.getCompilationConfiguration(),
+                    builder -> {
+                        builder.put(ScriptCompilationKt.getHostConfiguration(builder), hostConfig);
+                        if (!safeImports.isEmpty()) {
+                            var importsKey = ScriptCompilationKt.getDefaultImports(builder);
+                            List<String> existingImports = builder.get(importsKey);
+                            List<String> mergedImports = new ArrayList<>();
+                            if (existingImports != null) {
+                                mergedImports.addAll(existingImports);
+                            }
+                            mergedImports.addAll(safeImports);
+                            builder.put(importsKey, mergedImports);
+                        }
+                        if (!safeClasspath.isEmpty()) {
+                            var depsKey = ScriptCompilationKt.getDependencies(builder);
+                            var existingDeps = builder.get(depsKey);
+                            List<kotlin.script.experimental.api.ScriptDependency> mergedDeps = new ArrayList<>();
+                            if (existingDeps != null) {
+                                mergedDeps.addAll(existingDeps);
+                            }
+                            mergedDeps.add(new JvmDependency(safeClasspath));
+                            builder.put(depsKey, mergedDeps);
+                        }
+                        return Unit.INSTANCE;
+                    }
+            );
+
+            ScriptDefinition def = new ScriptDefinition.FromConfigurations(
+                    hostConfig,
+                    refinedConfig,
+                    baseDef.getEvaluationConfiguration()
+            ) {
+                @Override
+                public boolean isScript(SourceCode file) {
+                    String name = file != null ? file.getName() : null;
+                    return name != null && name.endsWith(".gradle.kts");
+                }
+
+                @Override
+                public ClassLoader getContextClassLoader() {
+                    return classLoader;
+                }
+            };
+
+            cache.put(cacheKey, new CachedScriptDef(cacheKey, classLoader, def, gradleBacked));
+            return new ResolvedScriptDef(def, gradleBacked);
+        } catch (Exception e) {
+            System.err.println("[kb-kotlin-server] Failed to build Gradle ScriptDefinition for "
+                    + targetUri + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Registers Scripting configuration & resolve extensions on {@code env} when {@code scriptDef}
+     * is present, enabling native {@code KtScript} compilation with implicit receiver and SAM-with-receiver.
+     */
+    static void configureEnvironment(
+            CompilerConfiguration config,
+            ScriptDefinition scriptDef
+    ) {
+        if (config == null || scriptDef == null) {
+            return;
+        }
+        config.put(
+                ScriptingConfigurationKeys.INSTANCE.getDISABLE_SCRIPT_DEFINITIONS_AUTOLOADING_OPTION(),
+                true
+        );
+        config.add(ScriptingConfigurationKeys.INSTANCE.getSCRIPT_DEFINITIONS(), scriptDef);
+        CompilerPluginRegistrar.ExtensionStorage storage =
+                FrontendConfigurationKeysKt.getExtensionsStorage(config);
+        if (storage != null) {
+            CliScriptDefinitionProvider provider = new CliScriptDefinitionProvider();
+            provider.setScriptDefinitions(List.of(scriptDef));
+            storage.registerExtension(ScriptDefinitionProvider.Companion, provider);
+            storage.registerExtension(
+                    ScriptConfigurationsProvider.Companion,
+                    new ScriptConfigurationsProvider(null) {
+                        @Override
+                        public ResultWithDiagnostics<ScriptCompilationConfigurationWrapper> getScriptCompilationConfiguration(
+                                SourceCode script,
+                                ScriptCompilationConfiguration providedConfiguration
+                        ) {
+                            ScriptCompilationConfiguration cfg = providedConfiguration != null
+                                    ? providedConfiguration
+                                    : scriptDef.getCompilationConfiguration();
+                            return new ResultWithDiagnostics.Success<>(
+                                    new ScriptCompilationConfigurationWrapper(script, cfg),
+                                    List.of()
+                            );
+                        }
+                    }
+            );
+            storage.registerExtension(
+                    CompilerConfigurationExtension.Companion,
+                    new ScriptingCompilerConfigurationExtension(scriptDef.getHostConfiguration(), provider)
+            );
+            storage.registerExtension(
+                    SyntheticResolveExtension.Companion,
+                    new ScriptingResolveExtension()
+            );
+            storage.registerExtension(
+                    ExtraImportsProviderExtension.Companion,
+                    new ScriptExtraImportsProviderExtension()
+            );
+            List<String> samAnnotations = new ArrayList<>();
+            if (scriptDef.getAnnotationsForSamWithReceivers() != null) {
+                samAnnotations.addAll(scriptDef.getAnnotationsForSamWithReceivers());
+            }
+            if (!samAnnotations.contains("org.gradle.api.HasImplicitReceiver")) {
+                samAnnotations.add("org.gradle.api.HasImplicitReceiver");
+            }
+            storage.registerExtension(
+                    StorageComponentContainerContributor.Companion,
+                    new ScriptingSamWithReceiverComponentContributor(samAnnotations)
+            );
+        }
+    }
+
+    static void registerProjectExtensions(KotlinCoreEnvironment env, ScriptDefinition scriptDef) {
+        if (env == null || scriptDef == null) {
+            return;
+        }
+        CliScriptDefinitionProvider provider = new CliScriptDefinitionProvider();
+        provider.setScriptDefinitions(List.of(scriptDef));
+        List<String> samAnnotations = new ArrayList<>();
+        if (scriptDef.getAnnotationsForSamWithReceivers() != null) {
+            samAnnotations.addAll(scriptDef.getAnnotationsForSamWithReceivers());
+        }
+        if (!samAnnotations.contains("org.gradle.api.HasImplicitReceiver")) {
+            samAnnotations.add("org.gradle.api.HasImplicitReceiver");
+        }
+        if (!env.getProject().getExtensionArea().hasExtensionPoint(
+                StorageComponentContainerContributor.Companion.getExtensionPointName().getName())) {
+            StorageComponentContainerContributor.Companion.registerExtensionPoint(env.getProject());
+        }
+        StorageComponentContainerContributor.Companion.registerExtension(
+                env.getProject(),
+                new ScriptingSamWithReceiverComponentContributor(samAnnotations)
+        );
+        if (env.getProject() instanceof MockProject mockProject) {
+            if (ScriptDefinitionProvider.Companion.getServiceIfCreated(mockProject) == null) {
+                mockProject.registerService(ScriptDefinitionProvider.class, provider);
+            }
+            if (mockProject.getServiceIfCreated(ScriptConfigurationsProvider.class) == null) {
+                mockProject.registerService(
+                        ScriptConfigurationsProvider.class,
+                        new ScriptConfigurationsProvider(mockProject) {
+                            @Override
+                            public ResultWithDiagnostics<ScriptCompilationConfigurationWrapper> getScriptCompilationConfiguration(
+                                    SourceCode script,
+                                    ScriptCompilationConfiguration providedConfiguration
+                            ) {
+                                ScriptCompilationConfiguration cfg = providedConfiguration != null
+                                        ? providedConfiguration
+                                        : scriptDef.getCompilationConfiguration();
+                                return new ResultWithDiagnostics.Success<>(
+                                        new ScriptCompilationConfigurationWrapper(script, cfg),
+                                        List.of()
+                                );
+                            }
+                        }
+                );
+            }
+        }
+        // Apply scripting configuration immediately so implicit receivers & SAM-with-receiver are active
+        new ScriptingCompilerConfigurationExtension(scriptDef.getHostConfiguration(), provider)
+                .updateConfiguration(env.getProject(), env.getConfiguration());
+    }
+
+    synchronized void clear() {
+        for (CachedScriptDef entry : cache.values()) {
+            entry.closeQuietly();
+        }
+        cache.clear();
+    }
+
+    private static String[] templateCandidates(URI uri) {
+        String path = uri != null && uri.getPath() != null ? uri.getPath() : "";
+        String fileName = path.contains("/") ? path.substring(path.lastIndexOf('/') + 1) : path;
+        if ("settings.gradle.kts".equals(fileName) || fileName.endsWith(".settings.gradle.kts")) {
+            return SETTINGS_TEMPLATES;
+        }
+        if ("init.gradle.kts".equals(fileName) || fileName.endsWith(".init.gradle.kts")) {
+            return INIT_TEMPLATES;
+        }
+        return PROJECT_TEMPLATES;
+    }
+
+    private static Class<?> loadFirstAvailable(ClassLoader loader, String[] names) {
+        for (String name : names) {
+            try {
+                return loader.loadClass(name);
+            } catch (ClassNotFoundException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static String buildCacheKey(
+            String primaryTemplate,
+            List<File> classpath,
+            List<String> implicitImports
+    ) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (File f : classpath) {
+                md.update(f.getAbsolutePath().getBytes(StandardCharsets.UTF_8));
+                md.update((byte) '|');
+            }
+            if (implicitImports != null) {
+                for (String imp : implicitImports) {
+                    md.update(imp.getBytes(StandardCharsets.UTF_8));
+                    md.update((byte) ';');
+                }
+            }
+            byte[] digest = md.digest();
+            StringBuilder hex = new StringBuilder(primaryTemplate).append('|');
+            for (byte b : digest) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return primaryTemplate + "|" + classpath.size() + "|"
+                    + (implicitImports != null ? implicitImports.size() : 0);
+        }
+    }
+}

@@ -4,6 +4,7 @@ import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.rpc.ImportProjectParams;
 import org.gradle.tooling.GradleConnector;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
@@ -77,6 +78,14 @@ class GradleProjectImporterTest {
                 .flatMap(m -> m.getDependencies().stream())
                 .filter(dep -> "slf4j-simple".equals(dep.getArtifactId()))
                 .anyMatch(dep -> "RUNTIME".equals(dep.getScope())));
+        assertFalse(ctx.getKotlinDslScripts().isEmpty(), "Expected KotlinDslScriptsModel entries");
+        String buildKtsKey = tempDir.resolve("build.gradle.kts").toAbsolutePath().normalize().toString();
+        assertTrue(ctx.getKotlinDslScripts().containsKey(buildKtsKey),
+                "Expected build.gradle.kts in kotlinDslScripts: " + ctx.getKotlinDslScripts().keySet());
+        assertFalse(ctx.getKotlinDslScripts().get(buildKtsKey).getClassPath().isEmpty(),
+                "Expected non-empty per-script classPath");
+        assertFalse(ctx.getKotlinDslScripts().get(buildKtsKey).getImplicitImports().isEmpty(),
+                "Expected non-empty per-script implicitImports");
     }
 
     @Test
@@ -115,6 +124,7 @@ class GradleProjectImporterTest {
                 .filter(candidate -> !candidate.getSourceRoots().isEmpty())
                 .findFirst()
                 .orElseThrow();
+        assertTrue(module.getLanguages().contains("java"));
 
         assertTrue(module.getClassesDirs().stream()
                 .map(Path::of)
@@ -130,6 +140,98 @@ class GradleProjectImporterTest {
         assertTrue(module.getDependencies().stream()
                 .anyMatch(dependency -> "slf4j-api".equals(dependency.getArtifactId())
                         && "customRuntime".equals(dependency.getConfigurationName())));
+    }
+
+    @Test
+    void importsNamedProjectDependenciesInsteadOfBlankEntries(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("settings.gradle.kts"), """
+                rootProject.name = "multi-module"
+                include(":app", ":lib")
+                """);
+        Files.writeString(tempDir.resolve("build.gradle.kts"), "");
+        Files.createDirectories(tempDir.resolve("lib"));
+        Files.createDirectories(tempDir.resolve("app"));
+        Files.writeString(tempDir.resolve("lib/build.gradle.kts"), """
+                plugins {
+                    java
+                }
+                """);
+        Files.writeString(tempDir.resolve("app/build.gradle.kts"), """
+                plugins {
+                    java
+                }
+                dependencies {
+                    implementation(project(":lib"))
+                }
+                """);
+
+        Path libSource = tempDir.resolve("lib/src/main/java/demo/Lib.java");
+        Path appSource = tempDir.resolve("app/src/main/java/demo/App.java");
+        Files.createDirectories(libSource.getParent());
+        Files.createDirectories(appSource.getParent());
+        Files.writeString(libSource, "package demo; public class Lib {}");
+        Files.writeString(appSource, "package demo; public class App { Lib lib; }");
+
+        WorkspaceContext context = new GradleProjectImporter()
+                .importProject(tempDir, testParams(tempDir));
+        var app = context.getModules().stream()
+                .filter(module -> "app".equals(module.getName()))
+                .findFirst()
+                .orElseThrow();
+        var projectDependency = app.getDependencies().stream()
+                .filter(dependency -> "project".equals(dependency.getGroupId()))
+                .filter(dependency -> "lib".equals(dependency.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals("project", projectDependency.getType());
+        assertFalse(app.getDependencies().stream().anyMatch(
+                dependency -> (dependency.getGroupId() == null || dependency.getGroupId().isBlank())
+                        && (dependency.getArtifactId() == null || dependency.getArtifactId().isBlank())
+        ));
+        assertTrue(app.getClasspath().stream().anyMatch(path ->
+                path.replace('\\', '/').contains("/lib/build/classes/java/main")));
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "kb.gradle.integration.project", matches = ".+")
+    void importsFlutterAndroidProjectWithNamedPluginDependencies() throws Exception {
+        Path project = Path.of(System.getProperty("kb.gradle.integration.project"))
+                .toAbsolutePath()
+                .normalize();
+        ImportProjectParams params = testParams(project);
+        params.setForceRefresh(true);
+        params.setOffline(false);
+
+        WorkspaceContext context = new GradleProjectImporter().importProject(project, params);
+        var app = context.getModules().stream()
+                .filter(module -> "app".equals(module.getName()))
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals("17", context.getTargetJavaVersion());
+        assertTrue(app.getLanguages().contains("kotlin"));
+        assertTrue(app.getLanguages().contains("java"));
+        assertTrue(context.getModules().stream()
+                .anyMatch(module -> "device_info_plus".equals(module.getName())));
+        assertTrue(app.getDependencies().stream().anyMatch(dependency ->
+                "project".equals(dependency.getGroupId())
+                        && "device_info_plus".equals(dependency.getArtifactId())
+                        && "project".equals(dependency.getType())));
+        assertFalse(app.getDependencies().stream().anyMatch(dependency ->
+                "project".equals(dependency.getGroupId())
+                        && "app".equals(dependency.getArtifactId())));
+        assertFalse(app.getDependencies().stream().anyMatch(dependency ->
+                (dependency.getGroupId() == null || dependency.getGroupId().isBlank())
+                        && (dependency.getArtifactId() == null || dependency.getArtifactId().isBlank())
+        ));
+        assertFalse(app.getClassesDirs().stream().anyMatch(path ->
+                path.replace('\\', '/').contains("/debugUnitTest/")
+                        || path.replace('\\', '/').contains("/debugAndroidTest/")));
+        assertTrue(app.getClasspath().stream().anyMatch(path ->
+                path.replace('\\', '/').contains(
+                        "/build/device_info_plus/tmp/kotlin-classes/debug"
+                )));
     }
 
     private static ImportProjectParams testParams(Path root) throws Exception {

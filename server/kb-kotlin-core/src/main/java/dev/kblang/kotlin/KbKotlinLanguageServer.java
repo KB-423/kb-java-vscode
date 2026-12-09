@@ -2,6 +2,8 @@ package dev.kblang.kotlin;
 
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.rpc.RemoveWorkspaceParams;
+import dev.kblang.api.rpc.ResolveJarEntryParams;
+import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.CodeActionKind;
 import org.eclipse.lsp4j.CodeActionOptions;
 import org.eclipse.lsp4j.CodeLensOptions;
@@ -14,6 +16,7 @@ import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.SignatureHelpOptions;
 import org.eclipse.lsp4j.TextDocumentSyncKind;
 import org.eclipse.lsp4j.jsonrpc.services.JsonNotification;
+import org.eclipse.lsp4j.jsonrpc.services.JsonRequest;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageClientAware;
 import org.eclipse.lsp4j.services.LanguageServer;
@@ -22,6 +25,7 @@ import org.eclipse.lsp4j.services.WorkspaceService;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /**
  * Standalone Kotlin &amp; Gradle KTS LSP server ({@code kb-kotlin-server}).
@@ -94,6 +98,30 @@ public class KbKotlinLanguageServer implements LanguageServer, LanguageClientAwa
         textDocumentService.setClient(client);
     }
 
+    public static final class SyncStatusParams {
+        private boolean syncing;
+
+        public boolean isSyncing() {
+            return syncing;
+        }
+
+        public void setSyncing(boolean syncing) {
+            this.syncing = syncing;
+        }
+    }
+
+    @JsonNotification("kb/syncStatus")
+    public void syncStatus(SyncStatusParams params) {
+        boolean syncing = params != null && params.isSyncing();
+        System.err.println("[kb-kotlin-server] Received kb/syncStatus: syncing=" + syncing);
+        engine.setSyncInProgress(syncing);
+        if (syncing) {
+            textDocumentService.clearOpenDiagnostics();
+        } else {
+            textDocumentService.recheckOpenDocuments();
+        }
+    }
+
     @JsonNotification("kb/updateWorkspace")
     public void updateWorkspace(WorkspaceContext context) {
         if (context == null || context.getWorkspaceId() == null) {
@@ -111,5 +139,19 @@ public class KbKotlinLanguageServer implements LanguageServer, LanguageClientAwa
             engine.removeWorkspace(params.getWorkspaceId());
             textDocumentService.recheckOpenDocuments();
         }
+    }
+
+    @JsonRequest("kb/resolveJarEntry")
+    public CompletableFuture<ResolveJarEntryResult> resolveJarEntry(ResolveJarEntryParams params) {
+        return CompletableFuture.supplyAsync(() -> {
+            if (params == null || params.getUri() == null || params.getUri().isBlank()) {
+                throw new CompletionException(new IllegalArgumentException("uri is required"));
+            }
+            try {
+                return engine.resolveJarEntry(params.getUri());
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        });
     }
 }

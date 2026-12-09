@@ -8,8 +8,10 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiErrorElement;
 import org.jetbrains.kotlin.com.intellij.psi.PsiFile;
 import org.jetbrains.kotlin.com.intellij.psi.PsiRecursiveElementWalkingVisitor;
 import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil;
+import dev.kblang.api.KotlinDslScriptInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionItemKind;
 import org.eclipse.lsp4j.Diagnostic;
@@ -19,6 +21,7 @@ import org.eclipse.lsp4j.FormattingOptions;
 import org.eclipse.lsp4j.Hover;
 import org.eclipse.lsp4j.InsertTextFormat;
 import org.eclipse.lsp4j.Location;
+import org.eclipse.lsp4j.LocationLink;
 import org.eclipse.lsp4j.MarkupContent;
 import org.eclipse.lsp4j.MarkupKind;
 import org.eclipse.lsp4j.ParameterInformation;
@@ -40,6 +43,7 @@ import org.jetbrains.kotlin.analyzer.AnalysisResult;
 import org.jetbrains.kotlin.cli.common.CLIConfigurationKeys;
 import org.jetbrains.kotlin.cli.common.config.ContentRootsKt;
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector;
+import org.jetbrains.kotlin.cli.FrontendConfigurationKeysKt;
 import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles;
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
 import org.jetbrains.kotlin.cli.jvm.compiler.NoScopeRecordCliBindingTrace;
@@ -49,6 +53,7 @@ import org.jetbrains.kotlin.config.CommonConfigurationKeys;
 import org.jetbrains.kotlin.config.CompilerConfiguration;
 import org.jetbrains.kotlin.config.JVMConfigurationKeys;
 import org.jetbrains.kotlin.config.JvmTarget;
+import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar;
 import org.jetbrains.kotlin.descriptors.CallableDescriptor;
 import org.jetbrains.kotlin.descriptors.ClassDescriptor;
 import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
@@ -86,14 +91,20 @@ import org.jetbrains.kotlin.resolve.BindingContext;
 import org.jetbrains.kotlin.resolve.DescriptorToSourceUtils;
 import org.jetbrains.kotlin.resolve.descriptorUtil.DescriptorUtilsKt;
 import org.jetbrains.kotlin.resolve.scopes.MemberScope;
+import org.jetbrains.kotlin.scripting.definitions.ScriptDefinition;
 import org.jetbrains.kotlin.types.KotlinType;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -103,9 +114,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -163,14 +174,77 @@ public class KotlinCompilerEngine {
             Map.entry("annotationProcessor", "org.gradle.api.artifacts.dsl.DependencyHandler")
     );
 
+    private static final Map<String, String> GRADLE_DSL_OWNER_FQNS = Map.ofEntries(
+            Map.entry("allprojects", "org.gradle.api.Project"),
+            Map.entry("subprojects", "org.gradle.api.Project"),
+            Map.entry("repositories", "org.gradle.api.Project"),
+            Map.entry("dependencies", "org.gradle.api.Project"),
+            Map.entry("tasks", "org.gradle.api.Project"),
+            Map.entry("rootProject", "org.gradle.api.Project"),
+            Map.entry("layout", "org.gradle.api.Project"),
+            Map.entry("project", "org.gradle.api.Project"),
+            Map.entry("evaluationDependsOn", "org.gradle.api.Project"),
+            Map.entry("buildDirectory", "org.gradle.api.file.ProjectLayout"),
+            Map.entry("plugins", "org.gradle.plugin.use.PluginDependenciesSpec"),
+            Map.entry("mavenCentral", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
+            Map.entry("google", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
+            Map.entry("gradlePluginPortal", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
+            Map.entry("mavenLocal", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
+            Map.entry("maven", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
+            Map.entry("implementation", "org.gradle.api.artifacts.dsl.DependencyHandler"),
+            Map.entry("api", "org.gradle.api.artifacts.dsl.DependencyHandler"),
+            Map.entry("compileOnly", "org.gradle.api.artifacts.dsl.DependencyHandler"),
+            Map.entry("runtimeOnly", "org.gradle.api.artifacts.dsl.DependencyHandler"),
+            Map.entry("testImplementation", "org.gradle.api.artifacts.dsl.DependencyHandler"),
+            Map.entry("testRuntimeOnly", "org.gradle.api.artifacts.dsl.DependencyHandler"),
+            Map.entry("annotationProcessor", "org.gradle.api.artifacts.dsl.DependencyHandler"),
+            Map.entry("android", "com.android.build.api.dsl.ApplicationExtension"),
+            Map.entry("namespace", "com.android.build.api.dsl.CommonExtension"),
+            Map.entry("compileSdk", "com.android.build.api.dsl.CommonExtension"),
+            Map.entry("ndkVersion", "com.android.build.api.dsl.CommonExtension"),
+            Map.entry("defaultConfig", "com.android.build.api.dsl.ApplicationExtension"),
+            Map.entry("buildTypes", "com.android.build.api.dsl.ApplicationExtension"),
+            Map.entry("signingConfigs", "com.android.build.api.dsl.ApplicationExtension"),
+            Map.entry("buildFeatures", "com.android.build.api.dsl.ApplicationExtension"),
+            Map.entry("compileOptions", "com.android.build.api.dsl.ApplicationExtension"),
+            Map.entry("sourceCompatibility", "com.android.build.api.dsl.CompileOptions"),
+            Map.entry("targetCompatibility", "com.android.build.api.dsl.CompileOptions"),
+            Map.entry("encoding", "com.android.build.api.dsl.CompileOptions"),
+            Map.entry("coreLibraryDesugaringEnabled", "com.android.build.api.dsl.CompileOptions"),
+            Map.entry("applicationId", "com.android.build.api.dsl.ApplicationDefaultConfig"),
+            Map.entry("minSdk", "com.android.build.api.dsl.ApplicationDefaultConfig"),
+            Map.entry("targetSdk", "com.android.build.api.dsl.ApplicationDefaultConfig"),
+            Map.entry("versionCode", "com.android.build.api.dsl.ApplicationDefaultConfig"),
+            Map.entry("versionName", "com.android.build.api.dsl.ApplicationDefaultConfig"),
+            Map.entry("kotlin", "org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension"),
+            Map.entry("compilerOptions", "org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension"),
+            Map.entry("jvmTarget", "org.jetbrains.kotlin.gradle.dsl.JvmTarget"),
+            Map.entry("flutter", "com.flutter.gradle.FlutterExtension"),
+            Map.entry("source", "com.flutter.gradle.FlutterExtension")
+    );
+
     private final Map<String, WorkspaceContext> workspaces = new ConcurrentHashMap<>();
     private final Map<URI, String> openDocuments = new ConcurrentHashMap<>();
     private final KotlinGlobalIndex globalIndex = new KotlinGlobalIndex();
+    private final KotlinJarSourceResolver jarSourceResolver = new KotlinJarSourceResolver();
+    private final GradleKtsScriptManager gradleKtsScriptManager = new GradleKtsScriptManager();
     private final AtomicLong stateRevision = new AtomicLong(1);
+    private volatile boolean syncInProgress = false;
     private final Object compileLock = new Object();
-    private volatile CachedKotlinSnapshot cachedSnapshot;
+    private final Object syntaxEnvironmentLock = new Object();
+    private final Map<URI, CachedKotlinSnapshot> snapshotCache = new ConcurrentHashMap<>();
+    private final Map<String, String> gradleDslOwnerUriCache = new ConcurrentHashMap<>();
+    private final Map<Integer, URLClassLoader> semanticClassLoaders = new ConcurrentHashMap<>();
+    private final Map<String, Optional<PropertyAccessorNames>> propertyAccessorCache =
+            new ConcurrentHashMap<>();
+    private Disposable syntaxEnvironmentDisposable;
+    private KotlinCoreEnvironment syntaxEnvironment;
+    private KtPsiFactory syntaxPsiFactory;
 
     private record CachedKotlinSnapshot(long revision, URI targetUri, Session session) {
+    }
+
+    private record PropertyAccessorNames(String getter, String setter) {
     }
 
     public KotlinGlobalIndex getGlobalIndex() {
@@ -185,21 +259,23 @@ public class KotlinCompilerEngine {
         return analyze(normalizedUri);
     }
 
+    public void setSyncInProgress(boolean syncInProgress) {
+        this.syncInProgress = syncInProgress;
+    }
+
+    public boolean isSyncInProgress() {
+        return syncInProgress;
+    }
+
     public void updateWorkspace(WorkspaceContext context) {
         if (context != null && context.getWorkspaceId() != null) {
+            syncInProgress = false;
             workspaces.put(context.getWorkspaceId(), context);
             stateRevision.incrementAndGet();
-            cachedSnapshot = null;
+            clearSnapshotCache();
+            gradleDslOwnerUriCache.clear();
+            clearSemanticClasspathCaches();
             globalIndex.reindexAsync(workspaces.values());
-            CompletableFuture.runAsync(() -> {
-                Path kts = Path.of(context.getProjectRoot(), "build.gradle.kts");
-                if (Files.isRegularFile(kts)) {
-                    try {
-                        analyze(normalizeUri(kts.toUri()));
-                    } catch (Exception ignored) {
-                    }
-                }
-            });
         }
     }
 
@@ -207,14 +283,21 @@ public class KotlinCompilerEngine {
         if (workspaceId != null) {
             workspaces.remove(workspaceId);
             stateRevision.incrementAndGet();
-            cachedSnapshot = null;
+            clearSnapshotCache();
+            gradleDslOwnerUriCache.clear();
+            clearSemanticClasspathCaches();
             globalIndex.reindexAsync(workspaces.values());
         }
     }
 
     public void openDocument(URI uri, String content) {
-        openDocuments.put(normalizeUri(uri), content);
-        stateRevision.incrementAndGet();
+        URI normalized = normalizeUri(uri);
+        String previous = openDocuments.put(normalized, content);
+        String persisted = readPersistedContent(normalized);
+        if (!Objects.equals(content, persisted)
+                && !Objects.equals(content, previous)) {
+            stateRevision.incrementAndGet();
+        }
     }
 
     public void applyIncrementalChanges(URI uri, List<TextDocumentContentChangeEvent> changes) {
@@ -242,11 +325,83 @@ public class KotlinCompilerEngine {
     }
 
     public void closeDocument(URI uri) {
-        openDocuments.remove(normalizeUri(uri));
-        stateRevision.incrementAndGet();
+        URI normalized = normalizeUri(uri);
+        String previous = openDocuments.remove(normalized);
+        if (previous != null && !previous.equals(readPersistedContent(normalized))) {
+            stateRevision.incrementAndGet();
+        }
+    }
+
+    public List<Diagnostic> diagnoseSyntax(URI fileUri) {
+        URI normalized = normalizeUri(fileUri);
+        String text = readCurrentContent(normalized);
+        if (text == null) {
+            return List.of();
+        }
+        List<Diagnostic> result = new ArrayList<>();
+        try {
+            boolean isGradleKts = GradleKtsScriptManager.isGradleKts(normalized);
+            KtPsiFactory psiFactory;
+            synchronized (syntaxEnvironmentLock) {
+                if (syntaxPsiFactory == null) {
+                    syntaxEnvironmentDisposable = Disposer.newDisposable();
+                    syntaxEnvironment = createEnvironment(
+                            syntaxEnvironmentDisposable, List.of(), List.of(), null, null
+                    );
+                    syntaxPsiFactory = new KtPsiFactory(syntaxEnvironment.getProject(), false);
+                }
+                psiFactory = syntaxPsiFactory;
+            }
+            KtFile parsed = psiFactory.createFile(
+                    Path.of(normalized).getFileName().toString(),
+                    text
+            );
+            parsed.accept(new PsiRecursiveElementWalkingVisitor() {
+                @Override
+                public void visitErrorElement(PsiErrorElement element) {
+                    Range range = offsetRangeToLsp(parsed.getText(), element.getTextRange());
+                    result.add(new Diagnostic(
+                            range,
+                            element.getErrorDescription(),
+                            DiagnosticSeverity.Error,
+                            isGradleKts ? "kotlin-script-syntax" : "kotlin-syntax"
+                    ));
+                    super.visitErrorElement(element);
+                }
+            });
+        } catch (Exception e) {
+            System.err.println("[kb-kotlin-server] syntax diagnose failed: " + e.getMessage());
+        }
+        return result;
+    }
+
+    public boolean hasCachedAnalysis(URI fileUri) {
+        URI normalized = normalizeUri(fileUri);
+        long rev = stateRevision.get();
+        synchronized (compileLock) {
+            CachedKotlinSnapshot exact = snapshotCache.get(normalized);
+            if (exact != null && exact.revision() == rev) {
+                return true;
+            }
+            for (CachedKotlinSnapshot snapshot : snapshotCache.values()) {
+                if (snapshot.revision() == rev
+                        && findTargetFile(snapshot.session(), normalized) != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public void warmAnalysis(URI fileUri) {
+        try (Session ignored = analyze(normalizeUri(fileUri))) {
+        }
     }
 
     public List<Diagnostic> diagnose(URI fileUri) {
+        if (syncInProgress) {
+            return List.of();
+        }
         URI normalized = normalizeUri(fileUri);
         String text = readCurrentContent(normalized);
         if (text == null) {
@@ -271,8 +426,14 @@ public class KotlinCompilerEngine {
                 }
             });
 
-            // 2. For .kt files, also include compiler semantic diagnostics
-            if (!isKts) {
+            // 2. Include compiler semantic diagnostics only when workspace sync is ready and (for .gradle.kts)
+            //    a real Gradle ScriptDefinition template was loaded (not the ScriptTemplateWithArgs fallback).
+            boolean workspaceReady = !syncInProgress && !workspaces.isEmpty();
+            boolean enableSemantic = workspaceReady && (!isKts
+                    || (GradleKtsScriptManager.isGradleKts(normalized)
+                            && target.isScript()
+                            && session.gradleTemplateBacked()));
+            if (enableSemantic) {
                 for (org.jetbrains.kotlin.diagnostics.Diagnostic diag : session.bindingContext().getDiagnostics()) {
                     if (!target.equals(diag.getPsiFile())) {
                         continue;
@@ -296,25 +457,57 @@ public class KotlinCompilerEngine {
     }
 
     public List<Location> goToDefinition(URI fileUri, Position position) {
+        return resolveDefinition(fileUri, position)
+                .map(target -> new Location(target.targetUri(), target.targetSelectionRange()))
+                .map(List::of)
+                .orElseGet(List::of);
+    }
+
+    /**
+     * Returns definition links with an exact source token range and an exact declaration-name
+     * selection range. VS Code uses {@code originSelectionRange} for Ctrl/Cmd hover underlining
+     * and {@code targetSelectionRange} when revealing the declaration.
+     */
+    public List<LocationLink> goToDefinitionLinks(URI fileUri, Position position) {
+        return resolveDefinition(fileUri, position)
+                .map(target -> new LocationLink(
+                        target.targetUri(),
+                        target.targetRange(),
+                        target.targetSelectionRange(),
+                        target.originSelectionRange()
+                ))
+                .map(List::of)
+                .orElseGet(List::of);
+    }
+
+    private Optional<DefinitionTarget> resolveDefinition(URI fileUri, Position position) {
         URI normalized = normalizeUri(fileUri);
         String text = readCurrentContent(normalized);
         if (text == null) {
-            return List.of();
+            return Optional.empty();
         }
         int offset = positionToOffset(text, position);
         if (offset < 0) {
-            return List.of();
+            return Optional.empty();
+        }
+        if (normalized.toString().endsWith(".kts")) {
+            Optional<DefinitionTarget> gradleDsl = resolveGradleDslDefinitionFast(
+                    normalized, text, offset
+            );
+            if (gradleDsl.isPresent()) {
+                return gradleDsl;
+            }
         }
 
         try (Session session = analyze(normalized)) {
             KtFile target = session.targetFile();
             if (target == null) {
-                return List.of();
+                return Optional.empty();
             }
             int targetOffset = positionToOffset(target.getText(),
                     new Position(position.getLine() + session.lineOffset(), position.getCharacter()));
             if (targetOffset < 0) {
-                return List.of();
+                return Optional.empty();
             }
             PsiElement leaf = target.findElementAt(targetOffset);
             KtReferenceExpression ref = PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression.class, false);
@@ -328,28 +521,278 @@ public class KotlinCompilerEngine {
                 descriptor = resolveGradleDslDescriptor(session.moduleDescriptor(), refName);
             }
             if (descriptor == null) {
-                return List.of();
+                return Optional.empty();
             }
+            TextRange originRange = ref != null
+                    ? ref.getTextRange()
+                    : identifierRangeAt(target.getText(), targetOffset);
+            Range lspOriginRange = shiftRange(
+                    offsetRangeToLsp(target.getText(), originRange),
+                    session.lineOffset()
+            );
 
             // Case 1: Workspace source declaration
             PsiElement declPsi = DescriptorToSourceUtils.descriptorToDeclaration(descriptor);
             if (declPsi != null && declPsi.getContainingFile() != null) {
                 PsiFile declFile = declPsi.getContainingFile();
-                String declPath = declFile.getVirtualFile() != null ? declFile.getVirtualFile().getPath() : null;
-                if (declPath != null && Files.isRegularFile(Path.of(declPath))) {
+                Path declPath = session.filePaths().get(declFile);
+                if (declPath == null && declFile.getVirtualFile() != null) {
+                    declPath = Path.of(declFile.getVirtualFile().getPath());
+                }
+                if (declPath != null && Files.isRegularFile(declPath)) {
                     String declText = declFile.getText();
-                    Range r = offsetRangeToLsp(declText, declPsi.getTextRange());
-                    return List.of(new Location(Path.of(declPath).toUri().toString(), r));
+                    int declLineOffset = declPath.toUri().equals(normalized)
+                            ? session.lineOffset()
+                            : 0;
+                    Range fullRange = shiftRange(
+                            offsetRangeToLsp(declText, declPsi.getTextRange()),
+                            declLineOffset
+                    );
+                    Range selectionRange = shiftRange(
+                            offsetRangeToLsp(declText, declarationNameRange(declPsi)),
+                            declLineOffset
+                    );
+                    return Optional.of(new DefinitionTarget(
+                            declPath.toUri().toString(),
+                            fullRange,
+                            selectionRange,
+                            lspOriginRange
+                    ));
                 }
             }
-
             // Case 2: External JAR / Gradle API / Kotlin stdlib -> kb-jar://
-            Optional<Location> jarLoc = resolveExternalDescriptorLocation(descriptor, collectClasspath(findWorkspaceForFile(Path.of(normalized)).orElse(null)));
-            return jarLoc.map(List::of).orElse(List.of());
+            WorkspaceContext workspace = findWorkspaceForFile(Path.of(normalized)).orElse(null);
+            Optional<Location> jarLoc = resolveExternalDescriptorLocation(
+                    descriptor, collectClasspath(workspace, normalized)
+            );
+            return jarLoc.map(location -> new DefinitionTarget(
+                    location.getUri(),
+                    location.getRange(),
+                    location.getRange(),
+                    lspOriginRange
+            ));
         } catch (Exception e) {
             System.err.println("[kb-kotlin-server] goToDefinition failed: " + e.getMessage());
-            return List.of();
+            e.printStackTrace(System.err);
+            return Optional.empty();
         }
+    }
+
+    private static TextRange declarationNameRange(PsiElement declaration) {
+        if (declaration instanceof KtNamedDeclaration named && named.getNameIdentifier() != null) {
+            return named.getNameIdentifier().getTextRange();
+        }
+        KtClassOrObject owner = PsiTreeUtil.getParentOfType(declaration, KtClassOrObject.class, false);
+        if (owner != null && owner.getNameIdentifier() != null) {
+            return owner.getNameIdentifier().getTextRange();
+        }
+        return declaration.getTextRange();
+    }
+
+    private static TextRange identifierRangeAt(String text, int offset) {
+        int start = Math.max(0, Math.min(offset, text.length()));
+        int end = start;
+        while (start > 0 && Character.isJavaIdentifierPart(text.charAt(start - 1))) {
+            start--;
+        }
+        while (end < text.length() && Character.isJavaIdentifierPart(text.charAt(end))) {
+            end++;
+        }
+        return start < end ? new TextRange(start, end) : new TextRange(offset, offset);
+    }
+
+    private Optional<DefinitionTarget> resolveGradleDslDefinitionFast(
+            URI normalized,
+            String text,
+            int offset
+    ) {
+        TextRange symbolRange = identifierRangeAt(text, offset);
+        if (symbolRange.getLength() <= 0) {
+            return Optional.empty();
+        }
+        String symbolName = text.substring(symbolRange.getStartOffset(), symbolRange.getEndOffset());
+        String ownerFqn = GRADLE_DSL_OWNER_FQNS.get(symbolName);
+        if (ownerFqn == null) {
+            return Optional.empty();
+        }
+        WorkspaceContext workspace = findWorkspaceForFile(Path.of(normalized)).orElse(null);
+        String ownerUri = findGradleDslOwnerUri(
+                workspace, normalized, ownerFqn
+        ).orElse(null);
+        if (ownerUri == null) {
+            return Optional.empty();
+        }
+        String targetUri = KotlinJarSourceResolver.toKotlinJarUri(ownerUri);
+        List<File> classpath = collectClasspath(workspace, normalized);
+        boolean write = isAssignmentLeft(text, symbolRange);
+        Optional<PropertyAccessorNames> accessors = resolvePropertyAccessors(
+                classpath, ownerFqn, symbolName
+        );
+        String targetSymbol = accessors
+                .map(names -> write && names.setter() != null
+                        ? names.setter()
+                        : names.getter() != null ? names.getter() : symbolName)
+                .orElse(symbolName);
+        Range targetRange = jarSourceResolver.locateSymbol(targetUri, targetSymbol, false);
+        if (targetRange.getStart().getLine() == 0
+                && targetRange.getEnd().getCharacter() == 0) {
+            String classSimpleName = ownerFqn.substring(ownerFqn.lastIndexOf('.') + 1);
+            targetRange = jarSourceResolver.locateSymbol(targetUri, classSimpleName, false);
+        }
+        return Optional.of(new DefinitionTarget(
+                targetUri,
+                targetRange,
+                targetRange,
+                offsetRangeToLsp(text, symbolRange)
+        ));
+    }
+
+    private Optional<String> findGradleDslOwnerUri(
+            WorkspaceContext workspace,
+            URI targetUri,
+            String ownerFqn
+    ) {
+        String workspaceId = workspace != null ? workspace.getWorkspaceId() : "";
+        String cacheKey = workspaceId + "|" + ownerFqn;
+        String cached = gradleDslOwnerUriCache.get(cacheKey);
+        if (cached != null) {
+            return Optional.of(cached);
+        }
+        String internalPath = ownerFqn.replace('.', '/') + ".class";
+        for (File classpathEntry : collectClasspath(workspace, targetUri)) {
+            if (classpathEntry.isFile() && classpathEntry.getName().endsWith(".jar")) {
+                try (java.util.jar.JarFile jar = new java.util.jar.JarFile(classpathEntry)) {
+                    if (jar.getJarEntry(internalPath) != null) {
+                        String uri = "kb-jar://"
+                                + classpathEntry.toPath().toAbsolutePath().normalize()
+                                + "!/" + internalPath;
+                        gradleDslOwnerUriCache.put(cacheKey, uri);
+                        return Optional.of(uri);
+                    }
+                } catch (IOException ignored) {
+                }
+            } else if (classpathEntry.isDirectory()) {
+                Path classFile = classpathEntry.toPath().resolve(internalPath);
+                if (Files.isRegularFile(classFile)) {
+                    String uri = classFile.toUri().toString();
+                    gradleDslOwnerUriCache.put(cacheKey, uri);
+                    return Optional.of(uri);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private Optional<PropertyAccessorNames> resolvePropertyAccessors(
+            List<File> classpath,
+            String ownerFqn,
+            String propertyName
+    ) {
+        int classpathKey = classpath.stream()
+                .map(file -> file.toPath().toAbsolutePath().normalize().toString())
+                .toList()
+                .hashCode();
+        String cacheKey = classpathKey + "|" + ownerFqn + "|" + propertyName;
+        Optional<PropertyAccessorNames> cached = propertyAccessorCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
+        Optional<PropertyAccessorNames> resolved = Optional.empty();
+        try {
+            URLClassLoader loader = semanticClassLoaders.computeIfAbsent(classpathKey, key -> {
+                URL[] urls = classpath.stream()
+                        .map(file -> {
+                            try {
+                                return file.toPath().toAbsolutePath().normalize().toUri().toURL();
+                            } catch (IOException e) {
+                                throw new IllegalArgumentException(e);
+                            }
+                        })
+                        .toArray(URL[]::new);
+                return new URLClassLoader(urls, ClassLoader.getPlatformClassLoader());
+            });
+            Class<?> owner = Class.forName(ownerFqn, false, loader);
+            String getter = null;
+            String setter = null;
+            for (Method method : owner.getMethods()) {
+                if (Modifier.isStatic(method.getModifiers())) {
+                    continue;
+                }
+                String candidate = propertyNameForMethod(method);
+                if (!propertyName.equals(candidate)) {
+                    continue;
+                }
+                if (method.getParameterCount() == 0
+                        && method.getReturnType() != Void.TYPE) {
+                    getter = method.getName();
+                } else if (method.getParameterCount() == 1
+                        && method.getName().startsWith("set")) {
+                    setter = method.getName();
+                }
+            }
+            if (getter != null || setter != null) {
+                resolved = Optional.of(new PropertyAccessorNames(getter, setter));
+            }
+        } catch (LinkageError | ClassNotFoundException | IllegalArgumentException ignored) {
+        }
+        propertyAccessorCache.put(cacheKey, resolved);
+        return resolved;
+    }
+
+    private static String propertyNameForMethod(Method method) {
+        String name = method.getName();
+        if (method.getParameterCount() == 0 && name.startsWith("get") && name.length() > 3) {
+            return decapitalizeProperty(name.substring(3));
+        }
+        if (method.getParameterCount() == 0 && name.startsWith("is") && name.length() > 2) {
+            Class<?> type = method.getReturnType();
+            if (type == boolean.class || type == Boolean.class) {
+                return decapitalizeProperty(name.substring(2));
+            }
+        }
+        if (method.getParameterCount() == 1 && name.startsWith("set") && name.length() > 3) {
+            return decapitalizeProperty(name.substring(3));
+        }
+        return null;
+    }
+
+    private static String decapitalizeProperty(String value) {
+        if (value.length() > 1
+                && Character.isUpperCase(value.charAt(0))
+                && Character.isUpperCase(value.charAt(1))) {
+            return value;
+        }
+        return Character.toLowerCase(value.charAt(0)) + value.substring(1);
+    }
+
+    private static boolean isAssignmentLeft(String text, TextRange symbolRange) {
+        int offset = symbolRange.getEndOffset();
+        while (offset < text.length() && Character.isWhitespace(text.charAt(offset))) {
+            offset++;
+        }
+        return offset < text.length()
+                && text.charAt(offset) == '='
+                && (offset + 1 >= text.length() || text.charAt(offset + 1) != '=');
+    }
+
+    private void clearSemanticClasspathCaches() {
+        for (URLClassLoader loader : semanticClassLoaders.values()) {
+            try {
+                loader.close();
+            } catch (IOException ignored) {
+            }
+        }
+        semanticClassLoaders.clear();
+        propertyAccessorCache.clear();
+    }
+
+    private record DefinitionTarget(
+            String targetUri,
+            Range targetRange,
+            Range targetSelectionRange,
+            Range originSelectionRange
+    ) {
     }
 
     public Hover hover(URI fileUri, Position position) {
@@ -486,7 +929,9 @@ public class KotlinCompilerEngine {
 
             // Gradle KTS implicit receiver members from real gradle-api JAR
             if (normalized.toString().endsWith(".gradle.kts")) {
-                List<String> receivers = isSettingsKts(normalized)
+                boolean isSettings = normalized.getPath() != null
+                        && normalized.getPath().endsWith("settings.gradle.kts");
+                List<String> receivers = isSettings
                         ? List.of("org.gradle.api.initialization.Settings", "org.gradle.api.initialization.ProjectDescriptor")
                         : List.of("org.gradle.api.Project",
                                 "org.gradle.api.artifacts.dsl.DependencyHandler",
@@ -598,7 +1043,7 @@ public class KotlinCompilerEngine {
         }
         Disposable disposable = Disposer.newDisposable();
         try {
-            KotlinCoreEnvironment env = createEnvironment(disposable, List.of(), List.of());
+            KotlinCoreEnvironment env = createEnvironment(disposable, List.of(), List.of(), null, null);
             KtFile ktFile = new KtPsiFactory(env.getProject(), false)
                     .createFile(Path.of(normalized).getFileName().toString(), text);
             List<Either<SymbolInformation, DocumentSymbol>> result = new ArrayList<>();
@@ -651,8 +1096,7 @@ public class KotlinCompilerEngine {
                     } else if (element instanceof KtClassOrObject co && co.getNameIdentifier() != null) {
                         boolean isIface = co instanceof KtClass kc && kc.isInterface();
                         addTokShifted(tokens, wrappedText, lineOffset, co.getNameIdentifier().getTextRange(), isIface ? 2 : 1, 1);
-                    } else if (element instanceof KtNamedFunction fn && fn.getNameIdentifier() != null
-                            && !"__kb_kts_entry__".equals(fn.getName()) && !"plugins".equals(fn.getName())) {
+                    } else if (element instanceof KtNamedFunction fn && fn.getNameIdentifier() != null) {
                         addTokShifted(tokens, wrappedText, lineOffset, fn.getNameIdentifier().getTextRange(), 4, 1);
                     } else if (element instanceof KtProperty prop && prop.getNameIdentifier() != null) {
                         addTokShifted(tokens, wrappedText, lineOffset, prop.getNameIdentifier().getTextRange(), 5, prop.isVar() ? 1 : 3);
@@ -754,9 +1198,7 @@ public class KotlinCompilerEngine {
             List<Location> locs = new ArrayList<>();
             for (KtFile file : session.ktFiles()) {
                 String fText = file.getText();
-                String fUri = file.getVirtualFile() != null
-                        ? Path.of(file.getVirtualFile().getPath()).toUri().toString()
-                        : normalized.toString();
+                String fUri = uriForPsiFile(session, file, normalized);
                 file.accept(new PsiRecursiveElementWalkingVisitor() {
                     @Override
                     public void visitElement(PsiElement element) {
@@ -802,9 +1244,7 @@ public class KotlinCompilerEngine {
             List<Location> locs = new ArrayList<>();
             for (KtFile file : session.ktFiles()) {
                 String fText = file.getText();
-                String fUri = file.getVirtualFile() != null
-                        ? Path.of(file.getVirtualFile().getPath()).toUri().toString()
-                        : normalized.toString();
+                String fUri = uriForPsiFile(session, file, normalized);
                 file.accept(new PsiRecursiveElementWalkingVisitor() {
                     @Override
                     public void visitElement(PsiElement element) {
@@ -901,107 +1341,122 @@ public class KotlinCompilerEngine {
 
     // --- Internals ---
 
-    private static final String SETTINGS_KTS_HEADER = """
-            @file:Suppress("UNUSED_PARAMETER", "UNUSED_VARIABLE")
-            import org.gradle.api.*
-            import org.gradle.api.initialization.*
-            import org.gradle.api.initialization.resolve.*
-            import org.gradle.kotlin.dsl.*
-            import org.gradle.plugin.management.*
-            private fun org.gradle.api.initialization.Settings.__kb_kts_entry__() {
-            """;
-    private static final int SETTINGS_KTS_HEADER_LINES = 7;
-
-    private static final String PROJECT_KTS_HEADER = """
-            @file:Suppress("UNUSED_PARAMETER", "UNUSED_VARIABLE")
-            import org.gradle.api.*
-            import org.gradle.api.artifacts.dsl.*
-            import org.gradle.api.plugins.*
-            import org.gradle.api.tasks.*
-            import org.gradle.api.tasks.compile.*
-            import org.gradle.jvm.toolchain.*
-            import org.gradle.kotlin.dsl.*
-            import org.gradle.plugin.use.*
-            private fun org.gradle.api.Project.plugins(block: org.gradle.plugin.use.PluginDependenciesSpec.() -> Unit) {}
-            private fun org.gradle.api.Project.__kb_kts_entry__() {
-            """;
-    private static final int PROJECT_KTS_HEADER_LINES = 11;
-
-    private static boolean isSettingsKts(URI uri) {
-        return uri != null && uri.getPath() != null && uri.getPath().endsWith("settings.gradle.kts");
-    }
-
-    private record WrappedKts(String text, int headerLines) {
-    }
-
-    private static WrappedKts wrapKtsContent(URI uri, String raw) {
-        String baseHeader = isSettingsKts(uri) ? SETTINGS_KTS_HEADER : PROJECT_KTS_HEADER;
-        int baseLines = isSettingsKts(uri) ? SETTINGS_KTS_HEADER_LINES : PROJECT_KTS_HEADER_LINES;
-
-        String[] lines = raw.replace("\r\n", "\n").split("\n", -1);
-        StringBuilder hoistedImports = new StringBuilder();
-        StringBuilder body = new StringBuilder();
-        int hoistedCount = 0;
-        for (int i = 0; i < lines.length; i++) {
-            String trimmed = lines[i].strip();
-            if (trimmed.startsWith("import ")) {
-                hoistedImports.append(trimmed).append("\n");
-                hoistedCount++;
-                body.append("// hoisted\n");
-            } else {
-                body.append(lines[i]);
-                if (i < lines.length - 1) {
-                    body.append("\n");
-                }
-            }
-        }
-        // Insert hoisted imports right before the `private fun ... __kb_kts_entry__()` line
-        int entryIdx = baseHeader.lastIndexOf("private fun ");
-        String fullHeader = baseHeader.substring(0, entryIdx)
-                + hoistedImports
-                + baseHeader.substring(entryIdx);
-        return new WrappedKts(fullHeader + body + "\n}\n", baseLines + hoistedCount);
-    }
-
     private Session analyze(URI targetUri) {
         long rev = stateRevision.get();
-        CachedKotlinSnapshot snap = this.cachedSnapshot;
-        if (snap != null && snap.revision() == rev && snap.targetUri().equals(targetUri)) {
+        CachedKotlinSnapshot snap = snapshotCache.get(targetUri);
+        if (snap != null && snap.revision() == rev) {
             return snap.session();
         }
         synchronized (compileLock) {
             rev = stateRevision.get();
-            snap = this.cachedSnapshot;
-            if (snap != null && snap.revision() == rev && snap.targetUri().equals(targetUri)) {
+            snap = snapshotCache.get(targetUri);
+            if (snap != null && snap.revision() == rev) {
                 return snap.session();
             }
+            Session reusable = findReusableSession(targetUri, rev);
+            if (reusable != null) {
+                return reusable;
+            }
             Session fresh = analyzeFresh(targetUri);
-            CachedKotlinSnapshot prev = this.cachedSnapshot;
-            this.cachedSnapshot = new CachedKotlinSnapshot(rev, targetUri, fresh);
+            CachedKotlinSnapshot prev = snapshotCache.put(
+                    targetUri, new CachedKotlinSnapshot(rev, targetUri, fresh)
+            );
             if (prev != null) {
                 Disposer.dispose(prev.session().disposable());
             }
+            if (snapshotCache.size() > 8) {
+                for (Map.Entry<URI, CachedKotlinSnapshot> entry : snapshotCache.entrySet()) {
+                    if (!entry.getKey().equals(targetUri)
+                            && snapshotCache.remove(entry.getKey(), entry.getValue())) {
+                        Disposer.dispose(entry.getValue().session().disposable());
+                        break;
+                    }
+                }
+            }
             return fresh;
         }
+    }
+
+    private void clearSnapshotCache() {
+        synchronized (compileLock) {
+            for (CachedKotlinSnapshot snapshot : snapshotCache.values()) {
+                Disposer.dispose(snapshot.session().disposable());
+            }
+            snapshotCache.clear();
+        }
+    }
+
+    private Session findReusableSession(URI targetUri, long revision) {
+        for (CachedKotlinSnapshot snapshot : snapshotCache.values()) {
+            if (snapshot.revision() != revision) {
+                continue;
+            }
+            KtFile target = findTargetFile(snapshot.session(), targetUri);
+            if (target == null) {
+                continue;
+            }
+            return new Session(
+                    snapshot.session().disposable(),
+                    snapshot.session().bindingContext(),
+                    snapshot.session().moduleDescriptor(),
+                    snapshot.session().ktFiles(),
+                    target,
+                    0,
+                    snapshot.session().filePaths(),
+                    snapshot.session().gradleTemplateBacked()
+            );
+        }
+        return null;
+    }
+
+    private static KtFile findTargetFile(Session session, URI targetUri) {
+        if (targetUri.toString().endsWith(".kts")) {
+            return null;
+        }
+        for (Map.Entry<PsiFile, Path> entry : session.filePaths().entrySet()) {
+            if (entry.getValue().toUri().normalize().equals(targetUri)
+                    && entry.getKey() instanceof KtFile ktFile) {
+                return ktFile;
+            }
+        }
+        return null;
     }
 
     private Session analyzeFresh(URI targetUri) {
         Disposable disposable = Disposer.newDisposable();
         WorkspaceContext ws = findWorkspaceForFile(Path.of(targetUri)).orElse(null);
 
-        List<File> classpath = collectClasspath(ws);
-        List<Path> sourceFiles = collectSourceFiles(ws, targetUri);
+        boolean isGradleKts = GradleKtsScriptManager.isGradleKts(targetUri);
+        KotlinDslScriptInfo scriptInfo = isGradleKts
+                ? GradleKtsScriptManager.findScriptInfo(ws, targetUri)
+                : null;
+        List<File> classpath = collectClasspath(ws, targetUri);
+        GradleKtsScriptManager.ResolvedScriptDef resolvedScript = isGradleKts
+                ? gradleKtsScriptManager.resolveDefinition(
+                        targetUri,
+                        classpath,
+                        scriptInfo != null ? scriptInfo.getImplicitImports() : List.of()
+                )
+                : null;
+        ScriptDefinition scriptDef = resolvedScript != null ? resolvedScript.definition() : null;
+        boolean gradleTemplateBacked = resolvedScript != null && resolvedScript.gradleBacked();
+
+        List<Path> sourceFiles = isGradleKts
+                ? List.of(Path.of(targetUri).toAbsolutePath().normalize())
+                : collectSourceFiles(ws, targetUri);
 
         KotlinCoreEnvironment env = createEnvironment(
                 disposable,
                 classpath,
-                sourceFiles.stream().map(Path::toString).toList()
+                sourceFiles.stream().map(Path::toString).toList(),
+                ws != null ? ws.getTargetJavaVersion() : null,
+                scriptDef
         );
 
         KtPsiFactory psiFactory = new KtPsiFactory(env.getProject(), false);
         List<KtFile> ktFiles = new ArrayList<>();
+        Map<PsiFile, Path> filePaths = new LinkedHashMap<>();
         KtFile targetKtFile = null;
-        int targetLineOffset = 0;
 
         for (Path p : sourceFiles) {
             URI u = normalizeUri(p.toUri());
@@ -1010,35 +1465,25 @@ public class KotlinCompilerEngine {
                 continue;
             }
             boolean isTarget = u.equals(targetUri);
-            KtFile f;
-            if (p.toString().endsWith(".kts")) {
-                WrappedKts wrapped = wrapKtsContent(u, content);
-                f = psiFactory.createFile(p.getFileName().toString().replace(".kts", ".kt"), wrapped.text());
-                if (isTarget) {
-                    targetLineOffset = wrapped.headerLines();
-                }
-            } else {
-                f = psiFactory.createFile(p.getFileName().toString(), content);
-            }
+            KtFile f = isGradleKts
+                    ? psiFactory.createPhysicalFile(p.getFileName().toString(), content)
+                    : psiFactory.createFile(p.getFileName().toString(), content);
             if (isTarget) {
                 targetKtFile = f;
             }
             ktFiles.add(f);
+            filePaths.put(f, p);
         }
 
         if (targetKtFile == null) {
             String content = readCurrentContent(targetUri);
             if (content != null) {
-                if (targetUri.toString().endsWith(".kts")) {
-                    WrappedKts wrapped = wrapKtsContent(targetUri, content);
-                    targetKtFile = psiFactory.createFile(
-                            Path.of(targetUri).getFileName().toString().replace(".kts", ".kt"),
-                            wrapped.text());
-                    targetLineOffset = wrapped.headerLines();
-                } else {
-                    targetKtFile = psiFactory.createFile(Path.of(targetUri).getFileName().toString(), content);
-                }
+                Path targetPath = Path.of(targetUri).toAbsolutePath().normalize();
+                targetKtFile = isGradleKts
+                        ? psiFactory.createPhysicalFile(targetPath.getFileName().toString(), content)
+                        : psiFactory.createFile(targetPath.getFileName().toString(), content);
                 ktFiles.add(targetKtFile);
+                filePaths.put(targetKtFile, targetPath);
             }
         }
 
@@ -1051,19 +1496,38 @@ public class KotlinCompilerEngine {
         );
 
         return new Session(disposable, result.getBindingContext(), result.getModuleDescriptor(),
-                ktFiles, targetKtFile, targetLineOffset);
+                ktFiles, targetKtFile, 0, filePaths, gradleTemplateBacked);
+    }
+
+    private static String uriForPsiFile(Session session, PsiFile file, URI fallbackUri) {
+        Path path = session.filePaths().get(file);
+        if (path == null && file.getVirtualFile() != null) {
+            path = Path.of(file.getVirtualFile().getPath());
+        }
+        return path != null ? path.toUri().toString() : fallbackUri.toString();
     }
 
     private static KotlinCoreEnvironment createEnvironment(
             Disposable disposable,
             List<File> classpath,
-            List<String> sourceRoots
+            List<String> sourceRoots,
+            String targetJavaVersion,
+            ScriptDefinition scriptDef
     ) {
         CompilerConfiguration config = new CompilerConfiguration();
         config.put(CommonConfigurationKeys.MESSAGE_COLLECTOR_KEY, MessageCollector.Companion.getNONE());
         config.put(CLIConfigurationKeys.MESSAGE_COLLECTOR_KEY, MessageCollector.Companion.getNONE());
+        FrontendConfigurationKeysKt.setExtensionsStorage(
+                config, new CompilerPluginRegistrar.ExtensionStorage()
+        );
         config.put(CommonConfigurationKeys.MODULE_NAME, "kb-kotlin-module");
-        config.put(JVMConfigurationKeys.JVM_TARGET, JvmTarget.JVM_21);
+        JvmTarget jvmTarget = targetJavaVersion != null && !targetJavaVersion.isBlank()
+                ? JvmTarget.fromString(targetJavaVersion)
+                : JvmTarget.JVM_17;
+        config.put(
+                JVMConfigurationKeys.JVM_TARGET,
+                jvmTarget != null ? jvmTarget : JvmTarget.JVM_17
+        );
         config.put(JVMConfigurationKeys.JDK_HOME, new File(System.getProperty("java.home")));
         if (!classpath.isEmpty()) {
             JvmContentRootsKt.addJvmClasspathRoots(config, classpath);
@@ -1071,7 +1535,12 @@ public class KotlinCompilerEngine {
         if (!sourceRoots.isEmpty()) {
             ContentRootsKt.addKotlinSourceRoots(config, sourceRoots);
         }
-        return KotlinCoreEnvironment.createForProduction(disposable, config, EnvironmentConfigFiles.JVM_CONFIG_FILES);
+        GradleKtsScriptManager.configureEnvironment(config, scriptDef);
+        KotlinCoreEnvironment env = KotlinCoreEnvironment.createForProduction(
+                disposable, config, EnvironmentConfigFiles.JVM_CONFIG_FILES
+        );
+        GradleKtsScriptManager.registerProjectExtensions(env, scriptDef);
+        return env;
     }
 
     private DeclarationDescriptor resolveGradleDslDescriptor(ModuleDescriptor module, String name) {
@@ -1106,7 +1575,7 @@ public class KotlinCompilerEngine {
         return null;
     }
 
-    private static Optional<Location> resolveExternalDescriptorLocation(
+    private Optional<Location> resolveExternalDescriptorLocation(
             DeclarationDescriptor descriptor,
             List<File> classpath
     ) {
@@ -1125,7 +1594,7 @@ public class KotlinCompilerEngine {
                 String jarPart = location.substring(0, bang);
                 String entryPart = location.substring(bang + 2);
                 String kbUri = "kb-jar://" + jarPart + "!/" + entryPart;
-                return Optional.of(new Location(kbUri, new Range(new Position(0, 0), new Position(0, 0))));
+                return Optional.of(resolveExternalLocation(descriptor, kbUri));
             }
         }
         FqName fqName = DescriptorUtilsKt.getFqNameSafe(cd);
@@ -1135,18 +1604,36 @@ public class KotlinCompilerEngine {
                 try (java.util.jar.JarFile jar = new java.util.jar.JarFile(cpFile)) {
                     if (jar.getJarEntry(internalPath) != null) {
                         String kbUri = "kb-jar://" + cpFile.toPath().toAbsolutePath().normalize() + "!/" + internalPath;
-                        return Optional.of(new Location(kbUri, new Range(new Position(0, 0), new Position(0, 0))));
+                        return Optional.of(resolveExternalLocation(descriptor, kbUri));
                     }
                 } catch (IOException ignored) {
                 }
             }
         }
         if (fqName.asString().startsWith("java.") || fqName.asString().startsWith("javax.")) {
-            return Optional.of(new Location(
-                    "kb-jar://jrt/java.base/" + internalPath,
-                    new Range(new Position(0, 0), new Position(0, 0))));
+            return Optional.of(resolveExternalLocation(
+                    descriptor, "kb-jar://jrt/java.base/" + internalPath
+            ));
         }
         return Optional.empty();
+    }
+
+    private Location resolveExternalLocation(
+            DeclarationDescriptor descriptor,
+            String rawUri
+    ) {
+        String uri = KotlinJarSourceResolver.toKotlinJarUri(rawUri);
+        boolean constructor = descriptor instanceof org.jetbrains.kotlin.descriptors.ConstructorDescriptor
+                || "<init>".equals(descriptor.getName().asString());
+        String symbolName = constructor && descriptor.getContainingDeclaration() != null
+                ? descriptor.getContainingDeclaration().getName().asString()
+                : descriptor.getName().asString();
+        Range range = jarSourceResolver.locateSymbol(uri, symbolName, constructor);
+        return new Location(uri, range);
+    }
+
+    ResolveJarEntryResult resolveJarEntry(String uri) throws IOException {
+        return jarSourceResolver.resolve(uri);
     }
 
     private static void addMemberScopeCompletions(
@@ -1228,29 +1715,115 @@ public class KotlinCompilerEngine {
         WorkspaceContext best = null;
         int bestLen = -1;
         for (WorkspaceContext ctx : workspaces.values()) {
-            if (ctx.getProjectRoot() == null) continue;
-            Path root = Path.of(ctx.getProjectRoot()).toAbsolutePath().normalize();
-            if (normalized.startsWith(root) && root.toString().length() > bestLen) {
-                best = ctx;
-                bestLen = root.toString().length();
+            List<String> roots = new ArrayList<>();
+            if (ctx.getProjectRoot() != null) {
+                roots.add(ctx.getProjectRoot());
+            }
+            for (ModuleInfo module : ctx.getModules()) {
+                if (module.getRootDir() != null) {
+                    roots.add(module.getRootDir());
+                }
+            }
+            for (String rawRoot : roots) {
+                Path root = Path.of(rawRoot).toAbsolutePath().normalize();
+                if (normalized.startsWith(root) && root.toString().length() > bestLen) {
+                    best = ctx;
+                    bestLen = root.toString().length();
+                }
             }
         }
         return Optional.ofNullable(best);
     }
 
-    private List<File> collectClasspath(WorkspaceContext ws) {
+    private Optional<ModuleInfo> findModuleForFile(WorkspaceContext ws, Path file) {
+        if (ws == null || file == null) {
+            return Optional.empty();
+        }
+        Path normalized = file.toAbsolutePath().normalize();
+        ModuleInfo best = null;
+        int bestLen = -1;
+        for (ModuleInfo module : ws.getModules()) {
+            List<String> roots = new ArrayList<>();
+            roots.addAll(module.getSourceRoots());
+            roots.addAll(module.getGeneratedSourceRoots());
+            roots.addAll(module.getTestSourceRoots());
+            roots.addAll(module.getTestGeneratedSourceRoots());
+            for (String rawRoot : roots) {
+                Path root = Path.of(rawRoot).toAbsolutePath().normalize();
+                if (normalized.startsWith(root) && root.toString().length() > bestLen) {
+                    best = module;
+                    bestLen = root.toString().length();
+                }
+            }
+            if (module.getRootDir() != null) {
+                Path root = Path.of(module.getRootDir()).toAbsolutePath().normalize();
+                if (normalized.startsWith(root) && root.toString().length() > bestLen) {
+                    best = module;
+                    bestLen = root.toString().length();
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    private boolean isTestFile(ModuleInfo module, Path file) {
+        if (module == null || file == null) {
+            return false;
+        }
+        Path normalized = file.toAbsolutePath().normalize();
+        for (String root : module.getTestSourceRoots()) {
+            if (normalized.startsWith(Path.of(root).toAbsolutePath().normalize())) {
+                return true;
+            }
+        }
+        for (String root : module.getTestGeneratedSourceRoots()) {
+            if (normalized.startsWith(Path.of(root).toAbsolutePath().normalize())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<File> collectClasspath(WorkspaceContext ws, URI targetUri) {
         Set<File> files = new LinkedHashSet<>();
         if (ws != null) {
-            if (ws.getScriptClasspath() != null) {
-                for (String s : ws.getScriptClasspath()) {
+            boolean scriptDocument = targetUri != null
+                    && targetUri.toString().endsWith(".kts");
+            if (scriptDocument) {
+                KotlinDslScriptInfo scriptInfo = GradleKtsScriptManager.findScriptInfo(ws, targetUri);
+                if (scriptInfo != null && !scriptInfo.getClassPath().isEmpty()) {
+                    for (String s : scriptInfo.getClassPath()) {
+                        File f = new File(s);
+                        if (f.exists()) files.add(f);
+                    }
+                    return new ArrayList<>(files);
+                }
+                if (ws.getScriptClasspath() != null) {
+                    for (String s : ws.getScriptClasspath()) {
+                        File f = new File(s);
+                        if (f.exists()) files.add(f);
+                    }
+                }
+            }
+            ModuleInfo module = findModuleForFile(ws, Path.of(targetUri)).orElse(null);
+            if (module != null) {
+                for (String s : module.getClasspath()) {
                     File f = new File(s);
                     if (f.exists()) files.add(f);
                 }
-            }
-            for (ModuleInfo m : ws.getModules()) {
-                for (String s : m.getClasspath()) {
+                for (String s : module.getClassesDirs()) {
                     File f = new File(s);
                     if (f.exists()) files.add(f);
+                }
+                if (isTestFile(module, Path.of(targetUri))) {
+                    for (String s : module.getTestClasspath()) {
+                        File f = new File(s);
+                        if (f.exists()) files.add(f);
+                    }
+                    for (String s : module.getTestClassesDirs()) {
+                        File f = new File(s);
+                        if (f.exists()) files.add(f);
+                    }
                 }
             }
         }
@@ -1260,22 +1833,71 @@ public class KotlinCompilerEngine {
     private List<Path> collectSourceFiles(WorkspaceContext ws, URI targetUri) {
         Set<Path> paths = new LinkedHashSet<>();
         if (ws != null) {
-            for (ModuleInfo m : ws.getModules()) {
-                for (String rootStr : m.getSourceRoots()) {
-                    Path root = Path.of(rootStr);
-                    if (Files.isDirectory(root)) {
-                        try (Stream<Path> s = Files.walk(root)) {
-                            s.filter(Files::isRegularFile)
-                                    .filter(p -> p.toString().endsWith(".kt"))
-                                    .forEach(p -> paths.add(p.toAbsolutePath().normalize()));
-                        } catch (IOException ignored) {
-                        }
-                    }
+            ModuleInfo module = findModuleForFile(ws, Path.of(targetUri)).orElse(null);
+            if (module != null) {
+                addKotlinSourceFiles(module, isTestFile(module, Path.of(targetUri)), paths);
+                for (ModuleInfo dependency : projectDependencies(ws, module)) {
+                    addKotlinSourceFiles(dependency, false, paths);
                 }
             }
         }
         paths.add(Path.of(targetUri).toAbsolutePath().normalize());
         return new ArrayList<>(paths);
+    }
+
+    private void addKotlinSourceFiles(
+            ModuleInfo module,
+            boolean test,
+            Set<Path> paths
+    ) {
+        List<String> roots = new ArrayList<>(module.getSourceRoots());
+        roots.addAll(module.getGeneratedSourceRoots());
+        if (test) {
+            roots.addAll(module.getTestSourceRoots());
+            roots.addAll(module.getTestGeneratedSourceRoots());
+        }
+        for (String rootStr : roots) {
+            Path root = Path.of(rootStr);
+            if (!Files.isDirectory(root)) {
+                continue;
+            }
+            try (Stream<Path> stream = Files.walk(root)) {
+                stream.filter(Files::isRegularFile)
+                        .filter(path -> path.toString().endsWith(".kt"))
+                        .forEach(path -> paths.add(path.toAbsolutePath().normalize()));
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private List<ModuleInfo> projectDependencies(WorkspaceContext ws, ModuleInfo module) {
+        if (ws == null || module == null) {
+            return List.of();
+        }
+        Map<String, ModuleInfo> byName = new LinkedHashMap<>();
+        for (ModuleInfo candidate : ws.getModules()) {
+            byName.put(candidate.getName(), candidate);
+        }
+        List<ModuleInfo> result = new ArrayList<>();
+        Set<String> visited = new LinkedHashSet<>();
+        ArrayDeque<ModuleInfo> queue = new ArrayDeque<>();
+        queue.add(module);
+        visited.add(module.getName());
+        while (!queue.isEmpty()) {
+            ModuleInfo current = queue.removeFirst();
+            for (var dependency : current.getDependencies()) {
+                if (!"project".equals(dependency.getGroupId())) {
+                    continue;
+                }
+                ModuleInfo target = byName.get(dependency.getArtifactId());
+                if (target == null || !visited.add(target.getName())) {
+                    continue;
+                }
+                result.add(target);
+                queue.addLast(target);
+            }
+        }
+        return result;
     }
 
     private String readCurrentContent(URI normalized) {
@@ -1288,6 +1910,30 @@ public class KotlinCompilerEngine {
         } catch (IOException e) {
             return null;
         }
+    }
+
+    private static String readPersistedContent(URI normalized) {
+        try {
+            return Files.readString(Path.of(normalized), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static Range shiftRange(Range range, int lineOffset) {
+        if (lineOffset <= 0 || range == null) {
+            return range;
+        }
+        return new Range(
+                new Position(
+                        Math.max(0, range.getStart().getLine() - lineOffset),
+                        range.getStart().getCharacter()
+                ),
+                new Position(
+                        Math.max(0, range.getEnd().getLine() - lineOffset),
+                        range.getEnd().getCharacter()
+                )
+        );
     }
 
     private static void addTokShifted(
@@ -1565,7 +2211,10 @@ public class KotlinCompilerEngine {
     Optional<Location> resolveExternalDescriptorLocationPublic(DeclarationDescriptor descriptor, URI normalized) {
         return resolveExternalDescriptorLocation(
                 descriptor,
-                collectClasspath(findWorkspaceForFile(Path.of(normalized)).orElse(null)));
+                collectClasspath(
+                        findWorkspaceForFile(Path.of(normalized)).orElse(null),
+                        normalized
+                ));
     }
 
     static Position offsetToPositionPublic(String text, int offset) {
@@ -1589,7 +2238,9 @@ public class KotlinCompilerEngine {
             ModuleDescriptor moduleDescriptor,
             List<KtFile> ktFiles,
             KtFile targetFile,
-            int lineOffset
+            int lineOffset,
+            Map<PsiFile, Path> filePaths,
+            boolean gradleTemplateBacked
     ) implements AutoCloseable {
         @Override
         public void close() {

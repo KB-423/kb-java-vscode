@@ -1,60 +1,20 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import type {
+  BuildDiagnosticInfo,
+  BuildTaskInfo,
+  DependencyInfo,
+  ModuleInfo,
+  WorkspaceContext,
+} from '@kb-lang/workspace-protocol';
 
-export interface BuildTaskInfo {
-  name: string;
-  path: string;
-  group: string;
-  description?: string;
-}
-
-export interface DependencyInfo {
-  groupId: string;
-  artifactId: string;
-  version: string;
-  scope?: string;
-  configurationName?: string;
-  jarPath?: string;
-  sourceJarPath?: string;
-  children?: DependencyInfo[];
-}
-
-export interface BuildDiagnosticInfo {
-  code: string;
-  severity?: string;
-  message: string;
-}
-
-export interface ModuleInfo {
-  name: string;
-  rootDir: string;
-  sourceRoots: string[];
-  testSourceRoots: string[];
-  resourceRoots: string[];
-  classpath: string[];
-  runtimeClasspath?: string[];
-  testClasspath?: string[];
-  testRuntimeClasspath?: string[];
-  sourceJars: string[];
-  classesDirs?: string[];
-  resourcesDir?: string;
-  tasks?: BuildTaskInfo[];
-  dependencies?: DependencyInfo[];
-  diagnostics?: BuildDiagnosticInfo[];
-  activeVariant?: string;
-  availableVariants?: string[];
-  outputDir?: string;
-}
-
-export interface WorkspaceContext {
-  workspaceId: string;
-  projectRoot: string;
-  buildTool: string;
-  targetJavaVersion?: string;
-  modules: ModuleInfo[];
-  fromCache?: boolean;
-  importDurationMs?: number;
-}
+export type {
+  BuildDiagnosticInfo,
+  BuildTaskInfo,
+  DependencyInfo,
+  ModuleInfo,
+  WorkspaceContext,
+} from '@kb-lang/workspace-protocol';
 
 export type GradleNode =
   | { kind: 'workspace'; context: WorkspaceContext }
@@ -225,11 +185,16 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         return item;
       }
       case 'depNode': {
-        const label = element.dep.groupId
-          ? `${element.dep.groupId}:${element.dep.artifactId}:${element.dep.version}`
-          : element.dep.artifactId;
+        const isProjectDependency =
+          element.dep.groupId === 'project' || element.dep.type === 'project';
+        const label = isProjectDependency
+          ? element.dep.artifactId
+          : [element.dep.groupId, element.dep.artifactId, element.dep.version]
+              .filter((part) => part !== undefined && part !== null && String(part).trim() !== '')
+              .join(':');
         const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-        item.description = element.dep.scope ? `[${element.dep.scope}]` : '';
+        const scope = element.dep.scope ? `[${element.dep.scope}]` : '';
+        item.description = isProjectDependency ? `project ${scope}`.trim() : scope;
         item.tooltip = element.dep.jarPath || label;
         item.iconPath = new vscode.ThemeIcon(element.dep.sourceJarPath ? 'file-code' : 'file-zip');
         return item;

@@ -5,18 +5,13 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import * as rpc from 'vscode-jsonrpc/node';
+import type { KbWorkspaceBusApi } from '@kb-lang/workspace-protocol';
 import { MavenNode, MavenTreeProvider, WorkspaceContext } from './mavenTreeProvider';
 import {
   BackendLaunchSpec,
   formatBackendLaunch,
   resolveBackendLaunch,
 } from './backendRuntime';
-
-interface KbJavaExtensionApi {
-  readonly apiVersion: number;
-  updateWorkspace(context: WorkspaceContext): void;
-  removeWorkspace(workspaceId: string): void;
-}
 
 interface MavenImportParams {
   rootDir: string;
@@ -176,6 +171,11 @@ function isMavenFolder(folderPath: string): boolean {
 
 function getMavenConfig(scopeUri?: vscode.Uri): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration('kb.maven', scopeUri);
+}
+
+async function getWorkspaceBus(): Promise<KbWorkspaceBusApi | undefined> {
+  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb-lang.kb-workspace');
+  return extension?.activate();
 }
 
 function resolveMavenWorkerClasspath(context: vscode.ExtensionContext): string | undefined {
@@ -1227,12 +1227,11 @@ async function importAllMavenFolders(
   }
   output.appendLine(`[KB Maven] Projects: ${mavenDirs.join(', ')}`);
 
-  const javaExt = vscode.extensions.getExtension<KbJavaExtensionApi>('kb-lang.kb-java');
-  if (!javaExt) {
-    output.appendLine('kb-lang.kb-java extension not found; cannot push WorkspaceContext.');
+  const workspaceBus = await getWorkspaceBus();
+  if (!workspaceBus) {
+    output.appendLine('kb-lang.kb-workspace extension not found; cannot publish WorkspaceContext.');
     return;
   }
-  const javaApi = await javaExt.activate();
   const conn = await getConnection(context, output);
 
   const cfg = getMavenConfig();
@@ -1270,11 +1269,18 @@ async function importAllMavenFolders(
       output.appendLine(`Importing Maven project: ${dir}`);
       const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
       imported.push(wsCtx);
-      javaApi.updateWorkspace(wsCtx);
+      workspaceBus.publishWorkspace({
+        ...wsCtx,
+        buildTool: 'maven',
+        modules: wsCtx.modules.map((module) => ({
+          ...module,
+          languages: module.languages?.length ? module.languages : ['java'],
+        })),
+      });
       const cacheTag = wsCtx.fromCache ? ' [snapshot cache]' : '';
       const durationTag = wsCtx.importDurationMs !== undefined ? ` in ${wsCtx.importDurationMs}ms` : '';
       output.appendLine(
-        `Synced Maven project (${wsCtx.modules.length} module(s))${cacheTag}${durationTag} to kb-java.`
+        `Published Maven project (${wsCtx.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
       );
     } catch (err) {
       output.appendLine(`Failed to import ${dir}: ${String(err)}`);

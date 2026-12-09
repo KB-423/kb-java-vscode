@@ -6,8 +6,10 @@ import dev.kblang.api.WorkspaceContext;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -46,19 +48,179 @@ public class WorkspaceIndex {
         WorkspaceContext best = null;
         int bestLen = -1;
         for (WorkspaceContext ctx : workspaces.values()) {
-            if (ctx.getProjectRoot() == null) {
-                continue;
+            Collection<Path> candidateRoots = new ArrayList<>();
+            if (ctx.getProjectRoot() != null) {
+                candidateRoots.add(Path.of(ctx.getProjectRoot()));
             }
-            Path root = Path.of(ctx.getProjectRoot()).toAbsolutePath().normalize();
-            if (normalized.startsWith(root)) {
-                int len = root.toString().length();
-                if (len > bestLen) {
-                    best = ctx;
-                    bestLen = len;
+            for (ModuleInfo module : ctx.getModules()) {
+                if (module.getRootDir() != null) {
+                    candidateRoots.add(Path.of(module.getRootDir()));
+                }
+            }
+            for (Path root : candidateRoots) {
+                Path normalizedRoot = root.toAbsolutePath().normalize();
+                if (normalized.startsWith(normalizedRoot)) {
+                    int len = normalizedRoot.toString().length();
+                    if (len > bestLen) {
+                        best = ctx;
+                        bestLen = len;
+                    }
                 }
             }
         }
         return Optional.ofNullable(best);
+    }
+
+    /**
+     * Selects the Gradle/Maven module that owns a file, falling back to the deepest module root.
+     */
+    public Optional<ModuleInfo> findModuleForFile(WorkspaceContext context, Path file) {
+        if (context == null || file == null) {
+            return Optional.empty();
+        }
+        Path normalized = file.toAbsolutePath().normalize();
+        ModuleInfo best = null;
+        int bestLen = -1;
+        for (ModuleInfo module : context.getModules()) {
+            List<String> roots = new ArrayList<>();
+            roots.addAll(module.getSourceRoots());
+            roots.addAll(module.getGeneratedSourceRoots());
+            roots.addAll(module.getTestSourceRoots());
+            roots.addAll(module.getTestGeneratedSourceRoots());
+            for (String rawRoot : roots) {
+                Path root = Path.of(rawRoot).toAbsolutePath().normalize();
+                if (normalized.startsWith(root) && root.toString().length() > bestLen) {
+                    best = module;
+                    bestLen = root.toString().length();
+                }
+            }
+            if (module.getRootDir() != null) {
+                Path root = Path.of(module.getRootDir()).toAbsolutePath().normalize();
+                if (normalized.startsWith(root) && root.toString().length() > bestLen) {
+                    best = module;
+                    bestLen = root.toString().length();
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /**
+     * Whether a file belongs to a module's test or generated-test source roots.
+     */
+    public boolean isTestFile(ModuleInfo module, Path file) {
+        if (module == null || file == null) {
+            return false;
+        }
+        Path normalized = file.toAbsolutePath().normalize();
+        return module.getTestSourceRoots().stream().anyMatch(
+                root -> normalized.startsWith(Path.of(root).toAbsolutePath().normalize())
+        ) || module.getTestGeneratedSourceRoots().stream().anyMatch(
+                root -> normalized.startsWith(Path.of(root).toAbsolutePath().normalize())
+        );
+    }
+
+    /**
+     * Collects the classpath visible from a single module instead of flattening every module.
+     */
+    public List<Path> collectClasspath(WorkspaceContext context, ModuleInfo module, boolean test) {
+        if (module == null) {
+            return collectClasspath(context);
+        }
+        Set<Path> cp = new LinkedHashSet<>();
+        addExistingPaths(module.getClasspath(), cp);
+        addExistingPaths(module.getClassesDirs(), cp);
+        if (test) {
+            addExistingPaths(module.getTestClasspath(), cp);
+            addExistingPaths(module.getTestClassesDirs(), cp);
+        }
+        return new ArrayList<>(cp);
+    }
+
+    /**
+     * Collects source roots for the owning module and its project dependencies.
+     */
+    public List<Path> collectSourceRoots(WorkspaceContext context, ModuleInfo module, boolean test) {
+        if (module == null) {
+            return collectAllSourceRoots(context);
+        }
+        Set<Path> roots = new LinkedHashSet<>();
+        addFocusedSourceRoots(module, test, roots);
+        for (ModuleInfo dependency : projectDependencies(context, module)) {
+            addFocusedSourceRoots(dependency, false, roots);
+        }
+        return new ArrayList<>(roots);
+    }
+
+    /**
+     * Collects annotation processor paths for the owning module and its project dependencies.
+     */
+    public List<Path> collectAnnotationProcessorPath(WorkspaceContext context, ModuleInfo module) {
+        if (module == null) {
+            return collectAnnotationProcessorPath(context);
+        }
+        Set<Path> paths = new LinkedHashSet<>();
+        addExistingPaths(module.getAnnotationProcessorPath(), paths);
+        for (ModuleInfo dependency : projectDependencies(context, module)) {
+            addExistingPaths(dependency.getAnnotationProcessorPath(), paths);
+        }
+        return new ArrayList<>(paths);
+    }
+
+    private void addFocusedSourceRoots(ModuleInfo module, boolean test, Set<Path> roots) {
+        addExistingDirs(module.getSourceRoots(), roots);
+        if (module.getGeneratedSourceRoots() != null) {
+            addExistingDirs(module.getGeneratedSourceRoots(), roots);
+        }
+        if (test) {
+            addExistingDirs(module.getTestSourceRoots(), roots);
+            addExistingDirs(module.getTestGeneratedSourceRoots(), roots);
+        }
+    }
+
+    private static List<ModuleInfo> projectDependencies(
+            WorkspaceContext context,
+            ModuleInfo module
+    ) {
+        if (context == null || module == null) {
+            return List.of();
+        }
+        Map<String, ModuleInfo> byName = new LinkedHashMap<>();
+        for (ModuleInfo candidate : context.getModules()) {
+            byName.put(candidate.getName(), candidate);
+        }
+        List<ModuleInfo> result = new ArrayList<>();
+        Set<String> visited = new LinkedHashSet<>();
+        ArrayDeque<ModuleInfo> queue = new ArrayDeque<>();
+        queue.add(module);
+        visited.add(module.getName());
+        while (!queue.isEmpty()) {
+            ModuleInfo current = queue.removeFirst();
+            for (var dependency : current.getDependencies()) {
+                if (!"project".equals(dependency.getGroupId())) {
+                    continue;
+                }
+                ModuleInfo target = byName.get(dependency.getArtifactId());
+                if (target == null || !visited.add(target.getName())) {
+                    continue;
+                }
+                result.add(target);
+                queue.addLast(target);
+            }
+        }
+        return result;
+    }
+
+    private static void addExistingPaths(List<String> rawPaths, Set<Path> out) {
+        if (rawPaths == null) {
+            return;
+        }
+        for (String rawPath : rawPaths) {
+            Path path = Path.of(rawPath).toAbsolutePath().normalize();
+            if (Files.exists(path)) {
+                out.add(path);
+            }
+        }
     }
 
     public List<Path> collectAllSourceRoots(WorkspaceContext context) {

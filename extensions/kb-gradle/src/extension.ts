@@ -5,6 +5,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import * as rpc from 'vscode-jsonrpc/node';
 import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
+import type { KbWorkspaceBusApi, ModuleLanguage } from '@kb-lang/workspace-protocol';
 import { GradleNode, GradleTreeProvider, WorkspaceContext } from './gradleTreeProvider';
 import {
   BackendLaunchSpec,
@@ -21,12 +22,6 @@ import {
   prepareMainLaunch,
   registerGradleInlineRunAdapter,
 } from './gradleRunner';
-
-interface KbJavaExtensionApi {
-  readonly apiVersion: number;
-  updateWorkspace(context: WorkspaceContext): void;
-  removeWorkspace(workspaceId: string): void;
-}
 
 export interface KbGradleExtensionApi {
   readonly apiVersion: number;
@@ -49,6 +44,9 @@ let rpcConnection: rpc.MessageConnection | undefined;
 let activeBuildProcess: cp.ChildProcess | undefined;
 let kotlinClient: LanguageClient | undefined;
 let kotlinClientReady = false;
+let kotlinClientStart: Promise<LanguageClient | undefined> | undefined;
+let gradleSyncDepth = 0;
+let workspaceBus: KbWorkspaceBusApi | undefined;
 const pendingKotlinWorkspaces = new Map<string, WorkspaceContext>();
 const GRADLE_CONFIG_KEYS = [
   'kb.gradle.projectPaths',
@@ -123,6 +121,34 @@ function isGradleFolder(folderPath: string): boolean {
 
 function getGradleConfig(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration('kb.gradle');
+}
+
+async function getWorkspaceBus(): Promise<KbWorkspaceBusApi | undefined> {
+  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb-lang.kb-workspace');
+  return extension?.activate();
+}
+
+function moduleLanguages(module: WorkspaceContext['modules'][number]): ModuleLanguage[] {
+  if (module.languages?.length) {
+    return module.languages;
+  }
+  const roots = [
+    ...(module.sourceRoots ?? []),
+    ...(module.testSourceRoots ?? []),
+    ...(module.generatedSourceRoots ?? []),
+  ].map((root) => root.replace(/\\/g, '/').toLowerCase());
+  const languages: ModuleLanguage[] = [];
+  if (roots.some((root) => root.includes('/java/') || root.endsWith('/java'))) {
+    languages.push('java');
+  }
+  if (roots.some((root) => root.includes('/kotlin/') || root.endsWith('/kotlin'))) {
+    languages.push('kotlin');
+  }
+  return languages.length > 0 ? languages : ['java'];
+}
+
+function workspaceHasKotlin(context: WorkspaceContext): boolean {
+  return context.modules.some((module) => moduleLanguages(module).includes('kotlin'));
 }
 
 function resolveConfiguredProjectDirs(): string[] {
@@ -442,6 +468,118 @@ async function openBuildFile(node: GradleNode | undefined): Promise<void> {
   }
 }
 
+async function ensureKotlinClient(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel
+): Promise<LanguageClient | undefined> {
+  if (kotlinClient && kotlinClientReady) {
+    return kotlinClient;
+  }
+  if (kotlinClientStart) {
+    return kotlinClientStart;
+  }
+  kotlinClientStart = (async () => {
+    const kotlinCfg = getGradleConfig();
+    const configuredKotlin = kotlinCfg.get<string>('kotlinServerPath', 'kb-kotlin-server');
+    const kotlinLaunch = resolveBackendLaunch(
+      context,
+      'kb-kotlin-server',
+      'kb-kotlin-core',
+      'dev.kblang.kotlin.Main',
+      [],
+      configuredKotlin
+    );
+    output.appendLine(
+      `Starting kb-kotlin-server (${kotlinLaunch.origin}${kotlinLaunch.javaHome ? `, JDK=${kotlinLaunch.javaHome}` : ''}): ${formatBackendLaunch(kotlinLaunch)}`
+    );
+    const serverOptions: ServerOptions = {
+      command: kotlinLaunch.command,
+      args: kotlinLaunch.args,
+    };
+    const clientOptions: LanguageClientOptions = {
+      documentSelector: [{ scheme: 'file', language: 'kotlin' }],
+      synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher('**/*.{kt,kts}') },
+      outputChannel: output,
+    };
+    const client = new LanguageClient(
+      'kb-kotlin',
+      'KB Kotlin / KTS Language Server',
+      serverOptions,
+      clientOptions
+    );
+    kotlinClient = client;
+    await client.start();
+    kotlinClientReady = true;
+    if (gradleSyncDepth > 0) {
+      client.sendNotification('kb/syncStatus', { syncing: true });
+    }
+    for (const workspace of pendingKotlinWorkspaces.values()) {
+      if (workspaceHasKotlin(workspace)) {
+        client.sendNotification('kb/updateWorkspace', workspace);
+      }
+    }
+    return client;
+  })();
+  try {
+    return await kotlinClientStart;
+  } catch (error) {
+    output.appendLine(`[KB Gradle] Failed to start kb-kotlin-server: ${String(error)}`);
+    kotlinClient = undefined;
+    kotlinClientReady = false;
+    return undefined;
+  } finally {
+    kotlinClientStart = undefined;
+  }
+}
+
+async function maybeStartKotlinForActiveEditor(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel
+): Promise<void> {
+  const fsPath = vscode.window.activeTextEditor?.document.uri.fsPath ?? '';
+  const normalized = fsPath.replace(/\\/g, '/');
+  if (normalized.endsWith('.kt') || normalized.endsWith('.kts')) {
+    await ensureKotlinClient(context, output);
+  }
+}
+
+function registerKotlinVirtualDocuments(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel
+): void {
+  const ensureKotlinSourceLanguage = (document: vscode.TextDocument): void => {
+    if (document.uri.scheme === 'kb-kt-jar' && document.languageId !== 'java') {
+      void vscode.languages.setTextDocumentLanguage(document, 'java');
+    }
+  };
+
+  const provider: vscode.TextDocumentContentProvider = {
+    async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+      if (!kotlinClient || !kotlinClientReady) {
+        return `// KB Kotlin Language Server is not running.\n// ${uri.toString(true)}`;
+      }
+      try {
+        const result = await kotlinClient.sendRequest<{ content: string }>(
+          'kb/resolveJarEntry',
+          { uri: uri.toString(true) }
+        );
+        return result.content;
+      } catch (error) {
+        output.appendLine(`[KB Kotlin] Failed to resolve ${uri.toString(true)}: ${String(error)}`);
+        return `// Failed to resolve ${uri.toString(true)}\n// ${String(error)}`;
+      }
+    },
+  };
+
+  for (const document of vscode.workspace.textDocuments) {
+    ensureKotlinSourceLanguage(document);
+  }
+  context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider('kb-kt-jar', provider),
+    vscode.workspace.onDidOpenTextDocument(ensureKotlinSourceLanguage)
+  );
+}
+
 async function linkGradleProject(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
@@ -500,12 +638,11 @@ async function importAllGradleFolders(
   }
   output.appendLine(`[KB Gradle] Projects: ${gradleDirs.join(', ')}`);
 
-  const javaExt = vscode.extensions.getExtension<KbJavaExtensionApi>('kb-lang.kb-java');
-  if (!javaExt) {
-    output.appendLine('kb-lang.kb-java extension not found; cannot push WorkspaceContext.');
+  workspaceBus ??= await getWorkspaceBus();
+  if (!workspaceBus) {
+    output.appendLine('kb-lang.kb-workspace extension not found; cannot publish WorkspaceContext.');
     return;
   }
-  const javaApi = await javaExt.activate();
   const conn = await getConnection(context, output);
 
   const cfg = getGradleConfig();
@@ -519,40 +656,61 @@ async function importAllGradleFolders(
   treeProvider.setOfflineMode(offline);
 
   const imported: WorkspaceContext[] = [];
-  for (const dir of gradleDirs) {
-    try {
-      const params: GradleImportParams = {
-        rootDir: dir,
-        forceRefresh: options.forceRefresh ?? false,
-        javaHome: javaHome || undefined,
-        gradleHome: gradleHome || undefined,
-        gradleUserHome: gradleUserHome || undefined,
-        vmOptions: vmOptions || undefined,
-        offline,
-      };
-      output.appendLine(`Importing Gradle project: ${dir}`);
-      const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
-      imported.push(wsCtx);
-      javaApi.updateWorkspace(wsCtx);
-      pendingKotlinWorkspaces.set(wsCtx.workspaceId, wsCtx);
-      if (kotlinClient && kotlinClientReady) {
-        kotlinClient.sendNotification('kb/updateWorkspace', wsCtx);
+  gradleSyncDepth++;
+  if (gradleSyncDepth === 1 && kotlinClient && kotlinClientReady) {
+    kotlinClient.sendNotification('kb/syncStatus', { syncing: true });
+  }
+  try {
+    for (const dir of gradleDirs) {
+      try {
+        const params: GradleImportParams = {
+          rootDir: dir,
+          forceRefresh: options.forceRefresh ?? false,
+          javaHome: javaHome || undefined,
+          gradleHome: gradleHome || undefined,
+          gradleUserHome: gradleUserHome || undefined,
+          vmOptions: vmOptions || undefined,
+          offline,
+        };
+        output.appendLine(`Importing Gradle project: ${dir}`);
+        const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
+        imported.push(wsCtx);
+        workspaceBus.publishWorkspace({
+          ...wsCtx,
+          buildTool: 'gradle',
+          modules: wsCtx.modules.map((module) => ({
+            ...module,
+            languages: moduleLanguages(module),
+          })),
+        });
+        const cacheTag = wsCtx.fromCache ? ' [snapshot cache]' : '';
+        const durationTag = wsCtx.importDurationMs !== undefined ? ` in ${wsCtx.importDurationMs}ms` : '';
+        output.appendLine(
+          `Published Gradle project (${wsCtx.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
+        );
+      } catch (err) {
+        output.appendLine(`Failed to import ${dir}: ${String(err)}`);
       }
-      const cacheTag = wsCtx.fromCache ? ' [snapshot cache]' : '';
-      const durationTag = wsCtx.importDurationMs !== undefined ? ` in ${wsCtx.importDurationMs}ms` : '';
-      output.appendLine(
-        `Synced Gradle project (${wsCtx.modules.length} module(s))${cacheTag}${durationTag} to kb-java.`
-      );
-    } catch (err) {
-      output.appendLine(`Failed to import ${dir}: ${String(err)}`);
+    }
+    treeProvider.setWorkspaces(imported);
+  } finally {
+    gradleSyncDepth = Math.max(0, gradleSyncDepth - 1);
+    if (gradleSyncDepth === 0 && kotlinClient && kotlinClientReady) {
+      kotlinClient.sendNotification('kb/syncStatus', { syncing: false });
     }
   }
-  treeProvider.setWorkspaces(imported);
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<KbGradleExtensionApi> {
   const output = vscode.window.createOutputChannel('KB Gradle');
+  workspaceBus = await getWorkspaceBus();
+  if (!workspaceBus) {
+    output.appendLine(
+      'kb-lang.kb-workspace extension not found; Gradle workspaces cannot reach language servers.'
+    );
+  }
   const treeProvider = new GradleTreeProvider();
+  registerKotlinVirtualDocuments(context, output);
   const treeView = vscode.window.createTreeView('kbGradleProjects', {
     treeDataProvider: treeProvider,
     showCollapseAll: true,
@@ -664,35 +822,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
   });
   context.subscriptions.push(watcher);
 
-  // Start kb-kotlin-server for full .kt / .gradle.kts LSP semantics
-  const kotlinCfg = getGradleConfig();
-  const configuredKotlin = kotlinCfg.get<string>('kotlinServerPath', 'kb-kotlin-server');
-  const kotlinLaunch = resolveBackendLaunch(
-    context,
-    'kb-kotlin-server',
-    'kb-kotlin-core',
-    'dev.kblang.kotlin.Main',
-    [],
-    configuredKotlin
-  );
-  output.appendLine(
-    `Starting kb-kotlin-server (${kotlinLaunch.origin}${kotlinLaunch.javaHome ? `, JDK=${kotlinLaunch.javaHome}` : ''}): ${formatBackendLaunch(kotlinLaunch)}`
-  );
-  const kotlinServerOptions: ServerOptions = {
-    command: kotlinLaunch.command,
-    args: kotlinLaunch.args,
-  };
-  const kotlinClientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: 'file', language: 'kotlin' }],
-    synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher('**/*.{kt,kts}') },
-    outputChannel: output,
-  };
-  kotlinClient = new LanguageClient('kb-kotlin', 'KB Kotlin / KTS Language Server', kotlinServerOptions, kotlinClientOptions);
-  await kotlinClient.start();
-  kotlinClientReady = true;
-  for (const ws of pendingKotlinWorkspaces.values()) {
-    kotlinClient.sendNotification('kb/updateWorkspace', ws);
+  if (workspaceBus) {
+    context.subscriptions.push(
+      workspaceBus.subscribeWorkspace(
+        (workspace) => {
+          pendingKotlinWorkspaces.set(workspace.workspaceId, workspace);
+          if (!workspaceHasKotlin(workspace)) {
+            return;
+          }
+          void (async () => {
+            const client = await ensureKotlinClient(context, output);
+            if (client && kotlinClientReady) {
+              client.sendNotification('kb/updateWorkspace', workspace);
+            }
+          })();
+        },
+        { sources: ['gradle'], replay: true }
+      )
+    );
   }
+  await maybeStartKotlinForActiveEditor(context, output);
 
   await importAllGradleFolders(context, output, treeProvider);
   return {
@@ -705,6 +854,8 @@ export async function deactivate(): Promise<void> {
   killProcessTree(activeBuildProcess);
   activeBuildProcess = undefined;
   kotlinClientReady = false;
+  kotlinClientStart = undefined;
+  workspaceBus = undefined;
   if (kotlinClient) {
     await kotlinClient.stop();
     kotlinClient = undefined;

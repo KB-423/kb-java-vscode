@@ -9,6 +9,7 @@ import org.eclipse.lsp4j.DiagnosticSeverity;
 import org.eclipse.lsp4j.Location;
 import org.eclipse.lsp4j.Position;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 import javax.tools.JavaCompiler;
@@ -146,5 +147,147 @@ class KbSemanticCoreTest {
         assertNotNull(fileDiags);
         assertFalse(fileDiags.isEmpty());
         assertEquals(DiagnosticSeverity.Error, fileDiags.get(0).getSeverity());
+    }
+
+    @Test
+    void javaDefinitionUsesOwningModuleInsteadOfWorkspaceUnion(@TempDir Path tempDir) throws Exception {
+        Path alphaRoot = tempDir.resolve("alpha");
+        Path betaRoot = tempDir.resolve("beta");
+        Path alphaSource = alphaRoot.resolve("src/main/java/demo");
+        Path betaSource = betaRoot.resolve("src/main/java/demo");
+        Files.createDirectories(alphaSource);
+        Files.createDirectories(betaSource);
+
+        Path alphaHelper = alphaSource.resolve("Helper.java");
+        Files.writeString(alphaHelper, """
+                package demo;
+                public class Helper {
+                    public static String greet() { return "alpha"; }
+                }
+                """);
+        Path betaHelper = betaSource.resolve("Helper.java");
+        Files.writeString(betaHelper, """
+                package demo;
+                public class Helper {
+                    public static String greet() { return "beta"; }
+                }
+                """);
+        Path caller = betaSource.resolve("Caller.java");
+        String callerText = """
+                package demo;
+                public class Caller {
+                    String value = Helper.greet();
+                }
+                """;
+        Files.writeString(caller, callerText);
+
+        WorkspaceContext context = new WorkspaceContext(
+                tempDir.toString(), tempDir.toString(), "gradle"
+        );
+        context.setTargetJavaVersion("21");
+        context.setModules(List.of(
+                module("alpha", alphaRoot),
+                module("beta", betaRoot)
+        ));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        server.updateWorkspace(context);
+
+        int line = 2;
+        int column = callerText.lines().skip(line).findFirst().orElseThrow().indexOf("greet") + 1;
+        List<Location> locations = server.getCompilerEngine()
+                .goToDefinition(caller.toUri(), new Position(line, column));
+
+        assertFalse(locations.isEmpty(), "Expected Java definition navigation result");
+        assertTrue(locations.get(0).getUri().endsWith("/beta/src/main/java/demo/Helper.java"),
+                () -> "Expected beta module definition, got " + locations.get(0).getUri());
+    }
+
+    @Test
+    void javaDefinitionOpensCompiledClassesDirectoryEntry(@TempDir Path tempDir) throws Exception {
+        Path librarySource = tempDir.resolve("library-src/demo/CompiledHelper.java");
+        Files.createDirectories(librarySource.getParent());
+        Files.writeString(librarySource, """
+                package demo;
+                public class CompiledHelper {
+                    public static String answer() {
+                        return "compiled";
+                    }
+                }
+                """);
+        Path classesDir = tempDir.resolve("library-classes");
+        Files.createDirectories(classesDir);
+        JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac);
+        assertEquals(0, javac.run(
+                null, null, null,
+                "-d", classesDir.toString(),
+                librarySource.toString()
+        ));
+
+        Path projectRoot = tempDir.resolve("consumer");
+        Path caller = projectRoot.resolve("src/main/java/demo/Caller.java");
+        Files.createDirectories(caller.getParent());
+        String callerText = """
+                package demo;
+                public class Caller {
+                    String value = CompiledHelper.answer();
+                }
+                """;
+        Files.writeString(caller, callerText);
+
+        WorkspaceContext context = new WorkspaceContext(
+                projectRoot.toString(), projectRoot.toString(), "gradle"
+        );
+        context.setTargetJavaVersion("21");
+        ModuleInfo module = module("consumer", projectRoot);
+        module.setClasspath(List.of(classesDir.toString()));
+        context.setModules(List.of(module));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        server.updateWorkspace(context);
+
+        int line = 2;
+        int column = callerText.lines().skip(line).findFirst().orElseThrow().indexOf("answer") + 1;
+        List<Location> locations = server.getCompilerEngine()
+                .goToDefinition(caller.toUri(), new Position(line, column));
+
+        assertFalse(locations.isEmpty(), "Expected compiled class navigation result");
+        String uri = locations.get(0).getUri();
+        assertTrue(uri.startsWith("kb-class://"), "Expected kb-class URI, got: " + uri);
+        ResolveJarEntryResult content = server.resolveJarEntry(new ResolveJarEntryParams(uri)).get();
+        assertTrue(content.getContent().contains("answer"));
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "kb.gradle.integration.project", matches = ".+")
+    void resolvesFlutterPluginClassFromRealBuildClassesDirectory() throws Exception {
+        Path androidRoot = Path.of(System.getProperty("kb.gradle.integration.project"))
+                .toAbsolutePath()
+                .normalize();
+        Path pluginBuild = androidRoot.getParent().resolve("build/device_info_plus");
+        Path classFile;
+        try (var files = Files.walk(pluginBuild)) {
+            classFile = files
+                    .filter(path -> path.toString().endsWith(
+                            "/debug/dev/fluttercommunity/plus/device_info/DeviceInfoPlusPlugin.class"
+                    ))
+                    .findFirst()
+                    .orElseThrow();
+        }
+
+        JarSourceResolver resolver = new JarSourceResolver(new WorkspaceIndex());
+        ResolveJarEntryResult result = resolver.resolve(
+                JarSourceResolver.toClassUri(classFile)
+        );
+        assertTrue(result.isDecompiled());
+        assertTrue(result.getContent().contains("DeviceInfoPlusPlugin"));
+    }
+
+    private static ModuleInfo module(String name, Path root) {
+        ModuleInfo module = new ModuleInfo(name, root.toString());
+        module.setSourceRoots(List.of(root.resolve("src/main/java").toString()));
+        module.setLanguages(List.of("java"));
+        return module;
     }
 }

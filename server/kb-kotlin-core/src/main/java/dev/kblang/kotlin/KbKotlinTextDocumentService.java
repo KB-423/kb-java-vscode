@@ -74,6 +74,7 @@ import java.util.concurrent.TimeUnit;
 
 public class KbKotlinTextDocumentService implements TextDocumentService {
     private static final long DIAGNOSTIC_DEBOUNCE_MS = 220;
+    private static final long OPEN_SEMANTIC_DIAGNOSTIC_DELAY_MS = 900;
 
     private final KotlinCompilerEngine engine;
     private final Set<URI> openUris = ConcurrentHashMap.newKeySet();
@@ -102,7 +103,8 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         URI uri = URI.create(rawUri);
         openUris.add(uri);
         engine.openDocument(uri, params.getTextDocument().getText());
-        publishDiagnosticsNow(uri);
+        publishSyntaxDiagnosticsNow(uri);
+        scheduleDiagnostics(uri, OPEN_SEMANTIC_DIAGNOSTIC_DELAY_MS);
     }
 
     @Override
@@ -113,7 +115,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         }
         URI uri = URI.create(rawUri);
         engine.applyIncrementalChanges(uri, params.getContentChanges());
-        scheduleDiagnostics(uri);
+        scheduleDiagnostics(uri, DIAGNOSTIC_DEBOUNCE_MS);
     }
 
     @Override
@@ -147,9 +149,9 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         return CompletableFuture.supplyAsync(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
-                return Either.forLeft(List.of());
+                return Either.forRight(List.of());
             }
-            return Either.forLeft(engine.goToDefinition(URI.create(rawUri), params.getPosition()));
+            return Either.forRight(engine.goToDefinitionLinks(URI.create(rawUri), params.getPosition()));
         });
     }
 
@@ -252,7 +254,18 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
             if (!rawUri.startsWith("file:")) {
                 return new SemanticTokens(List.of());
             }
-            return engine.semanticTokensFull(URI.create(rawUri));
+            URI uri = URI.create(rawUri);
+            if (!engine.hasCachedAnalysis(uri)) {
+                CompletableFuture.runAsync(() -> {
+                    engine.warmAnalysis(uri);
+                    LanguageClient currentClient = this.client;
+                    if (currentClient != null) {
+                        currentClient.refreshSemanticTokens().exceptionally(error -> null);
+                    }
+                });
+                return new SemanticTokens(List.of());
+            }
+            return engine.semanticTokensFull(uri);
         });
     }
 
@@ -385,18 +398,49 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         }
     }
 
-    private void scheduleDiagnostics(URI uri) {
+    public void clearOpenDiagnostics() {
+        for (ScheduledFuture<?> future : pendingDiagnostics.values()) {
+            future.cancel(false);
+        }
+        pendingDiagnostics.clear();
+        LanguageClient currentClient = this.client;
+        if (currentClient == null) {
+            return;
+        }
+        for (URI uri : openUris) {
+            currentClient.publishDiagnostics(new PublishDiagnosticsParams(uri.toString(), List.of()));
+        }
+    }
+
+    private void scheduleDiagnostics(URI uri, long delayMs) {
         ScheduledFuture<?> prev = pendingDiagnostics.get(uri);
         if (prev != null) {
             prev.cancel(false);
         }
         ScheduledFuture<?> next = diagScheduler.schedule(() -> publishDiagnosticsSync(uri),
-                DIAGNOSTIC_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+                delayMs, TimeUnit.MILLISECONDS);
         pendingDiagnostics.put(uri, next);
     }
 
     private void publishDiagnosticsNow(URI uri) {
         CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri));
+    }
+
+    private void publishSyntaxDiagnosticsNow(URI uri) {
+        if (engine.isSyncInProgress()) {
+            return;
+        }
+        CompletableFuture.runAsync(() -> {
+            if (engine.isSyncInProgress()) {
+                return;
+            }
+            LanguageClient currentClient = this.client;
+            if (currentClient != null) {
+                currentClient.publishDiagnostics(
+                        new PublishDiagnosticsParams(uri.toString(), engine.diagnoseSyntax(uri))
+                );
+            }
+        });
     }
 
     private void publishDiagnosticsSync(URI uri) {

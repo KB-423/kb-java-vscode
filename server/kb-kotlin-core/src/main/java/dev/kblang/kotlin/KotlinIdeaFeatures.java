@@ -207,7 +207,11 @@ public final class KotlinIdeaFeatures {
             if (declPsi != null && declPsi.getContainingFile() != null && declPsi.getContainingFile().getVirtualFile() != null) {
                 Path p = Path.of(declPsi.getContainingFile().getVirtualFile().getPath());
                 if (Files.isRegularFile(p)) {
-                    Range r = shiftRange(declPsi.getContainingFile().getText(), declPsi.getTextRange(), 0);
+                    TextRange selection = declPsi instanceof KtNamedDeclaration named
+                            && named.getNameIdentifier() != null
+                            ? named.getNameIdentifier().getTextRange()
+                            : declPsi.getTextRange();
+                    Range r = shiftRange(declPsi.getContainingFile().getText(), selection, 0);
                     return List.of(new Location(p.toUri().toString(), r != null ? r : new Range(new Position(0, 0), new Position(0, 0))));
                 }
             }

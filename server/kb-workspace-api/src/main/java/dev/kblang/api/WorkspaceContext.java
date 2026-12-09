@@ -1,7 +1,9 @@
 package dev.kblang.api;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -15,6 +17,7 @@ public class WorkspaceContext {
     private String targetJavaVersion;
     private List<ModuleInfo> modules = new ArrayList<>();
     private List<String> scriptClasspath = new ArrayList<>();
+    private Map<String, KotlinDslScriptInfo> kotlinDslScripts = new LinkedHashMap<>();
     private List<String> availableProfiles = new ArrayList<>();
     private List<String> activeProfiles = new ArrayList<>();
     private String effectiveLocalRepository;
@@ -77,6 +80,14 @@ public class WorkspaceContext {
 
     public void setScriptClasspath(List<String> scriptClasspath) {
         this.scriptClasspath = scriptClasspath != null ? scriptClasspath : new ArrayList<>();
+    }
+
+    public Map<String, KotlinDslScriptInfo> getKotlinDslScripts() {
+        return kotlinDslScripts;
+    }
+
+    public void setKotlinDslScripts(Map<String, KotlinDslScriptInfo> kotlinDslScripts) {
+        this.kotlinDslScripts = kotlinDslScripts != null ? kotlinDslScripts : new LinkedHashMap<>();
     }
 
     public List<String> getAvailableProfiles() {

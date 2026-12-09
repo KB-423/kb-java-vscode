@@ -386,6 +386,7 @@ public class MavenProjectImporter implements ProjectImporter {
         info.setGroupId(model.getGroupId());
         info.setVersion(model.getVersion());
         info.setPackaging(model.getPackaging());
+        info.getLanguages().add("java");
 
         Set<String> sourceRoots = new LinkedHashSet<>();
         Set<String> testSourceRoots = new LinkedHashSet<>();

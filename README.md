@@ -15,7 +15,8 @@
   - `kb-plugin-gradle`：`kb-gradle-server`（Gradle Tooling API + JSON-RPC + 严格指纹缓存）
   - `kb-plugin-maven`：`kb-maven-server`（Maven Resolver / Aether + `maven-model-builder` + `settings.xml` 解析 + 严格指纹缓存）
 - `extensions/`：三个独立 VS Code 扩展
-  - `kb-java`：Java LSP 客户端、Workspace Bus API、`kb-jar://` 虚拟只读源码/反编译文档提供器
+  - `kb-workspace`：Extension Host 内的粘性 WorkspaceContext 总线，提供统一发布、订阅与晚激活回放
+  - `kb-java`：Java LSP 客户端、`kb-jar://` 虚拟只读源码/反编译文档提供器
   - `kb-gradle`：Gradle 工具窗口、内置 Kotlin/KTS 语言支持与 `kb-kotlin-server` 客户端
   - `kb-maven`：Maven 工具窗口与插件托管构建客户端
 
@@ -74,6 +75,7 @@ cd ../server
 
 # 3. 安装
 cd ../extensions
+code --install-extension "./kb-workspace/kb-workspace-0.1.0.vsix" --force
 code --install-extension "./kb-java/kb-java-0.1.0.vsix" --force
 code --install-extension "./kb-gradle/kb-gradle-0.1.0.vsix" --force
 code --install-extension "./kb-maven/kb-maven-0.1.0.vsix" --force

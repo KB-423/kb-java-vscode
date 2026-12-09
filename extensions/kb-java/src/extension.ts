@@ -11,7 +11,8 @@ import {
   ServerOptions,
   StreamInfo,
 } from 'vscode-languageclient/node';
-import { KbJavaExtensionApi, ModuleInfo, WorkspaceContext } from './api';
+import type { KbWorkspaceBusApi } from '@kb-lang/workspace-protocol';
+import { ModuleInfo, WorkspaceContext } from './api';
 import {
   formatBackendLaunch,
   resolveBackendLaunch,
@@ -57,8 +58,12 @@ const KB_JAVA_SERVER_JVM_ARGS = [
 let client: LanguageClient | undefined;
 let clientReady = false;
 const pendingWorkspaces = new Map<string, WorkspaceContext>();
-const workspaceChangedEmitter = new vscode.EventEmitter<string>();
 let statusBarItem: vscode.StatusBarItem | undefined;
+
+async function getWorkspaceBus(): Promise<KbWorkspaceBusApi | undefined> {
+  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb-lang.kb-workspace');
+  return extension?.activate();
+}
 
 function updateStatusBar(): void {
   if (!statusBarItem) {
@@ -489,9 +494,15 @@ function writeClasspathArgFile(classPaths: string[], mainClass: string): string 
   return argFile;
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<KbJavaExtensionApi> {
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const outputChannel = vscode.window.createOutputChannel('KB Java');
   const serverOptions = createServerOptions(context, outputChannel);
+  const workspaceBus = await getWorkspaceBus();
+  if (!workspaceBus) {
+    outputChannel.appendLine(
+      '[KB Java] kb-lang.kb-workspace extension not found; waiting for no workspace contexts.'
+    );
+  }
 
   const javaWatcher = vscode.workspace.createFileSystemWatcher('**/*.java');
   const clientOptions: LanguageClientOptions = {
@@ -693,7 +704,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
     vscode.workspace.registerTextDocumentContentProvider('kb-class', jarContentProvider),
     vscode.workspace.onDidOpenTextDocument(ensureVirtualJavaLanguage),
     outputChannel,
-    workspaceChangedEmitter,
     statusBarItem,
     javaWatcher,
     vscode.commands.registerCommand('kb.java.recheckWorkspace', () => {
@@ -843,35 +853,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
   updateStatusBar();
   pushServerConfiguration();
 
-  for (const ws of pendingWorkspaces.values()) {
-    client.sendNotification('kb/updateWorkspace', ws);
-    workspaceChangedEmitter.fire(ws.workspaceId);
+  if (workspaceBus) {
+    context.subscriptions.push(
+      workspaceBus.subscribeWorkspace(
+        (workspace) => {
+          pendingWorkspaces.set(workspace.workspaceId, workspace);
+          updateStatusBar();
+          if (client && clientReady) {
+            client.sendNotification('kb/updateWorkspace', workspace);
+          }
+        },
+        { sources: ['gradle', 'maven'], replay: true }
+      )
+    );
   }
-
-  const api: KbJavaExtensionApi = {
-    apiVersion: 1,
-    updateWorkspace(wsContext: WorkspaceContext): void {
-      pendingWorkspaces.set(wsContext.workspaceId, wsContext);
-      updateStatusBar();
-      if (client && clientReady) {
-        client.sendNotification('kb/updateWorkspace', wsContext);
-        workspaceChangedEmitter.fire(wsContext.workspaceId);
-      }
-    },
-    removeWorkspace(workspaceId: string): void {
-      pendingWorkspaces.delete(workspaceId);
-      updateStatusBar();
-      if (client && clientReady) {
-        client.sendNotification('kb/removeWorkspace', { workspaceId });
-        workspaceChangedEmitter.fire(workspaceId);
-      }
-    },
-    onDidChangeWorkspace: (listener) => {
-      context.subscriptions.push(workspaceChangedEmitter.event(listener));
-    },
-  };
-
-  return api;
 }
 
 export async function deactivate(): Promise<void> {

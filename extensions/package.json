@@ -4,14 +4,17 @@
   "workspaces": [
     "kb-java",
     "kb-gradle",
-    "kb-maven"
+    "kb-maven",
+    "kb-workspace",
+    "packages/*"
   ],
   "scripts": {
     "build": "npm run build --workspaces",
     "clean": "npm run clean --workspaces",
     "stage:backends": "node ./scripts/package-vsix.mjs --stage-only",
     "package:vsix": "node ./scripts/package-vsix.mjs",
-    "test:launch-plan": "node ./scripts/test-launch-plan.mjs"
+    "test:launch-plan": "node ./scripts/test-launch-plan.mjs",
+    "test:workspace-bus": "node ./scripts/test-workspace-bus.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

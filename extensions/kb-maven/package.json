@@ -15,7 +15,7 @@
     "workspaceContains:**/pom.xml"
   ],
   "extensionDependencies": [
-    "kb-lang.kb-java"
+    "kb-lang.kb-workspace"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -423,6 +423,7 @@
     "vscode:prepublish": "npm run build"
   },
   "dependencies": {
+    "@kb-lang/workspace-protocol": "0.1.0",
     "vscode-jsonrpc": "^8.2.0"
   },
   "devDependencies": {
