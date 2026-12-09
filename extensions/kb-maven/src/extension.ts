@@ -28,6 +28,7 @@ interface MavenImportParams {
   profiles?: string[];
   offline?: boolean;
   downloadSources?: boolean;
+  mavenWorkerClasspath?: string;
 }
 
 let serverProcess: cp.ChildProcess | undefined;
@@ -175,6 +176,34 @@ function isMavenFolder(folderPath: string): boolean {
 
 function getMavenConfig(scopeUri?: vscode.Uri): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration('kb.maven', scopeUri);
+}
+
+function resolveMavenWorkerClasspath(context: vscode.ExtensionContext): string | undefined {
+  const candidates = [
+    path.join(context.extensionPath, 'server', 'maven-worker', 'lib'),
+    path.resolve(
+      context.extensionPath,
+      '..',
+      '..',
+      'server',
+      'kb-maven-worker',
+      'build',
+      'install',
+      'maven-worker',
+      'lib'
+    ),
+  ];
+  for (const directory of candidates) {
+    if (!fs.existsSync(directory)) {
+      continue;
+    }
+    const hasJar = fs.readdirSync(directory, { withFileTypes: true })
+      .some((entry) => entry.isFile() && entry.name.endsWith('.jar'));
+    if (hasJar) {
+      return path.join(directory, '*');
+    }
+  }
+  return undefined;
 }
 
 function resolveConfiguredProjectDirs(): string[] {
@@ -785,30 +814,20 @@ async function copyRepositoryUrl(node: MavenNode | undefined): Promise<void> {
   void vscode.window.setStatusBarMessage('Maven repository URL copied', 2000);
 }
 
-async function runPluginExecution(
+async function runPluginGoal(
   node: MavenNode | undefined,
   output: vscode.OutputChannel,
   treeProvider: MavenTreeProvider
 ): Promise<void> {
-  if (!node || node.kind !== 'pluginExecution') {
-    return;
-  }
-  const goals = node.execution.goals ?? [];
-  if (goals.length === 0) {
-    void vscode.window.showWarningMessage(
-      `${node.plugin.artifactId}:${node.execution.id || node.execution.phase} has no goal.`
-    );
+  if (!node || node.kind !== 'pluginGoal') {
     return;
   }
   const groupId = node.plugin.groupId || 'org.apache.maven.plugins';
   const version = node.plugin.version ? `:${node.plugin.version}` : '';
-  const coordinates = goals.map(
-    (goal) => `${groupId}:${node.plugin.artifactId}${version}:${goal}`
-  );
   await runMavenCommand(
     node.context.projectRoot,
     node.module.rootDir || node.context.projectRoot,
-    coordinates,
+    [`${groupId}:${node.plugin.artifactId}${version}:${node.goal.goal}`],
     output,
     treeProvider
   );
@@ -1223,6 +1242,12 @@ async function importAllMavenFolders(
   const localRepository = cfg.get<string>('localRepository', '').trim();
   const offline = cfg.get<boolean>('offline', false);
   const profiles = cfg.get<string[]>('activeProfiles', []);
+  const mavenWorkerClasspath = resolveMavenWorkerClasspath(context);
+  if (!mavenWorkerClasspath) {
+    output.appendLine(
+      '[KB Maven] maven-worker runtime not found; lifecycle and default plugin bindings will be unavailable.'
+    );
+  }
 
   treeProvider.setOfflineMode(offline);
   treeProvider.setSkipTests(cfg.get<boolean>('skipTests', false));
@@ -1235,11 +1260,12 @@ async function importAllMavenFolders(
         forceRefresh: options.forceRefresh ?? false,
         downloadSources: options.downloadSources ?? false,
         javaHome: javaHome || undefined,
-        mavenHome: mavenHome || undefined,
+        mavenHome: mavenHome ? path.resolve(mavenHome) : undefined,
         userSettingsFile: userSettingsFile || undefined,
         localRepository: localRepository || undefined,
         profiles,
         offline,
+        mavenWorkerClasspath,
       };
       output.appendLine(`Importing Maven project: ${dir}`);
       const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
@@ -1295,8 +1321,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('kb.maven.runGoal', (node: MavenNode) =>
       runMavenGoal(node, output, treeProvider)
     ),
-    vscode.commands.registerCommand('kb.maven.runPluginExecution', (node: MavenNode) =>
-      runPluginExecution(node, output, treeProvider)
+    vscode.commands.registerCommand('kb.maven.runPluginGoal', (node: MavenNode) =>
+      runPluginGoal(node, output, treeProvider)
     ),
     vscode.commands.registerCommand('kb.maven.analyzeDependencies', () =>
       analyzeDependencies(output, treeProvider)

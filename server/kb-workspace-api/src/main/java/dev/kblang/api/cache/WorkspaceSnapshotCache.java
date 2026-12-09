@@ -28,12 +28,13 @@ import java.util.TreeMap;
 public final class WorkspaceSnapshotCache {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final int CACHE_SCHEMA_VERSION = 6;
+    private static final int CACHE_SCHEMA_VERSION = 10;
     private static final Set<String> IGNORED_DIRS = Set.of(
             ".git", ".gradle", ".idea", ".vscode", "target", "build", "out", "node_modules"
     );
     private static final Set<String> MAVEN_BUILD_FILES = Set.of(
-            "pom.xml", "maven.config", "jvm.config", "extensions.xml"
+            "pom.xml", "maven.config", "jvm.config", "extensions.xml",
+            "maven-wrapper.properties"
     );
     private static final Set<String> GRADLE_BUILD_FILES = Set.of(
             "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
@@ -126,6 +127,7 @@ public final class WorkspaceSnapshotCache {
             updateDigest(digest, "localRepository=" + safe(params.getLocalRepository()));
             updateDigest(digest, "gradleHome=" + safe(params.getGradleHome()));
             updateDigest(digest, "gradleUserHome=" + safe(params.getGradleUserHome()));
+            updateDigest(digest, "mavenWorkerClasspath=" + safe(params.getMavenWorkerClasspath()));
             updateDigest(digest, "vmOptions=" + safe(params.getVmOptions()));
             updateDigest(digest, "offline=" + params.isOffline());
 

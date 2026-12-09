@@ -13,6 +13,7 @@ public class PluginInfo {
     private String version;
     private boolean lifecycleBinding;
     private List<PluginExecutionInfo> executions = new ArrayList<>();
+    private List<PluginGoalInfo> goals = new ArrayList<>();
 
     public PluginInfo() {
     }
@@ -69,6 +70,14 @@ public class PluginInfo {
         this.executions = executions != null ? executions : new ArrayList<>();
     }
 
+    public List<PluginGoalInfo> getGoals() {
+        return goals;
+    }
+
+    public void setGoals(List<PluginGoalInfo> goals) {
+        this.goals = goals != null ? goals : new ArrayList<>();
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -77,11 +86,12 @@ public class PluginInfo {
                 && Objects.equals(groupId, that.groupId)
                 && Objects.equals(artifactId, that.artifactId)
                 && Objects.equals(version, that.version)
-                && Objects.equals(executions, that.executions);
+                && Objects.equals(executions, that.executions)
+                && Objects.equals(goals, that.goals);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(groupId, artifactId, version, lifecycleBinding, executions);
+        return Objects.hash(groupId, artifactId, version, lifecycleBinding, executions, goals);
     }
 }

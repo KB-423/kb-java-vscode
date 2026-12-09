@@ -38,6 +38,12 @@ const backends = [
     application: 'kb-maven-server',
     mainClass: 'dev.kblang.maven.Main',
   },
+  {
+    extension: 'kb-maven',
+    module: 'kb-maven-worker',
+    application: 'maven-worker',
+    mainClass: 'dev.kblang.maven.worker.Main',
+  },
 ];
 
 function run(command, args, cwd) {

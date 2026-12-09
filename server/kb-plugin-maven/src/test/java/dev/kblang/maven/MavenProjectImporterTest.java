@@ -13,7 +13,7 @@ class MavenProjectImporterTest {
 
     @Test
     void supportsDetectsPomXml(@TempDir Path tempDir) throws Exception {
-        MavenProjectImporter importer = new MavenProjectImporter();
+        MavenProjectImporter importer = newImporter();
         assertFalse(importer.supports(tempDir));
 
         Files.writeString(tempDir.resolve("pom.xml"), "<project/>");
@@ -50,6 +50,11 @@ class MavenProjectImporterTest {
                             <plugins>
                                 <plugin>
                                     <groupId>org.apache.maven.plugins</groupId>
+                                    <artifactId>maven-clean-plugin</artifactId>
+                                    <version>3.2.0</version>
+                                </plugin>
+                                <plugin>
+                                    <groupId>org.apache.maven.plugins</groupId>
                                     <artifactId>maven-compiler-plugin</artifactId>
                                     <version>3.13.0</version>
                                 </plugin>
@@ -72,7 +77,7 @@ class MavenProjectImporterTest {
                             <plugin>
                                 <groupId>org.springframework.boot</groupId>
                                 <artifactId>spring-boot-maven-plugin</artifactId>
-                                <version>3.5.10</version>
+                                <version>3.5.4</version>
                                 <executions>
                                     <execution>
                                         <id>repackage</id>
@@ -105,7 +110,7 @@ class MavenProjectImporterTest {
         Files.createDirectories(srcDir);
         Files.writeString(srcDir.resolve("App.java"), "package demo; public class App {}");
 
-        MavenProjectImporter importer = new MavenProjectImporter();
+        MavenProjectImporter importer = newImporter();
         WorkspaceContext ctx = importer.importProject(tempDir);
 
         assertEquals("maven", ctx.getBuildTool());
@@ -132,8 +137,34 @@ class MavenProjectImporterTest {
                 .anyMatch(execution -> "custom-compile".equals(execution.getId())
                         && "process-classes".equals(execution.getPhase())
                         && execution.getGoals().contains("compile")));
-        assertTrue(module.getPlugins().stream()
-                .anyMatch(plugin -> "spring-boot-maven-plugin".equals(plugin.getArtifactId())));
+        assertTrue(compiler.getGoals().stream().anyMatch(goal -> "compile".equals(goal.getGoal())));
+        assertTrue(compiler.getGoals().stream().anyMatch(goal -> "testCompile".equals(goal.getGoal())));
+        assertTrue(compiler.getGoals().stream().anyMatch(goal -> "help".equals(goal.getGoal())));
+        var springBoot = module.getPlugins().stream()
+                .filter(plugin -> "spring-boot-maven-plugin".equals(plugin.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(springBoot.getGoals().stream().anyMatch(goal -> "repackage".equals(goal.getGoal())));
+        assertTrue(springBoot.getGoals().stream().anyMatch(goal -> "run".equals(goal.getGoal())));
+        assertTrue(springBoot.getGoals().stream().anyMatch(goal -> "help".equals(goal.getGoal())));
+        var clean = module.getPlugins().stream()
+                .filter(plugin -> "maven-clean-plugin".equals(plugin.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(clean.getExecutions().stream()
+                .anyMatch(execution -> "default-clean".equals(execution.getId())
+                        && execution.getGoals().contains("clean")));
+        assertEquals("3.2.0", clean.getVersion());
+        assertTrue(clean.getGoals().stream().anyMatch(goal -> "clean".equals(goal.getGoal())));
+        assertTrue(clean.getGoals().stream().anyMatch(goal -> "help".equals(goal.getGoal())));
+        var install = module.getPlugins().stream()
+                .filter(plugin -> "maven-install-plugin".equals(plugin.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+        if (install.getVersion() == null) {
+            assertTrue(install.getGoals().isEmpty(),
+                    "Unresolved plugin versions must not receive invented goals");
+        }
         assertTrue(ctx.getRepositories().stream().anyMatch(repository -> "local".equals(repository.getType())));
         assertTrue(ctx.getRepositories().stream()
                 .anyMatch(repository -> "test-central".equals(repository.getId())));
@@ -147,6 +178,39 @@ class MavenProjectImporterTest {
         assertTrue(slf4j.isOptional());
         assertEquals("jar", slf4j.getType());
         assertTrue(slf4j.getExclusions().contains("org.example:excluded-api"));
+    }
+
+    @Test
+    void doesNotInventGoalsForUnresolvedLifecyclePlugin(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>dev.kblang.test</groupId>
+                    <artifactId>unresolved-plugin</artifactId>
+                    <version>1.0.0</version>
+                    <build>
+                        <plugins>
+                            <plugin>
+                                <groupId>org.apache.maven.plugins</groupId>
+                                <artifactId>maven-clean-plugin</artifactId>
+                            </plugin>
+                        </plugins>
+                    </build>
+                </project>
+                """);
+
+        MavenWorkerModel emptyWorkerModel = new MavenWorkerModel();
+        WorkspaceContext ctx = new MavenProjectImporter(
+                (root, params, settings, localRepository) -> emptyWorkerModel
+        ).importProject(tempDir);
+        var clean = ctx.getModules().get(0).getPlugins().stream()
+                .filter(plugin -> "maven-clean-plugin".equals(plugin.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+
+        assertNull(clean.getVersion());
+        assertTrue(clean.getGoals().isEmpty(),
+                "An unresolved plugin must expose no synthetic goals");
     }
 
     @Test
@@ -226,7 +290,7 @@ class MavenProjectImporterTest {
         Files.writeString(appDir.resolve("src/main/java/app/App.java"),
                 "package app; public class App {}");
 
-        MavenProjectImporter importer = new MavenProjectImporter();
+        MavenProjectImporter importer = newImporter();
         WorkspaceContext ctx = importer.importProject(tempDir);
 
         var appModule = ctx.getModules().stream()
@@ -275,7 +339,7 @@ class MavenProjectImporterTest {
         Files.createDirectories(tempDir.resolve("src/main/java/demo"));
         Files.writeString(tempDir.resolve("src/main/java/demo/App.java"), "package demo; public class App {}");
 
-        MavenProjectImporter importer = new MavenProjectImporter();
+        MavenProjectImporter importer = newImporter();
         WorkspaceContext ctx = importer.importProject(tempDir);
 
         var mod = ctx.getModules().get(0);
@@ -285,5 +349,9 @@ class MavenProjectImporterTest {
                         .map(path -> path.replace('\\', '/'))
                         .anyMatch(r -> r.endsWith("target/custom-apt-src")),
                 "Expected custom generatedSourcesDirectory, got: " + mod.getGeneratedSourceRoots());
+    }
+
+    private static MavenProjectImporter newImporter() {
+        return new MavenProjectImporter(new TestMavenLifecycleProvider());
     }
 }

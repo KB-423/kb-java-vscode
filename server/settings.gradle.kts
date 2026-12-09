@@ -5,5 +5,6 @@ include(
     "kb-semantic-core",
     "kb-kotlin-core",
     "kb-plugin-gradle",
-    "kb-plugin-maven"
+    "kb-plugin-maven",
+    "kb-maven-worker"
 )

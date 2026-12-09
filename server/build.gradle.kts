@@ -25,7 +25,8 @@ val vsixBackends = listOf(
     VsixBackend("kb-semantic-core", "kb-java-server", "kb-java", "copyKbJavaServerRuntime"),
     VsixBackend("kb-plugin-gradle", "kb-gradle-server", "kb-gradle", "copyKbGradleServerRuntime"),
     VsixBackend("kb-kotlin-core", "kb-kotlin-server", "kb-gradle", "copyKbKotlinServerRuntime"),
-    VsixBackend("kb-plugin-maven", "kb-maven-server", "kb-maven", "copyKbMavenServerRuntime")
+    VsixBackend("kb-plugin-maven", "kb-maven-server", "kb-maven", "copyKbMavenServerRuntime"),
+    VsixBackend("kb-maven-worker", "maven-worker", "kb-maven", "copyKbMavenWorkerRuntime")
 )
 
 val copyBackendTasks = vsixBackends.map { backend ->

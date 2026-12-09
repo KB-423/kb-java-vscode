@@ -13,6 +13,7 @@ public class ImportProjectParams {
     private List<String> profiles = new ArrayList<>();
     private String gradleHome;
     private String gradleUserHome;
+    private String mavenWorkerClasspath;
     private String vmOptions;
     private boolean offline;
     private boolean downloadSources;
@@ -94,6 +95,14 @@ public class ImportProjectParams {
 
     public void setGradleUserHome(String gradleUserHome) {
         this.gradleUserHome = gradleUserHome;
+    }
+
+    public String getMavenWorkerClasspath() {
+        return mavenWorkerClasspath;
+    }
+
+    public void setMavenWorkerClasspath(String mavenWorkerClasspath) {
+        this.mavenWorkerClasspath = mavenWorkerClasspath;
     }
 
     public String getVmOptions() {

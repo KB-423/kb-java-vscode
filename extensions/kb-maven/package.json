@@ -123,8 +123,8 @@
         "icon": "$(copy)"
       },
       {
-        "command": "kb.maven.runPluginExecution",
-        "title": "Run Plugin Execution",
+        "command": "kb.maven.runPluginGoal",
+        "title": "Run Maven Plugin Goal",
         "icon": "$(play)"
       },
       {
@@ -275,8 +275,8 @@
           "group": "inline"
         },
         {
-          "command": "kb.maven.runPluginExecution",
-          "when": "view == kbMavenProjects && viewItem == mavenPluginExecution",
+          "command": "kb.maven.runPluginGoal",
+          "when": "view == kbMavenProjects && viewItem == mavenPluginGoal",
           "group": "inline@1"
         },
         {

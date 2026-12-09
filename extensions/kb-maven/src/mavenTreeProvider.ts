@@ -31,12 +31,19 @@ export interface PluginExecutionInfo {
   inherited?: boolean;
 }
 
+export interface PluginGoalInfo {
+  goal: string;
+  description?: string;
+  phase?: string;
+}
+
 export interface PluginInfo {
   groupId: string;
   artifactId: string;
   version?: string;
   lifecycleBinding?: boolean;
   executions: PluginExecutionInfo[];
+  goals?: PluginGoalInfo[];
 }
 
 export interface RepositoryInfo {
@@ -92,26 +99,17 @@ export type MavenNode =
       modules: ModuleInfo[];
     }
   | { kind: 'lifecycleFolder'; context: WorkspaceContext; module: ModuleInfo; isRoot?: boolean }
-  | {
-      kind: 'lifecycleGroup';
-      context: WorkspaceContext;
-      module: ModuleInfo;
-      group: string;
-      tasks: BuildTaskInfo[];
-      isRoot?: boolean;
-    }
   | { kind: 'goal'; context: WorkspaceContext; module: ModuleInfo; task: BuildTaskInfo; isRoot?: boolean }
   | { kind: 'pluginsFolder'; context: WorkspaceContext; module: ModuleInfo; isRoot?: boolean }
   | { kind: 'plugin'; context: WorkspaceContext; module: ModuleInfo; plugin: PluginInfo }
   | {
-      kind: 'pluginExecution';
+      kind: 'pluginGoal';
       context: WorkspaceContext;
       module: ModuleInfo;
       plugin: PluginInfo;
-      execution: PluginExecutionInfo;
+      goal: PluginGoalInfo;
     }
   | { kind: 'repositoriesFolder'; context: WorkspaceContext }
-  | { kind: 'repositoryGroup'; context: WorkspaceContext; type: string; repositories: RepositoryInfo[] }
   | { kind: 'repository'; repository: RepositoryInfo }
   | { kind: 'depsFolder'; module: ModuleInfo }
   | { kind: 'depScopeGroup'; module: ModuleInfo; scope: string; dependencies: DependencyInfo[] }
@@ -137,39 +135,6 @@ export type MavenNode =
   | { kind: 'sourcesFolder'; module: ModuleInfo }
   | { kind: 'sourceRoot'; dirPath: string; isTest: boolean };
 
-const DEFAULT_LIFECYCLE: BuildTaskInfo[] = [
-  { name: 'pre-clean', path: 'pre-clean', group: 'clean', description: 'Execute before clean' },
-  { name: 'clean', path: 'clean', group: 'clean', description: 'Clean build output' },
-  { name: 'post-clean', path: 'post-clean', group: 'clean', description: 'Execute after clean' },
-  { name: 'validate', path: 'validate', group: 'default', description: 'Validate project' },
-  { name: 'initialize', path: 'initialize', group: 'default', description: 'Initialize build state' },
-  { name: 'generate-sources', path: 'generate-sources', group: 'default', description: 'Generate source code' },
-  { name: 'process-sources', path: 'process-sources', group: 'default', description: 'Process source code' },
-  { name: 'generate-resources', path: 'generate-resources', group: 'default', description: 'Generate resources' },
-  { name: 'process-resources', path: 'process-resources', group: 'default', description: 'Process resources' },
-  { name: 'compile', path: 'compile', group: 'default', description: 'Compile main sources' },
-  { name: 'process-classes', path: 'process-classes', group: 'default', description: 'Post-process classes' },
-  { name: 'generate-test-sources', path: 'generate-test-sources', group: 'default', description: 'Generate test sources' },
-  { name: 'process-test-sources', path: 'process-test-sources', group: 'default', description: 'Process test sources' },
-  { name: 'generate-test-resources', path: 'generate-test-resources', group: 'default', description: 'Generate test resources' },
-  { name: 'process-test-resources', path: 'process-test-resources', group: 'default', description: 'Process test resources' },
-  { name: 'test-compile', path: 'test-compile', group: 'default', description: 'Compile tests' },
-  { name: 'process-test-classes', path: 'process-test-classes', group: 'default', description: 'Post-process test classes' },
-  { name: 'test', path: 'test', group: 'default', description: 'Run unit tests' },
-  { name: 'prepare-package', path: 'prepare-package', group: 'default', description: 'Prepare package' },
-  { name: 'package', path: 'package', group: 'default', description: 'Package artifact' },
-  { name: 'pre-integration-test', path: 'pre-integration-test', group: 'default', description: 'Prepare integration tests' },
-  { name: 'integration-test', path: 'integration-test', group: 'default', description: 'Run integration tests' },
-  { name: 'post-integration-test', path: 'post-integration-test', group: 'default', description: 'Finalize integration tests' },
-  { name: 'verify', path: 'verify', group: 'default', description: 'Verify artifact' },
-  { name: 'install', path: 'install', group: 'default', description: 'Install to local repository' },
-  { name: 'deploy', path: 'deploy', group: 'default', description: 'Deploy to remote repository' },
-  { name: 'pre-site', path: 'pre-site', group: 'site', description: 'Prepare site generation' },
-  { name: 'site', path: 'site', group: 'site', description: 'Generate project site' },
-  { name: 'post-site', path: 'post-site', group: 'site', description: 'Finalize site generation' },
-  { name: 'site-deploy', path: 'site-deploy', group: 'site', description: 'Deploy project site' },
-];
-
 const BASIC_PHASES = new Set([
   'clean',
   'validate',
@@ -182,21 +147,19 @@ const BASIC_PHASES = new Set([
   'site',
 ]);
 
-const LIFECYCLE_LABELS: Record<string, string> = {
-  clean: 'Clean Lifecycle',
-  default: 'Default Lifecycle',
-  site: 'Site Lifecycle',
-};
-
-function pluginGoalTask(plugin: PluginInfo, goal: string): BuildTaskInfo {
-  const groupId = plugin.groupId || 'org.apache.maven.plugins';
-  const version = plugin.version ? `:${plugin.version}` : '';
-  return {
-    name: goal,
-    path: `${groupId}:${plugin.artifactId}${version}:${goal}`,
-    group: 'plugin',
-    description: `${plugin.artifactId}:${goal}`,
-  };
+function pluginGoals(plugin: PluginInfo): PluginGoalInfo[] {
+  const goals = new Map<string, PluginGoalInfo>();
+  for (const goal of plugin.goals ?? []) {
+    goals.set(goal.goal, goal);
+  }
+  for (const execution of plugin.executions ?? []) {
+    for (const goal of execution.goals ?? []) {
+      if (!goals.has(goal)) {
+        goals.set(goal, { goal, phase: execution.phase });
+      }
+    }
+  }
+  return Array.from(goals.values());
 }
 
 function dependencyScope(dependency: DependencyInfo): string {
@@ -372,15 +335,6 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         item.iconPath = new vscode.ThemeIcon('debug-restart');
         return item;
       }
-      case 'lifecycleGroup': {
-        const item = new vscode.TreeItem(
-          LIFECYCLE_LABELS[element.group] ?? element.group,
-          vscode.TreeItemCollapsibleState.Collapsed
-        );
-        item.description = `${element.tasks.length}`;
-        item.iconPath = new vscode.ThemeIcon('run');
-        return item;
-      }
       case 'goal': {
         const item = new vscode.TreeItem(element.task.name, vscode.TreeItemCollapsibleState.None);
         item.tooltip = element.task.description || element.task.path;
@@ -418,15 +372,19 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         return item;
       }
       case 'plugin': {
-        const hasExecutions = (element.plugin.executions?.length ?? 0) > 0;
+        const goalCount = pluginGoals(element.plugin).length;
         const item = new vscode.TreeItem(
           element.plugin.artifactId,
-          hasExecutions
+          goalCount > 0
             ? vscode.TreeItemCollapsibleState.Collapsed
             : vscode.TreeItemCollapsibleState.None
         );
-        item.description = element.plugin.version
-          ? element.plugin.version
+        const details = [
+          element.plugin.version,
+          goalCount > 0 ? `${goalCount} goal${goalCount === 1 ? '' : 's'}` : undefined,
+        ].filter(Boolean);
+        item.description = details.length > 0
+          ? details.join(' · ')
           : element.plugin.lifecycleBinding
             ? 'default binding'
             : 'version managed';
@@ -437,19 +395,20 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         item.iconPath = new vscode.ThemeIcon('package');
         return item;
       }
-      case 'pluginExecution': {
+      case 'pluginGoal': {
         const item = new vscode.TreeItem(
-          element.execution.id || element.execution.phase || 'execution',
-          (element.execution.goals?.length ?? 0) > 0
-            ? vscode.TreeItemCollapsibleState.Collapsed
-            : vscode.TreeItemCollapsibleState.None
+          element.goal.goal,
+          vscode.TreeItemCollapsibleState.None
         );
-        item.description = element.execution.phase
-          ? `phase: ${element.execution.phase}`
-          : '';
-        item.tooltip = `${element.plugin.artifactId}:${element.execution.goals.join(', ')}`;
-        item.iconPath = new vscode.ThemeIcon('symbol-event');
-        item.contextValue = 'mavenPluginExecution';
+        item.description = element.goal.phase ? `phase: ${element.goal.phase}` : '';
+        item.tooltip = element.goal.description || `${element.plugin.artifactId}:${element.goal.goal}`;
+        item.iconPath = new vscode.ThemeIcon('play-circle');
+        item.contextValue = 'mavenPluginGoal';
+        item.command = {
+          command: 'kb.maven.runPluginGoal',
+          title: 'Run Maven Plugin Goal',
+          arguments: [element],
+        };
         return item;
       }
       case 'repositoriesFolder': {
@@ -459,15 +418,6 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         );
         item.description = `${element.context.repositories?.length ?? 0}`;
         item.iconPath = new vscode.ThemeIcon('database');
-        return item;
-      }
-      case 'repositoryGroup': {
-        const item = new vscode.TreeItem(
-          element.type,
-          vscode.TreeItemCollapsibleState.Collapsed
-        );
-        item.description = `${element.repositories.length}`;
-        item.iconPath = new vscode.ThemeIcon('server');
         return item;
       }
       case 'repository': {
@@ -674,44 +624,18 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           module,
         }));
       case 'lifecycleFolder': {
-        const tasks = element.module.tasks && element.module.tasks.length > 0
-          ? element.module.tasks
-          : DEFAULT_LIFECYCLE;
+        const tasks = element.module.tasks ?? [];
         const visibleTasks = this.showBasicPhases()
           ? tasks.filter((task) => BASIC_PHASES.has(task.name))
           : tasks;
-        const groups = new Map<string, BuildTaskInfo[]>();
-        for (const task of visibleTasks) {
-          const group = task.group || 'default';
-          const entries = groups.get(group) ?? [];
-          entries.push(task);
-          groups.set(group, entries);
-        }
-        const order = ['clean', 'default', 'site'];
-        return Array.from(groups.entries())
-          .sort(([left], [right]) => {
-            const leftIndex = order.indexOf(left);
-            const rightIndex = order.indexOf(right);
-            return (leftIndex < 0 ? order.length : leftIndex)
-              - (rightIndex < 0 ? order.length : rightIndex);
-          })
-          .map(([group, groupTasks]) => ({
-            kind: 'lifecycleGroup',
-            context: element.context,
-            module: element.module,
-            group,
-            tasks: groupTasks,
-            isRoot: element.isRoot,
-          }));
-      }
-      case 'lifecycleGroup':
-        return element.tasks.map((task) => ({
+        return visibleTasks.map((task) => ({
           kind: 'goal',
           context: element.context,
           module: element.module,
           task,
           isRoot: element.isRoot,
         }));
+      }
       case 'pluginsFolder':
         return (element.module.plugins ?? []).map((plugin) => ({
           kind: 'plugin',
@@ -720,45 +644,27 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           plugin,
         }));
       case 'plugin':
-        return (element.plugin.executions ?? []).map((execution) => ({
-          kind: 'pluginExecution',
+        return pluginGoals(element.plugin).map((goal) => ({
+          kind: 'pluginGoal' as const,
           context: element.context,
           module: element.module,
           plugin: element.plugin,
-          execution,
-        }));
-      case 'pluginExecution':
-        return (element.execution.goals ?? []).map((goal) => ({
-          kind: 'goal',
-          context: element.context,
-          module: element.module,
-          task: pluginGoalTask(element.plugin, goal),
+          goal,
         }));
       case 'repositoriesFolder': {
-        const repositories = element.context.repositories ?? [];
-        const result: MavenNode[] = repositories
-          .filter((repository) => repository.type === 'local')
-          .map((repository) => ({ kind: 'repository', repository }));
-        const groups: Array<[string, string]> = [
-          ['central', 'Central'],
-          ['remote', 'Remote Repositories'],
-          ['plugin', 'Plugin Repositories'],
-        ];
-        for (const [type, label] of groups) {
-          const matching = repositories.filter((repository) => repository.type === type);
-          if (matching.length > 0) {
-            result.push({
-              kind: 'repositoryGroup',
-              context: element.context,
-              type: label,
-              repositories: matching,
-            });
-          }
-        }
-        return result;
+        const order: Record<string, number> = {
+          local: 0,
+          central: 1,
+          remote: 2,
+          plugin: 3,
+        };
+        return [...(element.context.repositories ?? [])]
+          .sort((left, right) =>
+            (order[left.type] ?? 4) - (order[right.type] ?? 4)
+            || left.id.localeCompare(right.id)
+          )
+          .map((repository) => ({ kind: 'repository' as const, repository }));
       }
-      case 'repositoryGroup':
-        return element.repositories.map((repository) => ({ kind: 'repository', repository }));
       case 'depsFolder': {
         if (element.module.dependencies && element.module.dependencies.length > 0) {
           const grouped = new Map<string, DependencyInfo[]>();
