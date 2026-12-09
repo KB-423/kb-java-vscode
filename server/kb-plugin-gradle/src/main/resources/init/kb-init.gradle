@@ -1,0 +1,208 @@
+import groovy.json.JsonOutput
+import org.gradle.api.Project
+import org.gradle.api.artifacts.Configuration
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+import org.gradle.api.tasks.SourceSet
+import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.tooling.provider.model.ToolingModelBuilder
+import org.gradle.tooling.provider.model.ToolingModelBuilderRegistry
+
+import javax.inject.Inject
+
+gradle.beforeProject { Project project ->
+    project.plugins.apply(KbModelRegisterPlugin)
+}
+
+class KbModelRegisterPlugin implements org.gradle.api.Plugin<Project> {
+    private final ToolingModelBuilderRegistry registry
+
+    @Inject
+    KbModelRegisterPlugin(ToolingModelBuilderRegistry registry) {
+        this.registry = registry
+    }
+
+    @Override
+    void apply(Project project) {
+        registry.register(new KbJsonModelBuilder())
+    }
+}
+
+class KbJsonModelImpl implements Serializable {
+    final String json
+
+    KbJsonModelImpl(String json) {
+        this.json = json
+    }
+
+    String getJson() {
+        return json
+    }
+}
+
+class KbJsonModelBuilder implements ToolingModelBuilder {
+    private static final Set<String> IGNORED_PREFIXES = [
+        'jacoco', 'checkstyle', 'spotbugs', 'pmd', 'detekt', 'ktlint',
+        'kotlinCompiler', 'kotlinNative', 'kotlinScriptDef', 'zinc',
+        'incrementalScala'
+    ] as Set
+
+    private static final Set<String> IGNORED_EXACT = [
+        'archives', 'default', 'signatures', 'runtimeElements', 'apiElements'
+    ] as Set
+
+    @Override
+    boolean canBuild(String modelName) {
+        return modelName == 'dev.kblang.gradle.KbProjectJsonModel'
+    }
+
+    @Override
+    Object buildAll(String modelName, Project project) {
+        def sourceSetsOut = []
+        def boundConfigs = [:]
+        def sourceSetContainer = project.extensions.findByType(SourceSetContainer)
+        if (sourceSetContainer != null) {
+            sourceSetContainer.each { SourceSet sourceSet ->
+                def sourceDirs = sourceSet.allJava.srcDirs.collect { it.absolutePath }
+                def kotlinExtension = sourceSet.extensions.findByName('kotlin')
+                if (kotlinExtension != null && kotlinExtension.metaClass.respondsTo(kotlinExtension, 'getSrcDirs')) {
+                    sourceDirs.addAll(kotlinExtension.srcDirs.collect { it.absolutePath })
+                }
+                sourceSetsOut << [
+                    name: sourceSet.name,
+                    sourceDirs: sourceDirs.unique(),
+                    resourceSrcDirs: sourceSet.resources.srcDirs.collect { it.absolutePath },
+                    classesDirs: sourceSet.output.classesDirs.files.collect { it.absolutePath },
+                    resourcesDir: sourceSet.output.resourcesDir?.absolutePath,
+                    compileClasspathConfig: sourceSet.compileClasspathConfigurationName,
+                    runtimeClasspathConfig: sourceSet.runtimeClasspathConfigurationName
+                ]
+                boundConfigs[sourceSet.compileClasspathConfigurationName] = [
+                    sourceSet: sourceSet.name,
+                    role: 'COMPILE'
+                ]
+                boundConfigs[sourceSet.runtimeClasspathConfigurationName] = [
+                    sourceSet: sourceSet.name,
+                    role: 'RUNTIME'
+                ]
+                if (sourceSet.annotationProcessorConfigurationName) {
+                    boundConfigs[sourceSet.annotationProcessorConfigurationName] = [
+                        sourceSet: sourceSet.name,
+                        role: 'ANNOTATION_PROCESSOR'
+                    ]
+                }
+            }
+        }
+
+        def configurationsOut = []
+        project.configurations.each { Configuration configuration ->
+            if (!configuration.canBeResolved) {
+                return
+            }
+            def binding = boundConfigs[configuration.name]
+            if (binding == null && isIgnoredToolConfiguration(configuration.name)) {
+                return
+            }
+            configurationsOut << resolveConfiguration(
+                configuration,
+                binding?.sourceSet,
+                binding?.role ?: 'CUSTOM'
+            )
+        }
+
+        def payload = [
+            projectPath: project.path,
+            projectDir: project.projectDir.absolutePath,
+            sourceSets: sourceSetsOut,
+            configurations: configurationsOut
+        ]
+        return new KbJsonModelImpl(JsonOutput.toJson(payload))
+    }
+
+    private static boolean isIgnoredToolConfiguration(String name) {
+        if (IGNORED_EXACT.contains(name)) {
+            return true
+        }
+        return IGNORED_PREFIXES.any { name.startsWith(it) }
+    }
+
+    private static Map resolveConfiguration(
+        Configuration configuration,
+        String sourceSet,
+        String role
+    ) {
+        def entries = []
+        def unresolved = []
+        def direct = []
+        try {
+            def view = configuration.incoming.artifactView { spec -> spec.lenient = true }
+            configuration.dependencies.each { dependency ->
+                direct << [
+                    group: dependency.group ?: '',
+                    name: dependency.name ?: '',
+                    version: dependency.version ?: ''
+                ]
+            }
+            view.artifacts.artifacts.each { artifact ->
+                def component = artifact.id.componentIdentifier
+                if (component instanceof ProjectComponentIdentifier) {
+                    entries << [
+                        kind: 'PROJECT',
+                        projectPath: component.projectPath,
+                        file: artifact.file?.absolutePath
+                    ]
+                } else if (component instanceof ModuleComponentIdentifier) {
+                    entries << [
+                        kind: 'MODULE',
+                        group: component.group,
+                        name: component.module,
+                        version: component.version,
+                        file: artifact.file?.absolutePath
+                    ]
+                } else {
+                    entries << [
+                        kind: 'FILE',
+                        name: artifact.file?.name,
+                        file: artifact.file?.absolutePath
+                    ]
+                }
+            }
+            configuration.incoming.resolutionResult.allDependencies.each { dependency ->
+                if (dependency instanceof UnresolvedDependencyResult) {
+                    unresolved << [
+                        requested: dependency.requested.displayName,
+                        reason: dependency.failure?.message ?: 'Unresolved dependency'
+                    ]
+                }
+            }
+            view.artifacts.failures.each { failure ->
+                unresolved << [
+                    requested: configuration.name,
+                    reason: failure.message ?: failure.class.simpleName
+                ]
+            }
+            return [
+                name: configuration.name,
+                sourceSet: sourceSet,
+                role: role,
+                resolved: unresolved.isEmpty(),
+                error: null,
+                entries: entries,
+                direct: direct,
+                unresolved: unresolved
+            ]
+        } catch (Exception error) {
+            return [
+                name: configuration.name,
+                sourceSet: sourceSet,
+                role: role,
+                resolved: false,
+                error: error.message ?: error.class.simpleName,
+                entries: [],
+                direct: [],
+                unresolved: []
+            ]
+        }
+    }
+}

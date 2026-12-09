@@ -13,9 +13,16 @@ export interface DependencyInfo {
   artifactId: string;
   version: string;
   scope?: string;
+  configurationName?: string;
   jarPath?: string;
   sourceJarPath?: string;
   children?: DependencyInfo[];
+}
+
+export interface BuildDiagnosticInfo {
+  code: string;
+  severity?: string;
+  message: string;
 }
 
 export interface ModuleInfo {
@@ -26,9 +33,16 @@ export interface ModuleInfo {
   resourceRoots: string[];
   classpath: string[];
   runtimeClasspath?: string[];
+  testClasspath?: string[];
+  testRuntimeClasspath?: string[];
   sourceJars: string[];
+  classesDirs?: string[];
+  resourcesDir?: string;
   tasks?: BuildTaskInfo[];
   dependencies?: DependencyInfo[];
+  diagnostics?: BuildDiagnosticInfo[];
+  activeVariant?: string;
+  availableVariants?: string[];
   outputDir?: string;
 }
 
@@ -42,8 +56,6 @@ export interface WorkspaceContext {
   importDurationMs?: number;
 }
 
-export type DependencyLifecycle = 'compile' | 'runtime' | 'testCompile' | 'testRuntime';
-
 export type GradleNode =
   | { kind: 'workspace'; context: WorkspaceContext }
   | { kind: 'module'; context: WorkspaceContext; module: ModuleInfo }
@@ -51,23 +63,13 @@ export type GradleNode =
   | { kind: 'taskGroup'; context: WorkspaceContext; module: ModuleInfo; group: string; tasks: BuildTaskInfo[]; isRoot?: boolean }
   | { kind: 'task'; context: WorkspaceContext; module: ModuleInfo; task: BuildTaskInfo; isRoot?: boolean }
   | { kind: 'depsFolder'; module: ModuleInfo }
-  | {
-      kind: 'depGroup';
-      module: ModuleInfo;
-      lifecycle: DependencyLifecycle;
-      dependencies: DependencyInfo[];
-    }
+  | { kind: 'depGroup'; module: ModuleInfo; name: string; dependencies: DependencyInfo[] }
+  | { kind: 'unresolvedGroup'; module: ModuleInfo }
+  | { kind: 'diagnostic'; diagnostic: BuildDiagnosticInfo }
   | { kind: 'depNode'; dep: DependencyInfo }
   | { kind: 'dep'; jarPath: string }
   | { kind: 'sourcesFolder'; module: ModuleInfo }
   | { kind: 'sourceRoot'; dirPath: string; isTest: boolean };
-
-const LIFECYCLE_LABELS: Record<DependencyLifecycle, string> = {
-  compile: 'Compile Classpath',
-  runtime: 'Runtime Classpath',
-  testCompile: 'Test Compile Classpath',
-  testRuntime: 'Test Runtime Classpath',
-};
 
 function dependencyKey(dep: DependencyInfo): string {
   return [dep.groupId, dep.artifactId, dep.version, dep.jarPath ?? ''].join(':');
@@ -79,54 +81,40 @@ function dependencyCount(module: ModuleInfo): number {
     : module.classpath.length;
 }
 
-function dependencyLifecycles(dep: DependencyInfo): DependencyLifecycle[] {
-  const scope = (dep.scope ?? 'COMPILE').toUpperCase().replace(/[-_\s]/g, '');
-  switch (scope) {
-    case 'PROVIDED':
-    case 'COMPILEONLY':
-      return ['compile'];
-    case 'RUNTIME':
-    case 'RUNTIMEONLY':
-      return ['runtime'];
-    case 'TEST':
-      return ['testCompile', 'testRuntime'];
-    case 'TESTRUNTIME':
-    case 'TESTRUNTIMEONLY':
-      return ['testRuntime'];
-    case 'TESTCOMPILE':
-    case 'TESTCOMPILEONLY':
-      return ['testCompile'];
-    case 'COMPILE':
-    case 'IMPLEMENTATION':
-    case 'API':
-    default:
-      return ['compile', 'runtime'];
-  }
-}
-
 function dependencyGroups(module: ModuleInfo): Array<{
-  lifecycle: DependencyLifecycle;
+  name: string;
   dependencies: DependencyInfo[];
 }> {
-  const groups = new Map<DependencyLifecycle, Map<string, DependencyInfo>>([
-    ['compile', new Map()],
-    ['runtime', new Map()],
-    ['testCompile', new Map()],
-    ['testRuntime', new Map()],
-  ]);
+  const groups = new Map<string, Map<string, DependencyInfo>>();
   for (const dep of module.dependencies ?? []) {
-    for (const lifecycle of dependencyLifecycles(dep)) {
-      groups.get(lifecycle)!.set(dependencyKey(dep), dep);
+    const name = dep.configurationName?.trim() || dep.scope?.trim();
+    if (!name) {
+      continue;
     }
+    const grouped = groups.get(name) ?? new Map<string, DependencyInfo>();
+    grouped.set(dependencyKey(dep), dep);
+    groups.set(name, grouped);
   }
-  return (['compile', 'runtime', 'testCompile', 'testRuntime'] as const)
-    .map((lifecycle) => ({
-      lifecycle,
-      dependencies: Array.from(groups.get(lifecycle)!.values()).sort((a, b) =>
+  return Array.from(groups.entries())
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, dependencies]) => ({
+      name,
+      dependencies: Array.from(dependencies.values()).sort((a, b) =>
         `${a.groupId}:${a.artifactId}`.localeCompare(`${b.groupId}:${b.artifactId}`)
       ),
-    }))
-    .filter((group) => group.dependencies.length > 0);
+    }));
+}
+
+function unresolvedDependencies(module: ModuleInfo): DependencyInfo[] {
+  return (module.dependencies ?? []).filter(
+    (dependency) => !dependency.configurationName?.trim() && !dependency.scope?.trim()
+  );
+}
+
+function hasUnresolvedOutput(module: ModuleInfo): boolean {
+  return (module.diagnostics ?? []).some(
+    (diagnostic) => diagnostic.code === 'UNRESOLVED_OUTPUT_DIR'
+  );
 }
 
 export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
@@ -173,7 +161,8 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           vscode.TreeItemCollapsibleState.Collapsed
         );
         const depCount = dependencyCount(element.module);
-        item.description = `${depCount} deps`;
+        const unresolved = hasUnresolvedOutput(element.module) ? ' · 输出目录未解析' : '';
+        item.description = `${depCount} deps${unresolved}`;
         item.tooltip = element.module.rootDir;
         item.iconPath = new vscode.ThemeIcon('symbol-module');
         item.contextValue = 'gradleModule';
@@ -212,12 +201,27 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         return item;
       }
       case 'depGroup': {
-        const item = new vscode.TreeItem(
-          LIFECYCLE_LABELS[element.lifecycle],
-          vscode.TreeItemCollapsibleState.Collapsed
-        );
+        const item = new vscode.TreeItem(element.name, vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${element.dependencies.length}`;
         item.iconPath = new vscode.ThemeIcon('folder-library');
+        return item;
+      }
+      case 'unresolvedGroup': {
+        const count = (element.module.diagnostics?.length ?? 0)
+          + unresolvedDependencies(element.module).length;
+        const item = new vscode.TreeItem('Unresolved', vscode.TreeItemCollapsibleState.Collapsed);
+        item.description = `${count}`;
+        item.iconPath = new vscode.ThemeIcon('warning');
+        return item;
+      }
+      case 'diagnostic': {
+        const item = new vscode.TreeItem(
+          element.diagnostic.code,
+          vscode.TreeItemCollapsibleState.None
+        );
+        item.description = element.diagnostic.message;
+        item.tooltip = element.diagnostic.message;
+        item.iconPath = new vscode.ThemeIcon('warning');
         return item;
       }
       case 'depNode': {
@@ -318,18 +322,37 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           isRoot: element.isRoot,
         }));
       case 'depsFolder': {
-        if (element.module.dependencies && element.module.dependencies.length > 0) {
-          return dependencyGroups(element.module).map((group) => ({
-            kind: 'depGroup',
+        if ((element.module.dependencies && element.module.dependencies.length > 0)
+          || (element.module.diagnostics && element.module.diagnostics.length > 0)) {
+          const result: GradleNode[] = [];
+          const unresolvedCount = (element.module.diagnostics?.length ?? 0)
+            + unresolvedDependencies(element.module).length;
+          if (unresolvedCount > 0) {
+            result.push({ kind: 'unresolvedGroup', module: element.module });
+          }
+          result.push(...dependencyGroups(element.module).map((group) => ({
+            kind: 'depGroup' as const,
             module: element.module,
-            lifecycle: group.lifecycle,
+            name: group.name,
             dependencies: group.dependencies,
-          }));
+          })));
+          return result;
         }
         return element.module.classpath.map((jarPath) => ({ kind: 'dep', jarPath }));
       }
       case 'depGroup':
         return element.dependencies.map((dep) => ({ kind: 'depNode', dep }));
+      case 'unresolvedGroup':
+        return [
+          ...(element.module.diagnostics ?? []).map((diagnostic) => ({
+            kind: 'diagnostic' as const,
+            diagnostic,
+          })),
+          ...unresolvedDependencies(element.module).map((dep) => ({
+            kind: 'depNode' as const,
+            dep,
+          })),
+        ];
       case 'sourcesFolder':
         return [
           ...element.module.sourceRoots.map(

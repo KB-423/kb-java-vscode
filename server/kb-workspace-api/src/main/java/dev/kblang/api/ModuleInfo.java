@@ -19,11 +19,18 @@ public class ModuleInfo {
     private List<String> resourceRoots = new ArrayList<>();
     private List<String> classpath = new ArrayList<>();
     private List<String> runtimeClasspath = new ArrayList<>();
+    private List<String> testClasspath = new ArrayList<>();
+    private List<String> testRuntimeClasspath = new ArrayList<>();
     private List<String> sourceJars = new ArrayList<>();
     private List<String> annotationProcessorPath = new ArrayList<>();
+    private List<String> classesDirs = new ArrayList<>();
+    private String resourcesDir;
     private List<BuildTaskInfo> tasks = new ArrayList<>();
     private List<DependencyInfo> dependencies = new ArrayList<>();
     private List<PluginInfo> plugins = new ArrayList<>();
+    private List<BuildDiagnosticInfo> diagnostics = new ArrayList<>();
+    private String activeVariant;
+    private List<String> availableVariants = new ArrayList<>();
     private String outputDir;
 
     public ModuleInfo() {
@@ -122,6 +129,22 @@ public class ModuleInfo {
         this.runtimeClasspath = runtimeClasspath != null ? runtimeClasspath : new ArrayList<>();
     }
 
+    public List<String> getTestClasspath() {
+        return testClasspath;
+    }
+
+    public void setTestClasspath(List<String> testClasspath) {
+        this.testClasspath = testClasspath != null ? testClasspath : new ArrayList<>();
+    }
+
+    public List<String> getTestRuntimeClasspath() {
+        return testRuntimeClasspath;
+    }
+
+    public void setTestRuntimeClasspath(List<String> testRuntimeClasspath) {
+        this.testRuntimeClasspath = testRuntimeClasspath != null ? testRuntimeClasspath : new ArrayList<>();
+    }
+
     public List<String> getSourceJars() {
         return sourceJars;
     }
@@ -136,6 +159,22 @@ public class ModuleInfo {
 
     public void setAnnotationProcessorPath(List<String> annotationProcessorPath) {
         this.annotationProcessorPath = annotationProcessorPath != null ? annotationProcessorPath : new ArrayList<>();
+    }
+
+    public List<String> getClassesDirs() {
+        return classesDirs;
+    }
+
+    public void setClassesDirs(List<String> classesDirs) {
+        this.classesDirs = classesDirs != null ? classesDirs : new ArrayList<>();
+    }
+
+    public String getResourcesDir() {
+        return resourcesDir;
+    }
+
+    public void setResourcesDir(String resourcesDir) {
+        this.resourcesDir = resourcesDir;
     }
 
     public List<BuildTaskInfo> getTasks() {
@@ -162,6 +201,30 @@ public class ModuleInfo {
         this.plugins = plugins != null ? plugins : new ArrayList<>();
     }
 
+    public List<BuildDiagnosticInfo> getDiagnostics() {
+        return diagnostics;
+    }
+
+    public void setDiagnostics(List<BuildDiagnosticInfo> diagnostics) {
+        this.diagnostics = diagnostics != null ? diagnostics : new ArrayList<>();
+    }
+
+    public String getActiveVariant() {
+        return activeVariant;
+    }
+
+    public void setActiveVariant(String activeVariant) {
+        this.activeVariant = activeVariant;
+    }
+
+    public List<String> getAvailableVariants() {
+        return availableVariants;
+    }
+
+    public void setAvailableVariants(List<String> availableVariants) {
+        this.availableVariants = availableVariants != null ? availableVariants : new ArrayList<>();
+    }
+
     public String getOutputDir() {
         return outputDir;
     }
@@ -184,8 +247,15 @@ public class ModuleInfo {
                 && Objects.equals(resourceRoots, that.resourceRoots)
                 && Objects.equals(classpath, that.classpath)
                 && Objects.equals(runtimeClasspath, that.runtimeClasspath)
+                && Objects.equals(testClasspath, that.testClasspath)
+                && Objects.equals(testRuntimeClasspath, that.testRuntimeClasspath)
                 && Objects.equals(sourceJars, that.sourceJars)
+                && Objects.equals(classesDirs, that.classesDirs)
+                && Objects.equals(resourcesDir, that.resourcesDir)
                 && Objects.equals(plugins, that.plugins)
+                && Objects.equals(diagnostics, that.diagnostics)
+                && Objects.equals(activeVariant, that.activeVariant)
+                && Objects.equals(availableVariants, that.availableVariants)
                 && Objects.equals(outputDir, that.outputDir);
     }
 
@@ -202,8 +272,15 @@ public class ModuleInfo {
                 resourceRoots,
                 classpath,
                 runtimeClasspath,
+                testClasspath,
+                testRuntimeClasspath,
                 sourceJars,
+                classesDirs,
+                resourcesDir,
                 plugins,
+                diagnostics,
+                activeVariant,
+                availableVariants,
                 outputDir
         );
     }

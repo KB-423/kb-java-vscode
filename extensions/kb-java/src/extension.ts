@@ -241,7 +241,11 @@ function findWorkspaceAndModule(
   return { ws, mod };
 }
 
-function collectLaunchClassPaths(ws: WorkspaceContext, mod?: ModuleInfo): string[] {
+function collectLaunchClassPaths(
+  ws: WorkspaceContext,
+  mod?: ModuleInfo,
+  isTestSource = false
+): string[] {
   const cpSet = new Set<string>();
   const addIfExists = (p?: string): void => {
     if (p && fs.existsSync(p)) {
@@ -253,7 +257,10 @@ function collectLaunchClassPaths(ws: WorkspaceContext, mod?: ModuleInfo): string
     if (m.outputDir) {
       outputCandidates.add(m.outputDir);
     }
-    if (m.rootDir) {
+    for (const classesDir of m.classesDirs ?? []) {
+      outputCandidates.add(classesDir);
+    }
+    if (ws.buildTool !== 'gradle' && m.rootDir) {
       outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'java', 'main'));
       outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'kotlin', 'main'));
       outputCandidates.add(path.join(m.rootDir, 'target', 'classes'));
@@ -266,11 +273,11 @@ function collectLaunchClassPaths(ws: WorkspaceContext, mod?: ModuleInfo): string
       }
     }
     if (addedOutput) {
-      // For Gradle, processed resources live in build/resources/main separately from build/classes/java/main.
+      // Gradle exposes processed resources separately from authoritative classesDirs.
       // For Maven, resources are already copied & filtered into target/classes; do NOT add raw src/main/resources
       // alongside target/classes or MyBatis/Spring will scan duplicate XML/YAML resources.
-      if (ws.buildTool === 'gradle' && m.rootDir) {
-        addIfExists(path.join(m.rootDir, 'build', 'resources', 'main'));
+      if (ws.buildTool === 'gradle') {
+        addIfExists(m.resourcesDir);
       }
     } else {
       for (const r of m.resourceRoots ?? []) {
@@ -287,7 +294,13 @@ function collectLaunchClassPaths(ws: WorkspaceContext, mod?: ModuleInfo): string
   }
   // Launch uses runtime classpath; semantic analysis/compilation uses the compile-oriented classpath.
   const runtimeEntries = (m: ModuleInfo): string[] =>
-    m.runtimeClasspath && m.runtimeClasspath.length > 0 ? m.runtimeClasspath : m.classpath;
+    isTestSource && m.testRuntimeClasspath && m.testRuntimeClasspath.length > 0
+      ? m.testRuntimeClasspath
+      : m.runtimeClasspath && m.runtimeClasspath.length > 0
+        ? m.runtimeClasspath
+        : isTestSource && m.testClasspath && m.testClasspath.length > 0
+          ? m.testClasspath
+          : m.classpath;
   const jarModules = mod && runtimeEntries(mod).length > 0 ? [mod] : ws.modules;
   for (const m of jarModules) {
     for (const entry of runtimeEntries(m)) {
@@ -598,8 +611,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbJava
       }
 
       if (ws) {
+        if (ws.buildTool === 'gradle'
+          && mod
+          && mod.sourceRoots.length > 0
+          && (mod.classesDirs?.length ?? 0) === 0) {
+          const detail = (mod.diagnostics ?? [])
+            .filter((diagnostic) => diagnostic.code === 'UNRESOLVED_OUTPUT_DIR')
+            .map((diagnostic) => diagnostic.message)
+            .join('\n');
+          void vscode.window.showErrorMessage(
+            `KB Java: Gradle output classes directories are unresolved for module ${mod.name}.`
+              + (detail ? `\n${detail}` : '')
+              + '\nRun Gradle classes / refresh the Gradle project before launching.',
+            'Open KB Gradle'
+          ).then((action) => {
+            if (action === 'Open KB Gradle') {
+              void vscode.commands.executeCommand('kb.gradle.refreshWorkspace');
+            }
+          });
+          return undefined;
+        }
         if (!Array.isArray(config.classPaths) || config.classPaths.length === 0) {
-          config.classPaths = collectLaunchClassPaths(ws, mod);
+          config.classPaths = collectLaunchClassPaths(
+            ws,
+            mod,
+            isTestSourcePath(activeFsPath, mod)
+          );
         }
         if (!Array.isArray(config.sourcePaths) || config.sourcePaths.length === 0) {
           config.sourcePaths = collectSourcePaths(ws);

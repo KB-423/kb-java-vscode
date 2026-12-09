@@ -74,6 +74,7 @@ subprojects {
 
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
+        systemProperty("kb.gradle.test.home", gradle.gradleHomeDir?.absolutePath ?: "")
     }
 
     dependencies {

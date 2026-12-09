@@ -13,8 +13,19 @@ export interface ModuleInfo {
   resourceRoots: string[];
   classpath: string[];
   runtimeClasspath?: string[];
+  testClasspath?: string[];
+  testRuntimeClasspath?: string[];
   sourceJars: string[];
+  classesDirs?: string[];
+  resourcesDir?: string;
   tasks?: BuildTaskInfo[];
+  diagnostics?: Array<{
+    code: string;
+    severity?: string;
+    message: string;
+  }>;
+  activeVariant?: string;
+  availableVariants?: string[];
   outputDir?: string;
 }
 

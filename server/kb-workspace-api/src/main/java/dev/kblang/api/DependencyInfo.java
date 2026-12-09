@@ -12,6 +12,7 @@ public class DependencyInfo {
     private String artifactId;
     private String version;
     private String scope;
+    private String configurationName;
     private String type;
     private String classifier;
     private boolean optional;
@@ -71,6 +72,14 @@ public class DependencyInfo {
 
     public void setScope(String scope) {
         this.scope = scope;
+    }
+
+    public String getConfigurationName() {
+        return configurationName;
+    }
+
+    public void setConfigurationName(String configurationName) {
+        this.configurationName = configurationName;
     }
 
     public String getType() {
@@ -153,6 +162,7 @@ public class DependencyInfo {
                 && Objects.equals(artifactId, that.artifactId)
                 && Objects.equals(version, that.version)
                 && Objects.equals(scope, that.scope)
+                && Objects.equals(configurationName, that.configurationName)
                 && Objects.equals(type, that.type)
                 && Objects.equals(classifier, that.classifier)
                 && optional == that.optional
@@ -169,6 +179,7 @@ public class DependencyInfo {
                 artifactId,
                 version,
                 scope,
+                configurationName,
                 type,
                 classifier,
                 optional,

@@ -64,7 +64,7 @@
       },
       {
         "command": "kb.gradle.refreshWorkspace",
-        "title": "Reload All Gradle Projects",
+        "title": "Reload All Gradle Projects (Online)",
         "icon": "$(refresh)"
       },
       {

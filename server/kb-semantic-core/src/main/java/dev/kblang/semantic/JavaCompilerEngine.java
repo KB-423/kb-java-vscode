@@ -19,6 +19,7 @@ import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.TreeScanner;
 import com.sun.source.util.Trees;
+import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionItemKind;
@@ -180,25 +181,27 @@ public class JavaCompilerEngine {
             return new CompileWorkspaceResult(true, false, 0, 0, System.currentTimeMillis() - startMs, List.of());
         }
 
-        // 1. Check whether any module with sources has an empty/missing outputDir (cold build needed)
+        // 1. Check whether any source module has authoritative classesDirs and compiled classes.
         List<File> allOutputDirs = new ArrayList<>();
         for (var mod : workspace.getModules()) {
-            if (mod.getOutputDir() != null) {
-                Path out = Path.of(mod.getOutputDir()).toAbsolutePath().normalize();
-                if (Files.isDirectory(out)) {
-                    allOutputDirs.add(out.toFile());
-                } else if (!mod.getSourceRoots().isEmpty()) {
+            List<Path> outputs = moduleOutputDirs(mod);
+            if (!mod.getSourceRoots().isEmpty()) {
+                if (outputs.isEmpty()) {
                     return new CompileWorkspaceResult(false, true, 0, 0,
                             System.currentTimeMillis() - startMs,
-                            List.of("Output directory missing for module " + mod.getName()));
+                            List.of("Output classes directories unresolved for module " + mod.getName()));
                 }
-            }
-            if (!mod.getSourceRoots().isEmpty() && mod.getOutputDir() != null) {
-                Path out = Path.of(mod.getOutputDir()).toAbsolutePath().normalize();
-                if (!hasAnyClassFile(out)) {
+                List<Path> existing = outputs.stream().filter(Files::isDirectory).toList();
+                if (existing.isEmpty()) {
                     return new CompileWorkspaceResult(false, true, 0, 0,
                             System.currentTimeMillis() - startMs,
-                            List.of("No compiled classes found in " + out));
+                            List.of("No compiled output directories found for module " + mod.getName()));
+                }
+                allOutputDirs.addAll(existing.stream().map(Path::toFile).toList());
+                if (!existing.stream().anyMatch(JavaCompilerEngine::hasAnyClassFile)) {
+                    return new CompileWorkspaceResult(false, true, 0, 0,
+                            System.currentTimeMillis() - startMs,
+                            List.of("No compiled classes found in " + existing));
                 }
             }
         }
@@ -219,10 +222,13 @@ public class JavaCompilerEngine {
 
         synchronized (compileLock) {
             for (var mod : workspace.getModules()) {
-                if (mod.getOutputDir() == null || mod.getSourceRoots().isEmpty()) {
+                Path outDir = javaOutputDir(mod);
+                if (outDir == null || mod.getSourceRoots().isEmpty()) {
                     continue;
                 }
-                Path outDir = Path.of(mod.getOutputDir()).toAbsolutePath().normalize();
+                Path resourceOutput = mod.getResourcesDir() != null
+                        ? Path.of(mod.getResourcesDir()).toAbsolutePath().normalize()
+                        : outDir;
 
                 // Sync modified resource files (skip files with Maven ${...} placeholders if already filtered)
                 for (String resRootStr : mod.getResourceRoots()) {
@@ -233,7 +239,7 @@ public class JavaCompilerEngine {
                     try (var stream = Files.walk(resRoot)) {
                         for (Path resFile : stream.filter(Files::isRegularFile).toList()) {
                             Path rel = resRoot.relativize(resFile);
-                            Path dest = outDir.resolve(rel);
+                            Path dest = resourceOutput.resolve(rel);
                             if (Files.isRegularFile(dest)
                                     && Files.getLastModifiedTime(resFile).toMillis()
                                     <= Files.getLastModifiedTime(dest).toMillis()) {
@@ -497,6 +503,33 @@ public class JavaCompilerEngine {
         } catch (IOException e) {
             return false;
         }
+    }
+
+    private static List<Path> moduleOutputDirs(ModuleInfo module) {
+        Set<Path> dirs = new java.util.LinkedHashSet<>();
+        if (module.getOutputDir() != null && !module.getOutputDir().isBlank()) {
+            dirs.add(Path.of(module.getOutputDir()).toAbsolutePath().normalize());
+        }
+        for (String classesDir : module.getClassesDirs()) {
+            if (classesDir != null && !classesDir.isBlank()) {
+                dirs.add(Path.of(classesDir).toAbsolutePath().normalize());
+            }
+        }
+        return new ArrayList<>(dirs);
+    }
+
+    private static Path javaOutputDir(ModuleInfo module) {
+        if (module.getOutputDir() != null && !module.getOutputDir().isBlank()) {
+            return Path.of(module.getOutputDir()).toAbsolutePath().normalize();
+        }
+        List<Path> outputs = moduleOutputDirs(module);
+        for (Path output : outputs) {
+            String normalized = output.toString().replace('\\', '/');
+            if (normalized.contains("/classes/java/")) {
+                return output;
+            }
+        }
+        return outputs.isEmpty() ? null : outputs.get(0);
     }
 
     public void invalidateSessionCache() {

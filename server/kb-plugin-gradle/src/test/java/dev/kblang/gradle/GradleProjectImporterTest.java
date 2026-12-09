@@ -1,6 +1,8 @@
 package dev.kblang.gradle;
 
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.rpc.ImportProjectParams;
+import org.gradle.tooling.GradleConnector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -40,7 +42,7 @@ class GradleProjectImporterTest {
         Files.writeString(srcDir.resolve("App.java"), "package demo; public class App {}");
 
         GradleProjectImporter importer = new GradleProjectImporter();
-        WorkspaceContext ctx = importer.importProject(tempDir);
+        WorkspaceContext ctx = importer.importProject(tempDir, testParams(tempDir));
 
         assertEquals("gradle", ctx.getBuildTool());
         assertFalse(ctx.getModules().isEmpty());
@@ -62,11 +64,92 @@ class GradleProjectImporterTest {
                 .anyMatch(cp -> cp.contains("slf4j-simple")));
         assertTrue(ctx.getModules().stream()
                 .filter(m -> !m.getSourceRoots().isEmpty())
-                .map(module -> Path.of(module.getOutputDir()).normalize().toString())
+                .flatMap(module -> module.getClassesDirs().stream())
+                .map(output -> Path.of(output).normalize().toString())
                 .anyMatch(output -> output.endsWith(Path.of("build/classes/java/main").toString())));
+        assertTrue(ctx.getModules().stream()
+                .filter(m -> !m.getSourceRoots().isEmpty())
+                .map(module -> module.getResourcesDir())
+                .anyMatch(output -> output != null
+                        && Path.of(output).normalize().toString()
+                        .endsWith(Path.of("build/resources/main").toString())));
         assertTrue(ctx.getModules().stream()
                 .flatMap(m -> m.getDependencies().stream())
                 .filter(dep -> "slf4j-simple".equals(dep.getArtifactId()))
                 .anyMatch(dep -> "RUNTIME".equals(dep.getScope())));
+    }
+
+    @Test
+    void usesAuthoritativeCustomBuildDirectoryAndConfigurations(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("settings.gradle.kts"),
+                "rootProject.name = \"custom-output\"");
+        Files.writeString(tempDir.resolve("build.gradle.kts"), """
+                plugins {
+                    java
+                }
+                repositories {
+                    mavenCentral()
+                }
+                layout.buildDirectory.set(layout.projectDirectory.dir("out/custom-build"))
+                val customRuntime by configurations.creating {
+                    isCanBeResolved = true
+                    isCanBeConsumed = false
+                }
+                sourceSets {
+                    main {
+                        java.setSrcDirs(listOf("src/main/custom/java"))
+                        output.setResourcesDir(file("out/custom-resources"))
+                    }
+                }
+                dependencies {
+                    customRuntime("org.slf4j:slf4j-api:2.0.16")
+                }
+                """);
+        Path source = tempDir.resolve("src/main/custom/java/demo/Custom.java");
+        Files.createDirectories(source.getParent());
+        Files.writeString(source, "package demo; public class Custom {}");
+
+        WorkspaceContext context = new GradleProjectImporter()
+                .importProject(tempDir, testParams(tempDir));
+        var module = context.getModules().stream()
+                .filter(candidate -> !candidate.getSourceRoots().isEmpty())
+                .findFirst()
+                .orElseThrow();
+
+        assertTrue(module.getClassesDirs().stream()
+                .map(Path::of)
+                .anyMatch(path -> path.normalize().endsWith(
+                        Path.of("out/custom-build/classes/java/main")
+                )));
+        assertNotNull(module.getResourcesDir());
+        assertTrue(Path.of(module.getResourcesDir()).normalize().endsWith(
+                Path.of("out/custom-resources")
+        ));
+        assertFalse(module.getClasspath().stream()
+                .anyMatch(entry -> entry.contains("slf4j-api")));
+        assertTrue(module.getDependencies().stream()
+                .anyMatch(dependency -> "slf4j-api".equals(dependency.getArtifactId())
+                        && "customRuntime".equals(dependency.getConfigurationName())));
+    }
+
+    private static ImportProjectParams testParams(Path root) throws Exception {
+        ImportProjectParams params = new ImportProjectParams(root.toString());
+        String configuredHome = System.getProperty("kb.gradle.test.home", "").trim();
+        if (!configuredHome.isBlank()) {
+            params.setGradleHome(configuredHome);
+            return params;
+        }
+        Path location = Path.of(
+                GradleConnector.class.getProtectionDomain().getCodeSource().getLocation().toURI()
+        ).toAbsolutePath();
+        Path directory = Files.isDirectory(location) ? location : location.getParent();
+        for (Path current = directory; current != null; current = current.getParent()) {
+            if (Files.isRegularFile(current.resolve("bin/gradle"))
+                    || Files.isRegularFile(current.resolve("bin/gradle.bat"))) {
+                params.setGradleHome(current.toString());
+                break;
+            }
+        }
+        return params;
     }
 }

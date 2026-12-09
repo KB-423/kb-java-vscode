@@ -484,7 +484,7 @@ async function importAllGradleFolders(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   treeProvider: GradleTreeProvider,
-  options: { forceRefresh?: boolean } = {}
+  options: { forceRefresh?: boolean; syncOnline?: boolean } = {}
 ): Promise<void> {
   if (options.forceRefresh === true) {
     output.show(true);
@@ -513,7 +513,8 @@ async function importAllGradleFolders(
   const gradleHome = cfg.get<string>('gradleHome', '').trim();
   const gradleUserHome = cfg.get<string>('gradleUserHome', '').trim();
   const vmOptions = cfg.get<string>('vmOptions', '').trim();
-  const offline = cfg.get<boolean>('offline', false);
+  const configuredOffline = cfg.get<boolean>('offline', false);
+  const offline = options.syncOnline ? false : configuredOffline;
 
   treeProvider.setOfflineMode(offline);
 
@@ -574,7 +575,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
       linkGradleProject(context, output, treeProvider)
     ),
     vscode.commands.registerCommand('kb.gradle.refreshWorkspace', () =>
-      importAllGradleFolders(context, output, treeProvider, { forceRefresh: true })
+      importAllGradleFolders(context, output, treeProvider, {
+        forceRefresh: true,
+        syncOnline: true,
+      })
     ),
     vscode.commands.registerCommand('kb.gradle.executeTask', () =>
       executeCustomTask(output, treeProvider)
