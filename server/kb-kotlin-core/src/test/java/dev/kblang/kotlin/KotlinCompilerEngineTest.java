@@ -2,10 +2,13 @@ package dev.kblang.kotlin;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonParser;
+import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.KotlinDslScriptInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import org.eclipse.lsp4j.DefinitionParams;
+import org.eclipse.lsp4j.Diagnostic;
+import org.eclipse.lsp4j.DiagnosticSeverity;
 import org.eclipse.lsp4j.Hover;
 import org.eclipse.lsp4j.Location;
 import org.eclipse.lsp4j.LocationLink;
@@ -30,6 +33,60 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KotlinCompilerEngineTest {
+
+    @Test
+    void kotlinDefinitionResolvesMavenReactorSiblingModules(@TempDir Path tempDir) throws Exception {
+        Path systemRoot = tempDir.resolve("imessage-system");
+        Path coreRoot = tempDir.resolve("wlwk-core");
+        Path systemSource = systemRoot.resolve("src/main/kotlin/demo");
+        Path coreSource = coreRoot.resolve("src/main/kotlin/demo");
+        Files.createDirectories(systemSource);
+        Files.createDirectories(coreSource);
+
+        Path systemUser = systemSource.resolve("SystemUser.kt");
+        String systemUserText = """
+                package demo
+                class SystemUser {
+                    fun label(): String = "system"
+                }
+                """;
+        Files.writeString(systemUser, systemUserText);
+        Path caller = coreSource.resolve("Caller.kt");
+        String callerText = """
+                package demo
+                fun use(user: SystemUser): String {
+                    return user.label()
+                }
+                """;
+        Files.writeString(caller, callerText);
+
+        WorkspaceContext context = new WorkspaceContext(
+                tempDir.toString(), tempDir.toString(), "maven"
+        );
+        context.setTargetJavaVersion("17");
+        ModuleInfo system = mavenModule("imessage-system", systemRoot);
+        ModuleInfo core = mavenModule("wlwk-core", coreRoot, system);
+        context.setModules(List.of(system, core));
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.updateWorkspace(context);
+        engine.openDocument(caller.toUri(), callerText);
+        engine.openDocument(systemUser.toUri(), systemUserText);
+
+        int line = 2;
+        int column = callerText.lines().skip(line).findFirst().orElseThrow().indexOf("label") + 1;
+        List<LocationLink> locations = engine.goToDefinitionLinks(caller.toUri(), new Position(line, column));
+        assertEquals(1, locations.size(), "Expected definition in the Maven reactor sibling");
+        assertTrue(locations.get(0).getTargetUri().endsWith("/imessage-system/src/main/kotlin/demo/SystemUser.kt"),
+                () -> "Expected imessage-system definition, got " + locations.get(0).getTargetUri());
+        assertEquals("label", textAt(callerText, locations.get(0).getOriginSelectionRange()));
+        assertEquals("label", textAt(systemUserText, locations.get(0).getTargetSelectionRange()));
+
+        List<Diagnostic> errors = engine.diagnose(caller.toUri()).stream()
+                .filter(diagnostic -> diagnostic.getSeverity() == DiagnosticSeverity.Error)
+                .toList();
+        assertTrue(errors.isEmpty(), () -> "Expected reactor sibling symbols to resolve, got " + errors);
+    }
 
     @Test
     void resolvesDefinitionInsideOwningModule(@TempDir Path tempDir) throws Exception {
@@ -499,6 +556,26 @@ class KotlinCompilerEngineTest {
         ModuleInfo module = new ModuleInfo(name, root.toString());
         module.setSourceRoots(List.of(root.resolve("src/main/kotlin").toString()));
         module.setLanguages(List.of("kotlin"));
+        return module;
+    }
+
+    /**
+     * Mirrors {@code MavenProjectImporter}: a reactor sibling keeps its real coordinates and has no
+     * classpath entry.
+     */
+    private static ModuleInfo mavenModule(String name, Path root, ModuleInfo... reactorDependencies) {
+        ModuleInfo module = module(name, root);
+        module.setGroupId("com.example.reactor");
+        for (ModuleInfo dependency : reactorDependencies) {
+            module.getDependencies().add(new DependencyInfo(
+                    module.getGroupId(),
+                    dependency.getName(),
+                    "1.0.0-SNAPSHOT",
+                    "compile",
+                    Path.of(dependency.getRootDir()).resolve("pom.xml").toString(),
+                    null
+            ));
+        }
         return module;
     }
 

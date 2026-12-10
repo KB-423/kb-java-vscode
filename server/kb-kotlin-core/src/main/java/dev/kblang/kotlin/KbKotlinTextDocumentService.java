@@ -56,6 +56,7 @@ import org.eclipse.lsp4j.TypeHierarchyPrepareParams;
 import org.eclipse.lsp4j.TypeHierarchySubtypesParams;
 import org.eclipse.lsp4j.TypeHierarchySupertypesParams;
 import org.eclipse.lsp4j.WorkspaceEdit;
+import org.eclipse.lsp4j.jsonrpc.CompletableFutures;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.lsp4j.jsonrpc.messages.Either3;
 import org.eclipse.lsp4j.services.LanguageClient;
@@ -67,10 +68,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 public class KbKotlinTextDocumentService implements TextDocumentService {
     private static final long DIAGNOSTIC_DEBOUNCE_MS = 220;
@@ -84,10 +87,30 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService requestExecutor = Executors.newFixedThreadPool(
+            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())),
+            r -> {
+                Thread t = new Thread(r, "kb-kotlin-lsp-worker");
+                t.setDaemon(true);
+                return t;
+            }
+    );
     private volatile LanguageClient client;
 
     public KbKotlinTextDocumentService(KotlinCompilerEngine engine) {
         this.engine = engine;
+    }
+
+    public void shutdown() {
+        diagScheduler.shutdownNow();
+        requestExecutor.shutdownNow();
+    }
+
+    private <T> CompletableFuture<T> runCancelable(Supplier<T> action) {
+        return CompletableFutures.computeAsync(requestExecutor, cancelChecker -> {
+            cancelChecker.checkCanceled();
+            return action.get();
+        });
     }
 
     public void setClient(LanguageClient client) {
@@ -146,7 +169,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> definition(
             DefinitionParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return Either.forRight(List.of());
@@ -157,7 +180,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends Location>> references(ReferenceParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return List.of();
@@ -171,7 +194,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> implementation(
             ImplementationParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return Either.forLeft(List.of());
             return Either.forLeft(engine.implementation(URI.create(rawUri), params.getPosition()));
@@ -182,7 +205,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either3<Range, PrepareRenameResult, PrepareRenameDefaultBehavior>> prepareRename(
             PrepareRenameParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return null;
             Range r = engine.prepareRename(URI.create(rawUri), params.getPosition());
@@ -192,7 +215,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<WorkspaceEdit> rename(RenameParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return new WorkspaceEdit();
@@ -203,7 +226,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<Hover> hover(HoverParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return null;
@@ -214,7 +237,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<Either<List<CompletionItem>, CompletionList>> completion(CompletionParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return Either.forLeft(List.of());

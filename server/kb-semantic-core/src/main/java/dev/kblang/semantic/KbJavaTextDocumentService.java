@@ -285,7 +285,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             if (!rawUri.startsWith("file:")) {
                 return Either.forLeft(List.of());
             }
-            return Either.forLeft(compilerEngine.complete(URI.create(rawUri), params.getPosition()));
+            // Marking the list incomplete makes VS Code ask again after each identifier character. The
+            // server can therefore rank fuzzy members and return exact replacement ranges.
+            List<CompletionItem> items = compilerEngine.complete(URI.create(rawUri), params.getPosition());
+            return Either.forRight(new CompletionList(true, items));
         });
     }
 
@@ -438,6 +441,20 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             if (!rawUri.startsWith("file:")) return List.of();
             return JavaIdeaFeatures.codeLens(compilerEngine, URI.create(rawUri));
         });
+    }
+
+    public void clearOpenDiagnostics() {
+        for (ScheduledFuture<?> future : pendingDiagnostics.values()) {
+            future.cancel(false);
+        }
+        pendingDiagnostics.clear();
+        LanguageClient c = this.client;
+        if (c == null) {
+            return;
+        }
+        for (URI uri : openUris) {
+            c.publishDiagnostics(new PublishDiagnosticsParams(uri.toString(), List.of()));
+        }
     }
 
     public void recheckOpenDocuments() {

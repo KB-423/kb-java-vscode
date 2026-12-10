@@ -51,6 +51,8 @@ public class GlobalClassIndex {
     private final Map<String, ClassEntry> workspaceClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jarClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jdkClasses = new ConcurrentHashMap<>();
+    private final Map<Path, Map<String, ClassEntry>> sourceRootClasses = new ConcurrentHashMap<>();
+    private final Map<Path, Map<String, ClassEntry>> jarFileClasses = new ConcurrentHashMap<>();
     private volatile boolean jdkIndexed = false;
 
     public void reindexWorkspaceAsync(WorkspaceIndex workspaceIndex) {
@@ -64,31 +66,36 @@ public class GlobalClassIndex {
         ensureJdkIndexed();
         Map<String, ClassEntry> newWs = new LinkedHashMap<>();
         Map<String, ClassEntry> newJars = new LinkedHashMap<>();
+        Map<Path, Map<String, ClassEntry>> newBySourceRoot = new LinkedHashMap<>();
+        Map<Path, Map<String, ClassEntry>> newByJar = new LinkedHashMap<>();
         Set<Path> scannedRoots = new java.util.LinkedHashSet<>();
         Set<Path> scannedJars = new java.util.LinkedHashSet<>();
 
         for (WorkspaceContext ctx : workspaceIndex.getWorkspaces()) {
             for (ModuleInfo mod : ctx.getModules()) {
-                for (String rootStr : mod.getSourceRoots()) {
-                    Path root = Path.of(rootStr).toAbsolutePath().normalize();
-                    if (scannedRoots.add(root)) {
-                        scanJavaSourceRoot(root, newWs);
-                    }
+                indexSourceRoots(mod.getSourceRoots(), scannedRoots, newBySourceRoot, newWs);
+                if (mod.getGeneratedSourceRoots() != null && !mod.getGeneratedSourceRoots().isEmpty()) {
+                    indexSourceRoots(mod.getGeneratedSourceRoots(), scannedRoots, newBySourceRoot, newWs);
+                } else if (mod.getRootDir() != null) {
+                    Path root = Path.of(mod.getRootDir());
+                    indexSourceRoots(List.of(
+                            root.resolve("target/generated-sources/annotations").toString(),
+                            root.resolve("build/generated/sources/annotationProcessor/java/main").toString()
+                    ), scannedRoots, newBySourceRoot, newWs);
                 }
-                if (mod.getGeneratedSourceRoots() != null) {
-                    for (String rootStr : mod.getGeneratedSourceRoots()) {
-                        Path root = Path.of(rootStr).toAbsolutePath().normalize();
-                        if (scannedRoots.add(root)) {
-                            scanJavaSourceRoot(root, newWs);
-                        }
-                    }
+                indexSourceRoots(mod.getTestSourceRoots(), scannedRoots, newBySourceRoot, null);
+                if (mod.getTestGeneratedSourceRoots() != null && !mod.getTestGeneratedSourceRoots().isEmpty()) {
+                    indexSourceRoots(mod.getTestGeneratedSourceRoots(), scannedRoots, newBySourceRoot, null);
+                } else if (mod.getRootDir() != null) {
+                    Path root = Path.of(mod.getRootDir());
+                    indexSourceRoots(List.of(
+                            root.resolve("target/generated-test-sources/test-annotations").toString(),
+                            root.resolve("build/generated/sources/annotationProcessor/java/test").toString()
+                    ), scannedRoots, newBySourceRoot, null);
                 }
-                for (String cpStr : mod.getClasspath()) {
-                    Path cp = Path.of(cpStr).toAbsolutePath().normalize();
-                    if (cpStr.endsWith(".jar") && Files.isRegularFile(cp) && scannedJars.add(cp)) {
-                        scanJar(cp, newJars);
-                    }
-                }
+
+                indexJars(mod.getClasspath(), scannedJars, newByJar, newJars);
+                indexJars(mod.getTestClasspath(), scannedJars, newByJar, null);
             }
         }
 
@@ -96,16 +103,88 @@ public class GlobalClassIndex {
         workspaceClasses.putAll(newWs);
         jarClasses.clear();
         jarClasses.putAll(newJars);
+        sourceRootClasses.clear();
+        sourceRootClasses.putAll(newBySourceRoot);
+        jarFileClasses.clear();
+        jarFileClasses.putAll(newByJar);
+    }
+
+    private static void indexSourceRoots(
+            List<String> rawRoots,
+            Set<Path> scannedRoots,
+            Map<Path, Map<String, ClassEntry>> bySourceRoot,
+            Map<String, ClassEntry> flatTarget
+    ) {
+        if (rawRoots == null) {
+            return;
+        }
+        for (String rootStr : rawRoots) {
+            Path root = Path.of(rootStr).toAbsolutePath().normalize();
+            if (scannedRoots.add(root)) {
+                Map<String, ClassEntry> perRoot = new LinkedHashMap<>();
+                scanJavaSourceRoot(root, perRoot);
+                if (!perRoot.isEmpty()) {
+                    bySourceRoot.put(root, perRoot);
+                    if (flatTarget != null) {
+                        for (Map.Entry<String, ClassEntry> e : perRoot.entrySet()) {
+                            flatTarget.putIfAbsent(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void indexJars(
+            List<String> rawJars,
+            Set<Path> scannedJars,
+            Map<Path, Map<String, ClassEntry>> byJar,
+            Map<String, ClassEntry> flatTarget
+    ) {
+        if (rawJars == null) {
+            return;
+        }
+        for (String cpStr : rawJars) {
+            Path cp = Path.of(cpStr).toAbsolutePath().normalize();
+            if (cpStr.endsWith(".jar") && Files.isRegularFile(cp) && scannedJars.add(cp)) {
+                Map<String, ClassEntry> perJar = new LinkedHashMap<>();
+                scanJar(cp, perJar);
+                if (!perJar.isEmpty()) {
+                    byJar.put(cp, perJar);
+                    if (flatTarget != null) {
+                        for (Map.Entry<String, ClassEntry> e : perJar.entrySet()) {
+                            flatTarget.putIfAbsent(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public List<ClassEntry> searchByPrefix(String prefix, String currentPackage, int limit) {
+        return searchByPrefix(prefix, currentPackage, limit, null, null);
+    }
+
+    /**
+     * Searches visible workspace source classes, visible dependency JAR classes, and JDK classes.
+     * When {@code visibleSourceRoots} / {@code visibleJars} are non-null, only classes from those
+     * roots/JARs are returned, enforcing strict module and main/test scope isolation.
+     */
+    public List<ClassEntry> searchByPrefix(
+            String prefix,
+            String currentPackage,
+            int limit,
+            Set<Path> visibleSourceRoots,
+            Set<Path> visibleJars
+    ) {
         ensureJdkIndexed();
         String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
-        List<ClassEntry> candidates = new ArrayList<>();
-        collectMatching(workspaceClasses, lower, candidates);
-        collectMatching(jarClasses, lower, candidates);
-        collectMatching(jdkClasses, lower, candidates);
+        Map<String, ClassEntry> dedup = new LinkedHashMap<>();
+        collectVisible(visibleSourceRoots, sourceRootClasses, workspaceClasses, lower, false, dedup);
+        collectVisible(visibleJars, jarFileClasses, jarClasses, lower, false, dedup);
+        collectMatchingDedup(jdkClasses, lower, false, dedup);
 
+        List<ClassEntry> candidates = new ArrayList<>(dedup.values());
         candidates.sort(Comparator
                 .comparingInt((ClassEntry e) -> score(e, lower, currentPackage))
                 .thenComparing(ClassEntry::simpleName)
@@ -117,14 +196,42 @@ public class GlobalClassIndex {
         return candidates;
     }
 
-    public List<ClassEntry> searchAnnotationsByPrefix(String prefix, String currentPackage, int limit) {
-        ensureJdkIndexed();
+    /**
+     * Searches only source classes.
+     */
+    public List<ClassEntry> searchWorkspaceByPrefix(String prefix, String currentPackage, int limit) {
         String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
         List<ClassEntry> candidates = new ArrayList<>();
-        collectMatchingAnnotations(workspaceClasses, lower, candidates);
-        collectMatchingAnnotations(jarClasses, lower, candidates);
-        collectMatchingAnnotations(jdkClasses, lower, candidates);
+        collectMatching(workspaceClasses, lower, candidates);
+        candidates.sort(Comparator
+                .comparingInt((ClassEntry e) -> score(e, lower, currentPackage))
+                .thenComparing(ClassEntry::simpleName)
+                .thenComparing(ClassEntry::fqn));
+        if (candidates.size() > limit) {
+            return candidates.subList(0, limit);
+        }
+        return candidates;
+    }
 
+    public List<ClassEntry> searchAnnotationsByPrefix(String prefix, String currentPackage, int limit) {
+        return searchAnnotationsByPrefix(prefix, currentPackage, limit, null, null);
+    }
+
+    public List<ClassEntry> searchAnnotationsByPrefix(
+            String prefix,
+            String currentPackage,
+            int limit,
+            Set<Path> visibleSourceRoots,
+            Set<Path> visibleJars
+    ) {
+        ensureJdkIndexed();
+        String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        Map<String, ClassEntry> dedup = new LinkedHashMap<>();
+        collectVisible(visibleSourceRoots, sourceRootClasses, workspaceClasses, lower, true, dedup);
+        collectVisible(visibleJars, jarFileClasses, jarClasses, lower, true, dedup);
+        collectMatchingDedup(jdkClasses, lower, true, dedup);
+
+        List<ClassEntry> candidates = new ArrayList<>(dedup.values());
         candidates.sort(Comparator
                 .comparingInt((ClassEntry e) -> scoreAnnotation(e, lower, currentPackage))
                 .thenComparing(ClassEntry::simpleName)
@@ -136,15 +243,38 @@ public class GlobalClassIndex {
         return candidates;
     }
 
-    private static void collectMatchingAnnotations(
+    private static void collectVisible(
+            Set<Path> visibleKeys,
+            Map<Path, Map<String, ClassEntry>> scopedMap,
+            Map<String, ClassEntry> fallbackAll,
+            String lowerPrefix,
+            boolean annotationsOnly,
+            Map<String, ClassEntry> out
+    ) {
+        if (visibleKeys == null) {
+            collectMatchingDedup(fallbackAll, lowerPrefix, annotationsOnly, out);
+            return;
+        }
+        for (Path key : visibleKeys) {
+            Map<String, ClassEntry> bucket = scopedMap.get(key.toAbsolutePath().normalize());
+            if (bucket != null) {
+                collectMatchingDedup(bucket, lowerPrefix, annotationsOnly, out);
+            }
+        }
+    }
+
+    private static void collectMatchingDedup(
             Map<String, ClassEntry> map,
             String lowerPrefix,
-            List<ClassEntry> out
+            boolean annotationsOnly,
+            Map<String, ClassEntry> out
     ) {
         for (ClassEntry e : map.values()) {
-            if (e.isAnnotation() && (lowerPrefix.isEmpty()
-                    || e.simpleName().toLowerCase(Locale.ROOT).startsWith(lowerPrefix))) {
-                out.add(e);
+            if (annotationsOnly && !e.isAnnotation()) {
+                continue;
+            }
+            if (lowerPrefix.isEmpty() || e.simpleName().toLowerCase(Locale.ROOT).startsWith(lowerPrefix)) {
+                out.putIfAbsent(e.fqn(), e);
             }
         }
     }
@@ -161,25 +291,54 @@ public class GlobalClassIndex {
     }
 
     public List<ClassEntry> findExactBySimpleName(String simpleName) {
+        return findExactBySimpleName(simpleName, null, null);
+    }
+
+    public List<ClassEntry> findExactBySimpleName(
+            String simpleName,
+            Set<Path> visibleSourceRoots,
+            Set<Path> visibleJars
+    ) {
         ensureJdkIndexed();
-        List<ClassEntry> matches = new ArrayList<>();
-        for (ClassEntry e : workspaceClasses.values()) {
-            if (e.simpleName().equals(simpleName)) {
-                matches.add(e);
-            }
-        }
-        for (ClassEntry e : jarClasses.values()) {
-            if (e.simpleName().equals(simpleName)) {
-                matches.add(e);
-            }
-        }
+        Map<String, ClassEntry> dedup = new LinkedHashMap<>();
+        collectExactVisible(visibleSourceRoots, sourceRootClasses, workspaceClasses, simpleName, dedup);
+        collectExactVisible(visibleJars, jarFileClasses, jarClasses, simpleName, dedup);
         for (ClassEntry e : jdkClasses.values()) {
             if (e.simpleName().equals(simpleName)) {
-                matches.add(e);
+                dedup.putIfAbsent(e.fqn(), e);
             }
         }
+        List<ClassEntry> matches = new ArrayList<>(dedup.values());
         matches.sort(Comparator.comparingInt(e -> score(e, simpleName.toLowerCase(Locale.ROOT), "")));
         return matches;
+    }
+
+    private static void collectExactVisible(
+            Set<Path> visibleKeys,
+            Map<Path, Map<String, ClassEntry>> scopedMap,
+            Map<String, ClassEntry> fallbackAll,
+            String simpleName,
+            Map<String, ClassEntry> out
+    ) {
+        if (visibleKeys == null) {
+            for (ClassEntry e : fallbackAll.values()) {
+                if (e.simpleName().equals(simpleName)) {
+                    out.putIfAbsent(e.fqn(), e);
+                }
+            }
+            return;
+        }
+        for (Path key : visibleKeys) {
+            Map<String, ClassEntry> bucket = scopedMap.get(key.toAbsolutePath().normalize());
+            if (bucket == null) {
+                continue;
+            }
+            for (ClassEntry e : bucket.values()) {
+                if (e.simpleName().equals(simpleName)) {
+                    out.putIfAbsent(e.fqn(), e);
+                }
+            }
+        }
     }
 
     public List<ClassEntry> searchWorkspaceSymbols(String query, int limit) {

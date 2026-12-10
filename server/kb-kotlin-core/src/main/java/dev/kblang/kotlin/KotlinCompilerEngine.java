@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiFile;
 import org.jetbrains.kotlin.com.intellij.psi.PsiRecursiveElementWalkingVisitor;
 import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil;
 import dev.kblang.api.KotlinDslScriptInfo;
+import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
@@ -302,25 +303,27 @@ public class KotlinCompilerEngine {
 
     public void applyIncrementalChanges(URI uri, List<TextDocumentContentChangeEvent> changes) {
         URI normalized = normalizeUri(uri);
-        String text = readCurrentContent(normalized);
-        if (text == null) {
-            text = "";
-        }
-        for (TextDocumentContentChangeEvent change : changes) {
-            Range range = change.getRange();
-            if (range == null) {
-                text = change.getText();
-            } else {
-                int start = positionToOffset(text, range.getStart());
-                int end = positionToOffset(text, range.getEnd());
-                if (start >= 0 && end >= start && end <= text.length()) {
-                    text = text.substring(0, start) + change.getText() + text.substring(end);
-                } else {
+        openDocuments.compute(normalized, (key, existing) -> {
+            String text = existing != null ? existing : readPersistedContent(normalized);
+            if (text == null) {
+                text = "";
+            }
+            for (TextDocumentContentChangeEvent change : changes) {
+                Range range = change.getRange();
+                if (range == null) {
                     text = change.getText();
+                } else {
+                    int start = positionToOffset(text, range.getStart());
+                    int end = positionToOffset(text, range.getEnd());
+                    if (start >= 0 && end >= start && end <= text.length()) {
+                        text = text.substring(0, start) + change.getText() + text.substring(end);
+                    } else {
+                        text = change.getText();
+                    }
                 }
             }
-        }
-        openDocuments.put(normalized, text);
+            return text;
+        });
         stateRevision.incrementAndGet();
     }
 
@@ -715,20 +718,37 @@ public class KotlinCompilerEngine {
             Class<?> owner = Class.forName(ownerFqn, false, loader);
             String getter = null;
             String setter = null;
-            for (Method method : owner.getMethods()) {
-                if (Modifier.isStatic(method.getModifiers())) {
+            java.util.ArrayDeque<Class<?>> hierarchy = new java.util.ArrayDeque<>();
+            Set<Class<?>> visitedTypes = new java.util.LinkedHashSet<>();
+            hierarchy.add(owner);
+            while (!hierarchy.isEmpty()) {
+                Class<?> type = hierarchy.removeFirst();
+                if (!visitedTypes.add(type)) {
                     continue;
                 }
-                String candidate = propertyNameForMethod(method);
-                if (!propertyName.equals(candidate)) {
-                    continue;
+                for (Method method : type.getDeclaredMethods()) {
+                    if (Modifier.isStatic(method.getModifiers()) || method.isSynthetic() || method.isBridge()) {
+                        continue;
+                    }
+                    String candidate = propertyNameForMethod(method);
+                    if (!propertyName.equals(candidate)) {
+                        continue;
+                    }
+                    if (getter == null
+                            && method.getParameterCount() == 0
+                            && method.getReturnType() != Void.TYPE) {
+                        getter = method.getName();
+                    } else if (setter == null
+                            && method.getParameterCount() == 1
+                            && method.getName().startsWith("set")) {
+                        setter = method.getName();
+                    }
                 }
-                if (method.getParameterCount() == 0
-                        && method.getReturnType() != Void.TYPE) {
-                    getter = method.getName();
-                } else if (method.getParameterCount() == 1
-                        && method.getName().startsWith("set")) {
-                    setter = method.getName();
+                if (type.getSuperclass() != null && type.getSuperclass() != Object.class) {
+                    hierarchy.addLast(type.getSuperclass());
+                }
+                for (Class<?> iface : type.getInterfaces()) {
+                    hierarchy.addLast(iface);
                 }
             }
             if (getter != null || setter != null) {
@@ -852,8 +872,9 @@ public class KotlinCompilerEngine {
         if (position.getLine() < 0 || position.getLine() >= lines.length) {
             return List.of();
         }
-        String line = lines[position.getLine()];
-        int col = Math.min(position.getCharacter(), line.length());
+        String rawLine = lines[position.getLine()];
+        String line = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
+        int col = Math.min(Math.max(0, position.getCharacter()), line.length());
         String before = line.substring(0, col);
         String prefix = extractTrailingIdentifier(before);
         String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
@@ -1579,6 +1600,31 @@ public class KotlinCompilerEngine {
             DeclarationDescriptor descriptor,
             List<File> classpath
     ) {
+        // Handle top-level & extension functions/properties in JARs (Kotlin FileFacade / JvmPackagePartSource)
+        if (descriptor instanceof org.jetbrains.kotlin.serialization.deserialization.descriptors.DeserializedMemberDescriptor deserialized) {
+            org.jetbrains.kotlin.serialization.deserialization.descriptors.DeserializedContainerSource container =
+                    deserialized.getContainerSource();
+            if (container instanceof org.jetbrains.kotlin.load.kotlin.JvmPackagePartSource pkgPart) {
+                KotlinJvmBinaryClass known = pkgPart.getKnownJvmBinaryClass();
+                if (known != null && known.getLocation() != null && known.getLocation().contains("!/")) {
+                    int bang = known.getLocation().indexOf("!/");
+                    String kbUri = "kb-jar://" + known.getLocation().substring(0, bang)
+                            + "!/" + known.getLocation().substring(bang + 2);
+                    return Optional.of(resolveExternalLocation(descriptor, kbUri));
+                }
+                org.jetbrains.kotlin.resolve.jvm.JvmClassName facade = pkgPart.getFacadeClassName() != null
+                        ? pkgPart.getFacadeClassName()
+                        : pkgPart.getClassName();
+                if (facade != null) {
+                    String internalPath = facade.getInternalName() + ".class";
+                    Optional<Location> located = locateClassInClasspath(descriptor, internalPath, classpath);
+                    if (located.isPresent()) {
+                        return located;
+                    }
+                }
+            }
+        }
+
         DeclarationDescriptor current = descriptor;
         while (current != null && !(current instanceof ClassDescriptor)) {
             current = current.getContainingDeclaration();
@@ -1599,6 +1645,23 @@ public class KotlinCompilerEngine {
         }
         FqName fqName = DescriptorUtilsKt.getFqNameSafe(cd);
         String internalPath = fqName.asString().replace('.', '/') + ".class";
+        Optional<Location> located = locateClassInClasspath(descriptor, internalPath, classpath);
+        if (located.isPresent()) {
+            return located;
+        }
+        if (fqName.asString().startsWith("java.") || fqName.asString().startsWith("javax.")) {
+            return Optional.of(resolveExternalLocation(
+                    descriptor, "kb-jar://jrt/java.base/" + internalPath
+            ));
+        }
+        return Optional.empty();
+    }
+
+    private Optional<Location> locateClassInClasspath(
+            DeclarationDescriptor descriptor,
+            String internalPath,
+            List<File> classpath
+    ) {
         for (File cpFile : classpath) {
             if (cpFile.isFile() && cpFile.getName().endsWith(".jar")) {
                 try (java.util.jar.JarFile jar = new java.util.jar.JarFile(cpFile)) {
@@ -1608,12 +1671,12 @@ public class KotlinCompilerEngine {
                     }
                 } catch (IOException ignored) {
                 }
+            } else if (cpFile.isDirectory()) {
+                Path classFile = cpFile.toPath().resolve(internalPath);
+                if (Files.isRegularFile(classFile)) {
+                    return Optional.of(resolveExternalLocation(descriptor, classFile.toUri().toString()));
+                }
             }
-        }
-        if (fqName.asString().startsWith("java.") || fqName.asString().startsWith("javax.")) {
-            return Optional.of(resolveExternalLocation(
-                    descriptor, "kb-jar://jrt/java.base/" + internalPath
-            ));
         }
         return Optional.empty();
     }
@@ -1875,8 +1938,13 @@ public class KotlinCompilerEngine {
             return List.of();
         }
         Map<String, ModuleInfo> byName = new LinkedHashMap<>();
+        Map<String, ModuleInfo> byCoordinates = new LinkedHashMap<>();
         for (ModuleInfo candidate : ws.getModules()) {
             byName.put(candidate.getName(), candidate);
+            if (candidate.getGroupId() != null && !candidate.getGroupId().isBlank()
+                    && candidate.getName() != null) {
+                byCoordinates.putIfAbsent(candidate.getGroupId() + ":" + candidate.getName(), candidate);
+            }
         }
         List<ModuleInfo> result = new ArrayList<>();
         Set<String> visited = new LinkedHashSet<>();
@@ -1885,19 +1953,53 @@ public class KotlinCompilerEngine {
         visited.add(module.getName());
         while (!queue.isEmpty()) {
             ModuleInfo current = queue.removeFirst();
-            for (var dependency : current.getDependencies()) {
-                if (!"project".equals(dependency.getGroupId())) {
-                    continue;
-                }
-                ModuleInfo target = byName.get(dependency.getArtifactId());
-                if (target == null || !visited.add(target.getName())) {
-                    continue;
-                }
+            collectProjectTargetsFromDeps(current.getDependencies(), byName, byCoordinates, visited, result, queue);
+        }
+        return result;
+    }
+
+    private static void collectProjectTargetsFromDeps(
+            List<DependencyInfo> dependencies,
+            Map<String, ModuleInfo> byName,
+            Map<String, ModuleInfo> byCoordinates,
+            Set<String> visited,
+            List<ModuleInfo> result,
+            ArrayDeque<ModuleInfo> queue
+    ) {
+        if (dependencies == null) {
+            return;
+        }
+        for (DependencyInfo dependency : dependencies) {
+            if (dependency == null) {
+                continue;
+            }
+            ModuleInfo target = workspaceModule(byName, byCoordinates, dependency);
+            if (target != null && visited.add(target.getName())) {
                 result.add(target);
                 queue.addLast(target);
             }
+            if (dependency.getChildren() != null && !dependency.getChildren().isEmpty()) {
+                collectProjectTargetsFromDeps(dependency.getChildren(), byName, byCoordinates, visited, result, queue);
+            }
         }
-        return result;
+    }
+
+    private static ModuleInfo workspaceModule(
+            Map<String, ModuleInfo> byName,
+            Map<String, ModuleInfo> byCoordinates,
+            DependencyInfo dependency
+    ) {
+        if (dependency == null) {
+            return null;
+        }
+        if ("project".equals(dependency.getGroupId())) {
+            return byName.get(dependency.getArtifactId());
+        }
+        if (dependency.getGroupId() == null || dependency.getGroupId().isBlank()
+                || dependency.getArtifactId() == null || dependency.getArtifactId().isBlank()) {
+            return null;
+        }
+        return byCoordinates.get(dependency.getGroupId() + ":" + dependency.getArtifactId());
     }
 
     private String readCurrentContent(URI normalized) {
@@ -1963,9 +2065,12 @@ public class KotlinCompilerEngine {
         int line = 0;
         int col = 0;
         for (int i = 0; i < clamped; i++) {
-            if (text.charAt(i) == '\n') {
+            char c = text.charAt(i);
+            if (c == '\n') {
                 line++;
                 col = 0;
+            } else if (c == '\r' && i + 1 < text.length() && text.charAt(i + 1) == '\n') {
+                // Do not count CR in CRLF towards UTF-16 column width
             } else {
                 col++;
             }
@@ -1974,9 +2079,13 @@ public class KotlinCompilerEngine {
     }
 
     private static int positionToOffset(String text, Position pos) {
+        if (pos == null || pos.getLine() < 0 || pos.getCharacter() < 0) {
+            return -1;
+        }
         int line = 0;
         int i = 0;
-        while (line < pos.getLine() && i < text.length()) {
+        int len = text.length();
+        while (line < pos.getLine() && i < len) {
             if (text.charAt(i++) == '\n') {
                 line++;
             }
@@ -1984,7 +2093,15 @@ public class KotlinCompilerEngine {
         if (line != pos.getLine()) {
             return -1;
         }
-        return Math.min(text.length(), i + pos.getCharacter());
+        int lineEnd = i;
+        while (lineEnd < len) {
+            char c = text.charAt(lineEnd);
+            if (c == '\n' || c == '\r') {
+                break;
+            }
+            lineEnd++;
+        }
+        return Math.min(lineEnd, i + pos.getCharacter());
     }
 
     private static String extractTrailingIdentifier(String before) {

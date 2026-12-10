@@ -438,6 +438,9 @@ public class MavenProjectImporter implements ProjectImporter {
         }
 
         Set<String> classpath = new LinkedHashSet<>();
+        Set<String> runtimeClasspath = new LinkedHashSet<>();
+        Set<String> testClasspath = new LinkedHashSet<>();
+        Set<String> testRuntimeClasspath = new LinkedHashSet<>();
         Set<String> sourceJars = new LinkedHashSet<>();
         Map<String, String> resolvedSourceMap = new HashMap<>();
 
@@ -474,6 +477,11 @@ public class MavenProjectImporter implements ProjectImporter {
             }
 
             if (depResult != null) {
+                Map<String, Set<String>> scopesByJar = new LinkedHashMap<>();
+                if (depResult.getRoot() != null) {
+                    collectScopesByJar(depResult.getRoot(), reactorCoords, scopesByJar);
+                }
+
                 int resolvedCount = 0;
                 for (ArtifactResult artifactResult : depResult.getArtifactResults()) {
                     Artifact resolved = artifactResult.getArtifact();
@@ -488,10 +496,11 @@ public class MavenProjectImporter implements ProjectImporter {
                         continue;
                     }
                     String jarPath = resolved.getFile().toPath().toAbsolutePath().normalize().toString();
-                    classpath.add(jarPath);
+                    Set<String> scopes = scopesByJar.getOrDefault(jarPath, Set.of(JavaScopes.COMPILE));
+                    bucketJarByScopes(jarPath, scopes, classpath, runtimeClasspath, testClasspath, testRuntimeClasspath);
                     resolvedCount++;
                     System.err.println("[kb-maven-server] Resolved " + artifactCoordinate(resolved)
-                            + " -> " + jarPath);
+                            + " -> " + jarPath + " (scopes=" + scopes + ")");
                     Optional<String> srcOpt = resolveSourcesJar(
                             repoSystem, session, remoteRepos, resolved, downloadSources
                     );
@@ -510,7 +519,11 @@ public class MavenProjectImporter implements ProjectImporter {
                     }
                 }
                 System.err.println("[kb-maven-server] Dependency resolution complete for " + name
-                        + ": classpathEntries=" + resolvedCount
+                        + ": compile=" + classpath.size()
+                        + ", runtime=" + runtimeClasspath.size()
+                        + ", testCompile=" + testClasspath.size()
+                        + ", testRuntime=" + testRuntimeClasspath.size()
+                        + ", totalResolved=" + resolvedCount
                         + ", sourceJars=" + sourceJars.size());
             }
         }
@@ -519,6 +532,9 @@ public class MavenProjectImporter implements ProjectImporter {
         info.getTestSourceRoots().addAll(testSourceRoots);
         info.getResourceRoots().addAll(resourceRoots);
         info.getClasspath().addAll(classpath);
+        info.getRuntimeClasspath().addAll(runtimeClasspath);
+        info.getTestClasspath().addAll(testClasspath);
+        info.getTestRuntimeClasspath().addAll(testRuntimeClasspath);
         info.getSourceJars().addAll(sourceJars);
 
         // Extract maven-compiler-plugin <annotationProcessorPaths> and <generatedSourcesDirectory>
@@ -547,6 +563,64 @@ public class MavenProjectImporter implements ProjectImporter {
                 + ", plugins=" + info.getPlugins().size()
                 + ", annotationProcessors=" + info.getAnnotationProcessorPath().size() + ")");
         return info;
+    }
+
+    private static void collectScopesByJar(
+            DependencyNode node,
+            Set<String> reactorCoords,
+            Map<String, Set<String>> out
+    ) {
+        if (node == null) {
+            return;
+        }
+        if (node.getDependency() != null && node.getDependency().getArtifact() != null) {
+            Artifact a = node.getDependency().getArtifact();
+            if (a.getFile() != null && a.getFile().exists()
+                    && !"pom".equalsIgnoreCase(a.getExtension())
+                    && !reactorCoords.contains(a.getGroupId() + ":" + a.getArtifactId())) {
+                String jarPath = a.getFile().toPath().toAbsolutePath().normalize().toString();
+                String rawScope = node.getDependency().getScope();
+                String scope = (rawScope == null || rawScope.isBlank())
+                        ? JavaScopes.COMPILE
+                        : rawScope.trim().toLowerCase(java.util.Locale.ROOT);
+                out.computeIfAbsent(jarPath, k -> new LinkedHashSet<>()).add(scope);
+            }
+        }
+        for (DependencyNode child : node.getChildren()) {
+            collectScopesByJar(child, reactorCoords, out);
+        }
+    }
+
+    private static void bucketJarByScopes(
+            String jarPath,
+            Set<String> scopes,
+            Set<String> compileCp,
+            Set<String> runtimeCp,
+            Set<String> testCompileCp,
+            Set<String> testRuntimeCp
+    ) {
+        for (String scope : scopes) {
+            switch (scope) {
+                case JavaScopes.PROVIDED, JavaScopes.SYSTEM -> {
+                    compileCp.add(jarPath);
+                    testCompileCp.add(jarPath);
+                }
+                case JavaScopes.RUNTIME -> {
+                    runtimeCp.add(jarPath);
+                    testRuntimeCp.add(jarPath);
+                }
+                case JavaScopes.TEST -> {
+                    testCompileCp.add(jarPath);
+                    testRuntimeCp.add(jarPath);
+                }
+                default -> { // compile
+                    compileCp.add(jarPath);
+                    runtimeCp.add(jarPath);
+                    testCompileCp.add(jarPath);
+                    testRuntimeCp.add(jarPath);
+                }
+            }
+        }
     }
 
     private static String artifactCoordinate(Artifact artifact) {

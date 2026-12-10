@@ -1,5 +1,6 @@
 package dev.kblang.semantic;
 
+import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.rpc.ResolveJarEntryParams;
@@ -204,6 +205,118 @@ class KbSemanticCoreTest {
     }
 
     @Test
+    void javaDefinitionResolvesMavenReactorSiblingModules(@TempDir Path tempDir) throws Exception {
+        // The Maven importer reports reactor siblings with their real groupId:artifactId (it never emits the
+        // synthetic "project" group used for Gradle) and keeps them out of the classpath, so sibling classes
+        // can only be resolved through the module graph, from the sibling modules' source roots.
+        Path commonRoot = tempDir.resolve("mod-common");
+        Path systemRoot = tempDir.resolve("mod-system");
+        Path coreRoot = tempDir.resolve("mod-core");
+        Path unrelatedRoot = tempDir.resolve("mod-unrelated");
+        Path commonPkg = commonRoot.resolve("src/main/java/common");
+        Path systemPkg = systemRoot.resolve("src/main/java/system");
+        Path corePkg = coreRoot.resolve("src/main/java/core");
+        Path unrelatedPkg = unrelatedRoot.resolve("src/main/java/system");
+        Files.createDirectories(commonPkg);
+        Files.createDirectories(systemPkg);
+        Files.createDirectories(corePkg);
+        Files.createDirectories(unrelatedPkg);
+
+        Files.writeString(commonPkg.resolve("BaseEntity.java"), """
+                package common;
+                public class BaseEntity {
+                    public String id() { return "base"; }
+                }
+                """);
+        Path sysUser = systemPkg.resolve("SysUser.java");
+        Files.writeString(sysUser, """
+                package system;
+                import common.BaseEntity;
+                public class SysUser extends BaseEntity {
+                    public static String name() { return "system"; }
+                }
+                """);
+        Files.writeString(unrelatedPkg.resolve("SysUser.java"), """
+                package system;
+                public class SysUser {
+                    public static String name() { return "unrelated"; }
+                }
+                """);
+        Files.writeString(unrelatedPkg.resolve("UnrelatedOnly.java"), """
+                package system;
+                public class UnrelatedOnly {
+                }
+                """);
+        Path caller = corePkg.resolve("Caller.java");
+        String callerText = """
+                package core;
+                import common.BaseEntity;
+                import system.SysUser;
+                public class Caller {
+                    String value = SysUser.name();
+                    BaseEntity entity = null;
+                }
+                """;
+        Files.writeString(caller, callerText);
+        Path leaky = corePkg.resolve("Leaky.java");
+        String leakyText = """
+                package core;
+                import system.UnrelatedOnly;
+                public class Leaky {
+                    UnrelatedOnly leaked;
+                }
+                """;
+        Files.writeString(leaky, leakyText);
+
+        WorkspaceContext context = new WorkspaceContext(
+                tempDir.toString(), tempDir.toString(), "maven"
+        );
+        context.setTargetJavaVersion("21");
+        ModuleInfo common = mavenModule("mod-common", commonRoot);
+        ModuleInfo system = mavenModule("mod-system", systemRoot, common);
+        ModuleInfo unrelated = mavenModule("mod-unrelated", unrelatedRoot);
+        ModuleInfo core = mavenModule("mod-core", coreRoot, system);
+        context.setModules(List.of(common, system, unrelated, core));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        server.updateWorkspace(context);
+        JavaCompilerEngine engine = server.getCompilerEngine();
+
+        int nameLine = 4;
+        int nameColumn = callerText.lines().skip(nameLine).findFirst().orElseThrow().indexOf("name") + 1;
+        List<Location> systemLocations = engine.goToDefinition(caller.toUri(), new Position(nameLine, nameColumn));
+        assertFalse(systemLocations.isEmpty(), "Expected definition of the reactor sibling class system.SysUser");
+        assertEquals(
+                sysUser.toAbsolutePath().normalize().toUri().toString(),
+                normalizeUri(systemLocations.get(0).getUri()),
+                "Expected system.SysUser from the mod-system dependency"
+        );
+
+        int entityLine = 5;
+        int entityColumn = callerText.lines().skip(entityLine).findFirst().orElseThrow().indexOf("BaseEntity") + 1;
+        List<Location> commonLocations = engine.goToDefinition(caller.toUri(), new Position(entityLine, entityColumn));
+        assertFalse(commonLocations.isEmpty(), "Expected definition of the transitive reactor sibling common.BaseEntity");
+        assertEquals(
+                commonPkg.resolve("BaseEntity.java").toAbsolutePath().normalize().toUri().toString(),
+                normalizeUri(commonLocations.get(0).getUri()),
+                "Expected common.BaseEntity reached transitively through mod-system"
+        );
+
+        List<Diagnostic> callerDiagnostics = engine.diagnose(caller.toUri())
+                .get(caller.toAbsolutePath().normalize().toUri());
+        assertNotNull(callerDiagnostics);
+        assertTrue(callerDiagnostics.stream().noneMatch(diagnostic -> diagnostic.getSeverity() == DiagnosticSeverity.Error),
+                () -> "Expected reactor sibling classes to resolve, got " + callerDiagnostics);
+
+        // Modules outside the dependency graph must stay invisible to the owning module.
+        List<Diagnostic> leakyDiagnostics = engine.diagnose(leaky.toUri())
+                .get(leaky.toAbsolutePath().normalize().toUri());
+        assertNotNull(leakyDiagnostics);
+        assertTrue(leakyDiagnostics.stream().anyMatch(diagnostic -> diagnostic.getSeverity() == DiagnosticSeverity.Error),
+                () -> "Expected system.UnrelatedOnly of an unrelated module to stay unresolved, got " + leakyDiagnostics);
+    }
+
+    @Test
     void javaDefinitionOpensCompiledClassesDirectoryEntry(@TempDir Path tempDir) throws Exception {
         Path librarySource = tempDir.resolve("library-src/demo/CompiledHelper.java");
         Files.createDirectories(librarySource.getParent());
@@ -289,5 +402,29 @@ class KbSemanticCoreTest {
         module.setSourceRoots(List.of(root.resolve("src/main/java").toString()));
         module.setLanguages(List.of("java"));
         return module;
+    }
+
+    /**
+     * Mirrors {@code MavenProjectImporter}: the module keeps its real groupId and a reactor sibling is
+     * listed with the same groupId plus the sibling module's name, without any classpath entry.
+     */
+    private static ModuleInfo mavenModule(String name, Path root, ModuleInfo... reactorDependencies) {
+        ModuleInfo module = module(name, root);
+        module.setGroupId("dev.kblang.reactor");
+        for (ModuleInfo dependency : reactorDependencies) {
+            module.getDependencies().add(new DependencyInfo(
+                    module.getGroupId(),
+                    dependency.getName(),
+                    "1.0.0-SNAPSHOT",
+                    "compile",
+                    Path.of(dependency.getRootDir()).resolve("pom.xml").toString(),
+                    null
+            ));
+        }
+        return module;
+    }
+
+    private static String normalizeUri(String uri) {
+        return URI.create(uri).normalize().toString();
     }
 }

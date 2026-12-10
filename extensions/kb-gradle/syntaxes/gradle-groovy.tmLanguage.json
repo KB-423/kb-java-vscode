@@ -1,0 +1,146 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Gradle Groovy DSL",
+  "scopeName": "source.gradle.groovy",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#annotations" },
+    { "include": "#gradle-dsl" },
+    { "include": "#keywords" },
+    { "include": "#numbers" },
+    { "include": "#types" },
+    { "include": "#methods" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.groovy",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.groovy",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.groovy",
+          "begin": "'''",
+          "end": "'''"
+        },
+        {
+          "name": "string.quoted.triple.double.groovy",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            { "include": "#gstring-interpolation" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.groovy",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "name": "constant.character.escape.groovy", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.double.groovy",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.groovy", "match": "\\\\." },
+            { "include": "#gstring-interpolation" }
+          ]
+        }
+      ]
+    },
+    "gstring-interpolation": {
+      "patterns": [
+        {
+          "name": "meta.embedded.line.groovy",
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.groovy" } },
+          "endCaptures": { "0": { "name": "punctuation.section.embedded.end.groovy" } },
+          "patterns": [
+            { "include": "$self" }
+          ]
+        },
+        {
+          "name": "variable.other.interpolated.groovy",
+          "match": "\\$[A-Za-z_][A-Za-z0-9_.]*"
+        }
+      ]
+    },
+    "annotations": {
+      "patterns": [
+        {
+          "name": "storage.type.annotation.groovy",
+          "match": "@[A-Za-z_][A-Za-z0-9_.]*"
+        }
+      ]
+    },
+    "gradle-dsl": {
+      "patterns": [
+        {
+          "name": "entity.name.section.gradle.groovy",
+          "match": "\\b(plugins|pluginManagement|dependencyResolutionManagement|buildscript|repositories|dependencies|configurations|sourceSets|subprojects|allprojects|tasks|publishing|android|defaultConfig|buildTypes|compileOptions|buildFeatures|java|application|ext|signing|test)\\b(?=\\s*\\{)"
+        },
+        {
+          "name": "support.function.gradle.configuration.groovy",
+          "match": "\\b(implementation|api|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testCompileOnly|testRuntimeOnly|annotationProcessor|testAnnotationProcessor|kapt|ksp|classpath|platform|enforcedPlatform|project|files|fileTree|include|includeBuild|mavenCentral|mavenLocal|google|gradlePluginPortal|maven|id|alias|version|apply)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.groovy",
+          "match": "\\b(if|else|for|while|do|switch|case|default|break|continue|return|try|catch|finally|throw|assert|in)\\b"
+        },
+        {
+          "name": "storage.type.groovy",
+          "match": "\\b(def|class|interface|trait|enum|extends|implements|import|package|static|final|public|protected|private|synchronized|transient|volatile|void|boolean|byte|char|short|int|long|float|double)\\b"
+        },
+        {
+          "name": "constant.language.groovy",
+          "match": "\\b(true|false|null|this|super|it)\\b"
+        },
+        {
+          "name": "keyword.operator.new.groovy",
+          "match": "\\b(new|instanceof|as)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.groovy",
+          "match": "\\b(0[xX][0-9a-fA-F_]+|[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?[fFdDlLgG]?)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.class.groovy",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "methods": {
+      "patterns": [
+        {
+          "name": "entity.name.function.groovy",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    }
+  }
+}

@@ -5,6 +5,8 @@ import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.rpc.ResolveJarEntryParams;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.CompletionItem;
+import org.eclipse.lsp4j.CompletionList;
+import org.eclipse.lsp4j.CompletionParams;
 import org.eclipse.lsp4j.DefinitionParams;
 import org.eclipse.lsp4j.DidOpenTextDocumentParams;
 import org.eclipse.lsp4j.DocumentSymbolParams;
@@ -19,6 +21,7 @@ import org.eclipse.lsp4j.SemanticTokensParams;
 import org.eclipse.lsp4j.SignatureHelp;
 import org.eclipse.lsp4j.TextDocumentIdentifier;
 import org.eclipse.lsp4j.TextDocumentItem;
+import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -29,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -841,6 +845,60 @@ class SemanticTokensAndPerformanceTest {
         List<CompletionItem> println = engine.complete(appUri, new Position(3, 25));
         assertTrue(println.stream().anyMatch(i -> i.getLabel().startsWith("println(")),
                 "Expected println for System.out.printl, got: " + println.stream().map(CompletionItem::getLabel).toList());
+
+        // 3a. A one-character typo still finds println. The item replaces the whole typed prefix and uses
+        // filterText=prefix because VS Code filters the incomplete list locally between LSP refreshes.
+        engine.openDocument(appUri, """
+                package demo;
+                public class App {
+                    void run(UserModel u) {
+                        System.out.pringln
+                    }
+                }
+                """);
+        List<CompletionItem> typo = engine.complete(appUri, new Position(3, 26));
+        CompletionItem typoPrintln = typo.stream()
+                .filter(i -> i.getLabel().startsWith("println("))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                        "Expected println for System.out.pringln, got: " + typo.stream()
+                                .map(CompletionItem::getLabel)
+                                .toList()
+                ));
+        assertEquals("pringln", typoPrintln.getFilterText());
+        var textEdit = typoPrintln.getTextEdit().getLeft();
+        assertNotNull(textEdit);
+        assertEquals("println()", textEdit.getNewText());
+        assertEquals(19, textEdit.getRange().getStart().getCharacter());
+        assertEquals(26, textEdit.getRange().getEnd().getCharacter());
+
+        // 3b. Repeated typing after the same receiver reuses the receiver's compilation session.
+        engine.openDocument(appUri, """
+                package demo;
+                public class App {
+                    void run(UserModel u) {
+                        System.out.pr
+                    }
+                }
+                """);
+        List<CompletionItem> prefixTwo = engine.complete(appUri, new Position(3, 21));
+        assertTrue(prefixTwo.stream().anyMatch(i -> i.getLabel().startsWith("println(")));
+        long startedAt = System.nanoTime();
+        prefixTwo = engine.complete(appUri, new Position(3, 23));
+        assertTrue(prefixTwo.stream().anyMatch(i -> i.getLabel().startsWith("println(")));
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+        assertTrue(elapsedMs < 50, "Cached receiver completion took " + elapsedMs + "ms");
+
+        // The editor must ask again while the user types so server-side fuzzy ranking can replace its
+        // local strict filter. isIncomplete is the LSP signal that requests that behavior.
+        KbJavaTextDocumentService service = new KbJavaTextDocumentService(engine);
+        Either<List<CompletionItem>, CompletionList> completionResponse = service
+                .completion(new CompletionParams(
+                        new TextDocumentIdentifier(appUri.toString()), new Position(3, 21)
+                ))
+                .get(5, TimeUnit.SECONDS);
+        assertTrue(completionResponse.isRight(), "Completion must use CompletionList for incremental requery");
+        assertTrue(completionResponse.getRight().isIncomplete());
 
         // 4. Unsaved edit in sibling UserModel.java is visible via InMemorySourceFileManager on SOURCE_PATH
         engine.openDocument(modelFile.toUri(), """

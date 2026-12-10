@@ -303,6 +303,16 @@ class MavenProjectImporterTest {
                         + appModule.getClasspath());
         assertTrue(appModule.getDependencies().stream().anyMatch(d -> "mod-common".equals(d.getArtifactId())),
                 "Expected reactor sibling mod-common in mod-app dependency tree");
+        // Contract with the language servers: a reactor sibling keeps the module's real coordinates
+        // (groupId + module name as artifactId) and is not written into the classpath as a binary entry.
+        var sibling = appModule.getDependencies().stream()
+                .filter(d -> "mod-common".equals(d.getArtifactId()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("dev.kblang.reactor", sibling.getGroupId());
+        String siblingRoot = commonDir.toAbsolutePath().normalize().toString();
+        assertTrue(appModule.getClasspath().stream().noneMatch(cp -> cp.startsWith(siblingRoot)),
+                "Reactor siblings must be resolved from sources, got: " + appModule.getClasspath());
         assertTrue(appModule.getGeneratedSourceRoots().stream()
                         .map(path -> path.replace('\\', '/'))
                         .anyMatch(r -> r.endsWith("mod-app/target/generated-sources/annotations")),
@@ -350,6 +360,68 @@ class MavenProjectImporterTest {
                         .map(path -> path.replace('\\', '/'))
                         .anyMatch(r -> r.endsWith("target/custom-apt-src")),
                 "Expected custom generatedSourcesDirectory, got: " + mod.getGeneratedSourceRoots());
+    }
+
+    @Test
+    void separatesCompileRuntimeAndTestScopesIntoDistinctClasspaths(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>dev.kblang.scopes</groupId>
+                    <artifactId>scope-demo</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.slf4j</groupId>
+                            <artifactId>slf4j-api</artifactId>
+                            <version>2.0.16</version>
+                            <scope>compile</scope>
+                        </dependency>
+                        <dependency>
+                            <groupId>org.slf4j</groupId>
+                            <artifactId>slf4j-simple</artifactId>
+                            <version>2.0.16</version>
+                            <scope>runtime</scope>
+                        </dependency>
+                        <dependency>
+                            <groupId>org.junit.jupiter</groupId>
+                            <artifactId>junit-jupiter-api</artifactId>
+                            <version>5.11.4</version>
+                            <scope>test</scope>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """);
+        Files.createDirectories(tempDir.resolve("src/main/java/demo"));
+        Files.writeString(tempDir.resolve("src/main/java/demo/App.java"), "package demo; public class App {}");
+
+        MavenProjectImporter importer = newImporter();
+        WorkspaceContext ctx = importer.importProject(tempDir);
+
+        var mod = ctx.getModules().get(0);
+        // compile scope -> compile + runtime + testCompile + testRuntime
+        assertTrue(mod.getClasspath().stream().anyMatch(cp -> cp.contains("slf4j-api")),
+                "Expected compile dep slf4j-api in classpath");
+        assertTrue(mod.getRuntimeClasspath().stream().anyMatch(cp -> cp.contains("slf4j-api")),
+                "Expected compile dep slf4j-api in runtimeClasspath");
+
+        // runtime scope -> NOT in main compile classpath, YES in runtimeClasspath & testRuntimeClasspath
+        assertTrue(mod.getClasspath().stream().noneMatch(cp -> cp.contains("slf4j-simple")),
+                "runtime dep slf4j-simple must NOT leak into main compile classpath: " + mod.getClasspath());
+        assertTrue(mod.getRuntimeClasspath().stream().anyMatch(cp -> cp.contains("slf4j-simple")),
+                "Expected runtime dep slf4j-simple in runtimeClasspath: " + mod.getRuntimeClasspath());
+        assertTrue(mod.getTestRuntimeClasspath().stream().anyMatch(cp -> cp.contains("slf4j-simple")),
+                "Expected runtime dep slf4j-simple in testRuntimeClasspath: " + mod.getTestRuntimeClasspath());
+
+        // test scope -> NOT in main compile/runtime, YES in testClasspath & testRuntimeClasspath
+        assertTrue(mod.getClasspath().stream().noneMatch(cp -> cp.contains("junit-jupiter-api")),
+                "test dep junit-jupiter-api must NOT leak into main compile classpath: " + mod.getClasspath());
+        assertTrue(mod.getRuntimeClasspath().stream().noneMatch(cp -> cp.contains("junit-jupiter-api")),
+                "test dep junit-jupiter-api must NOT leak into main runtimeClasspath: " + mod.getRuntimeClasspath());
+        assertTrue(mod.getTestClasspath().stream().anyMatch(cp -> cp.contains("junit-jupiter-api")),
+                "Expected test dep junit-jupiter-api in testClasspath: " + mod.getTestClasspath());
+        assertTrue(mod.getTestRuntimeClasspath().stream().anyMatch(cp -> cp.contains("junit-jupiter-api")),
+                "Expected test dep junit-jupiter-api in testRuntimeClasspath: " + mod.getTestRuntimeClasspath());
     }
 
     private static MavenProjectImporter newImporter() {

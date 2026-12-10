@@ -14,6 +14,7 @@
   ],
   "activationEvents": [
     "onLanguage:kotlin",
+    "onLanguage:gradle-groovy",
     "workspaceContains:**/build.gradle",
     "workspaceContains:**/build.gradle.kts",
     "workspaceContains:**/settings.gradle",
@@ -30,6 +31,13 @@
         "aliases": ["Kotlin", "kotlin", "Gradle Kotlin DSL"],
         "extensions": [".kt", ".kts", ".gradle.kts"],
         "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "gradle-groovy",
+        "aliases": ["Gradle Groovy DSL", "Gradle"],
+        "extensions": [".gradle"],
+        "filenames": ["build.gradle", "settings.gradle", "init.gradle"],
+        "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
@@ -37,6 +45,11 @@
         "language": "kotlin",
         "scopeName": "source.kotlin",
         "path": "./syntaxes/kotlin.tmLanguage.json"
+      },
+      {
+        "language": "gradle-groovy",
+        "scopeName": "source.gradle.groovy",
+        "path": "./syntaxes/gradle-groovy.tmLanguage.json"
       }
     ],
     "viewsContainers": {

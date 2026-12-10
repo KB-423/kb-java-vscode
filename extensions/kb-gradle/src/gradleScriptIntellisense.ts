@@ -227,9 +227,18 @@ function detectEnclosingBlock(doc: vscode.TextDocument, pos: vscode.Position): s
   return undefined;
 }
 
-function toCompletionItem(entry: DslEntry): vscode.CompletionItem {
+function toCompletionItem(entry: DslEntry, isGroovy: boolean): vscode.CompletionItem {
   const item = new vscode.CompletionItem(entry.label, entry.kind);
-  item.insertText = new vscode.SnippetString(entry.insertText);
+  let snippet = entry.insertText;
+  if (isGroovy) {
+    snippet = snippet
+      .replace(/^([a-zA-Z0-9_]+)\("(\$[0-9]+)"\)$/, "$1 '$2'")
+      .replace(/^id\("(\$1)"\) version "(\$2)"$/, "id '$1' version '$2'")
+      .replace(/^`java-library`$/, "id 'java-library'")
+      .replace(/^tasks\.withType<\$\{1:JavaCompile\}>\(\)\.configureEach \{/, 'tasks.withType(${1:JavaCompile}).configureEach {')
+      .replace(/url = uri\("\$1"\)/, "url = uri('$1')");
+  }
+  item.insertText = new vscode.SnippetString(snippet);
   item.detail = entry.detail;
   item.documentation = new vscode.MarkdownString(entry.documentation);
   return item;
@@ -242,36 +251,41 @@ export function registerGradleScriptIntellisense(
   const selector: vscode.DocumentSelector = [
     { pattern: '**/*.gradle.kts' },
     { pattern: '**/*.gradle' },
+    { language: 'gradle-groovy' },
   ];
 
   const completionProvider: vscode.CompletionItemProvider = {
     provideCompletionItems(document, position) {
+      const isGroovy = document.fileName.endsWith('.gradle') && !document.fileName.endsWith('.gradle.kts');
       const block = detectEnclosingBlock(document, position);
       const items: vscode.CompletionItem[] = [];
 
       if (block === 'repositories') {
-        items.push(...REPO_DSL.map(toCompletionItem));
+        items.push(...REPO_DSL.map((e) => toCompletionItem(e, isGroovy)));
       } else if (block === 'dependencies') {
-        items.push(...DEP_DSL.map(toCompletionItem));
+        items.push(...DEP_DSL.map((e) => toCompletionItem(e, isGroovy)));
         // Suggest subprojects from imported WorkspaceContext
         for (const ws of getWorkspaces()) {
           for (const mod of ws.modules) {
             if (mod.rootDir !== ws.projectRoot) {
+              const label = isGroovy
+                ? `implementation project(':${mod.name}')`
+                : `implementation(project(":${mod.name}"))`;
               const pItem = new vscode.CompletionItem(
-                `implementation(project(":${mod.name}"))`,
+                label,
                 vscode.CompletionItemKind.Reference
               );
-              pItem.insertText = `implementation(project(":${mod.name}"))`;
+              pItem.insertText = label;
               pItem.detail = `Subproject at ${mod.rootDir}`;
               items.push(pItem);
             }
           }
         }
       } else if (block === 'plugins') {
-        items.push(...PLUGIN_DSL.map(toCompletionItem));
+        items.push(...PLUGIN_DSL.map((e) => toCompletionItem(e, isGroovy)));
       } else {
-        items.push(...TOP_LEVEL_DSL.map(toCompletionItem));
-        items.push(...DEP_DSL.map(toCompletionItem));
+        items.push(...TOP_LEVEL_DSL.map((e) => toCompletionItem(e, isGroovy)));
+        items.push(...DEP_DSL.map((e) => toCompletionItem(e, isGroovy)));
       }
       return items;
     },
@@ -290,8 +304,9 @@ export function registerGradleScriptIntellisense(
       if (!entry) {
         return undefined;
       }
+      const isGroovy = document.fileName.endsWith('.gradle') && !document.fileName.endsWith('.gradle.kts');
       const md = new vscode.MarkdownString();
-      md.appendCodeblock(entry.label, 'kotlin');
+      md.appendCodeblock(entry.label, isGroovy ? 'groovy' : 'kotlin');
       md.appendMarkdown(`\n\n${entry.documentation}`);
       return new vscode.Hover(md, range);
     },

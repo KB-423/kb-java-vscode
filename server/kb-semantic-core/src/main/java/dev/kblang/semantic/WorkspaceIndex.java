@@ -1,5 +1,6 @@
 package dev.kblang.semantic;
 
+import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 
@@ -22,6 +23,9 @@ import java.util.stream.Stream;
  * Thread-safe index of active {@link WorkspaceContext}s, source files, classpath JARs, and source JARs.
  */
 public class WorkspaceIndex {
+    /** Synthetic groupId the Gradle importer assigns to {@code project(...)} dependencies. */
+    private static final String GRADLE_PROJECT_GROUP = "project";
+
     private final Map<String, WorkspaceContext> workspaces = new ConcurrentHashMap<>();
     private final Map<String, Path> jarToSourceJar = new ConcurrentHashMap<>();
 
@@ -138,6 +142,59 @@ public class WorkspaceIndex {
     }
 
     /**
+     * Collects the runtime classpath for running/debugging a single module, respecting
+     * {@code runtime} vs {@code testRuntime} scopes and falling back to compile classpath when
+     * runtime lists are not populated.
+     */
+    public List<Path> collectRuntimeClasspath(WorkspaceContext context, ModuleInfo module, boolean test) {
+        if (module == null) {
+            return collectClasspath(context);
+        }
+        Set<Path> cp = new LinkedHashSet<>();
+        if (test) {
+            if (module.getTestRuntimeClasspath() != null && !module.getTestRuntimeClasspath().isEmpty()) {
+                addExistingPaths(module.getTestRuntimeClasspath(), cp);
+            } else {
+                addExistingPaths(module.getClasspath(), cp);
+                addExistingPaths(module.getRuntimeClasspath(), cp);
+                addExistingPaths(module.getTestClasspath(), cp);
+            }
+            addExistingPaths(module.getClassesDirs(), cp);
+            addExistingPaths(module.getTestClassesDirs(), cp);
+        } else {
+            if (module.getRuntimeClasspath() != null && !module.getRuntimeClasspath().isEmpty()) {
+                addExistingPaths(module.getRuntimeClasspath(), cp);
+            } else {
+                addExistingPaths(module.getClasspath(), cp);
+            }
+            addExistingPaths(module.getClassesDirs(), cp);
+        }
+        if (module.getOutputDir() != null) {
+            addExistingPaths(List.of(module.getOutputDir()), cp);
+        }
+        for (ModuleInfo dependency : projectDependencies(context, module)) {
+            addExistingPaths(dependency.getClassesDirs(), cp);
+            if (dependency.getOutputDir() != null) {
+                addExistingPaths(List.of(dependency.getOutputDir()), cp);
+            }
+        }
+        return new ArrayList<>(cp);
+    }
+
+    /**
+     * Returns the owning module followed by all workspace modules it transitively depends on.
+     */
+    public List<ModuleInfo> collectVisibleModules(WorkspaceContext context, ModuleInfo module) {
+        if (context == null || module == null) {
+            return List.of();
+        }
+        List<ModuleInfo> visible = new ArrayList<>();
+        visible.add(module);
+        visible.addAll(projectDependencies(context, module));
+        return visible;
+    }
+
+    /**
      * Collects source roots for the owning module and its project dependencies.
      */
     public List<Path> collectSourceRoots(WorkspaceContext context, ModuleInfo module, boolean test) {
@@ -161,23 +218,50 @@ public class WorkspaceIndex {
         }
         Set<Path> paths = new LinkedHashSet<>();
         addExistingPaths(module.getAnnotationProcessorPath(), paths);
+        addExistingPaths(module.getClasspath(), paths);
         for (ModuleInfo dependency : projectDependencies(context, module)) {
             addExistingPaths(dependency.getAnnotationProcessorPath(), paths);
+            addExistingPaths(dependency.getClasspath(), paths);
         }
         return new ArrayList<>(paths);
     }
 
     private void addFocusedSourceRoots(ModuleInfo module, boolean test, Set<Path> roots) {
         addExistingDirs(module.getSourceRoots(), roots);
-        if (module.getGeneratedSourceRoots() != null) {
+        if (module.getGeneratedSourceRoots() != null && !module.getGeneratedSourceRoots().isEmpty()) {
             addExistingDirs(module.getGeneratedSourceRoots(), roots);
+        } else if (module.getRootDir() != null) {
+            Path root = Path.of(module.getRootDir());
+            addExistingDirs(List.of(
+                    root.resolve("target/generated-sources/annotations").toString(),
+                    root.resolve("build/generated/sources/annotationProcessor/java/main").toString()
+            ), roots);
         }
         if (test) {
             addExistingDirs(module.getTestSourceRoots(), roots);
-            addExistingDirs(module.getTestGeneratedSourceRoots(), roots);
+            if (module.getTestGeneratedSourceRoots() != null && !module.getTestGeneratedSourceRoots().isEmpty()) {
+                addExistingDirs(module.getTestGeneratedSourceRoots(), roots);
+            } else if (module.getRootDir() != null) {
+                Path root = Path.of(module.getRootDir());
+                addExistingDirs(List.of(
+                        root.resolve("target/generated-test-sources/test-annotations").toString(),
+                        root.resolve("build/generated/sources/annotationProcessor/java/test").toString()
+                ), roots);
+            }
         }
     }
 
+    /**
+     * Walks the module graph breadth-first from {@code module} and returns every other workspace module it
+     * depends on, transitively (including reactor modules reached through transitive {@code children} nodes).
+     * Importers identify project dependencies in one of two ways:
+     * <ul>
+     *   <li>Gradle: the synthetic group {@code "project"} plus the module name as artifactId.</li>
+     *   <li>Maven: the reactor module's real {@code groupId:artifactId}, where the module name is the
+     *   artifactId. Such siblings are kept out of the classpath, so they can only be resolved from their
+     *   source roots.</li>
+     * </ul>
+     */
     private static List<ModuleInfo> projectDependencies(
             WorkspaceContext context,
             ModuleInfo module
@@ -186,8 +270,13 @@ public class WorkspaceIndex {
             return List.of();
         }
         Map<String, ModuleInfo> byName = new LinkedHashMap<>();
+        Map<String, ModuleInfo> byCoordinates = new LinkedHashMap<>();
         for (ModuleInfo candidate : context.getModules()) {
             byName.put(candidate.getName(), candidate);
+            if (candidate.getGroupId() != null && !candidate.getGroupId().isBlank()
+                    && candidate.getName() != null) {
+                byCoordinates.putIfAbsent(candidate.getGroupId() + ":" + candidate.getName(), candidate);
+            }
         }
         List<ModuleInfo> result = new ArrayList<>();
         Set<String> visited = new LinkedHashSet<>();
@@ -196,19 +285,53 @@ public class WorkspaceIndex {
         visited.add(module.getName());
         while (!queue.isEmpty()) {
             ModuleInfo current = queue.removeFirst();
-            for (var dependency : current.getDependencies()) {
-                if (!"project".equals(dependency.getGroupId())) {
-                    continue;
-                }
-                ModuleInfo target = byName.get(dependency.getArtifactId());
-                if (target == null || !visited.add(target.getName())) {
-                    continue;
-                }
+            collectProjectTargetsFromDeps(current.getDependencies(), byName, byCoordinates, visited, result, queue);
+        }
+        return result;
+    }
+
+    private static void collectProjectTargetsFromDeps(
+            List<DependencyInfo> dependencies,
+            Map<String, ModuleInfo> byName,
+            Map<String, ModuleInfo> byCoordinates,
+            Set<String> visited,
+            List<ModuleInfo> result,
+            ArrayDeque<ModuleInfo> queue
+    ) {
+        if (dependencies == null) {
+            return;
+        }
+        for (DependencyInfo dependency : dependencies) {
+            if (dependency == null) {
+                continue;
+            }
+            ModuleInfo target = workspaceModule(byName, byCoordinates, dependency);
+            if (target != null && visited.add(target.getName())) {
                 result.add(target);
                 queue.addLast(target);
             }
+            if (dependency.getChildren() != null && !dependency.getChildren().isEmpty()) {
+                collectProjectTargetsFromDeps(dependency.getChildren(), byName, byCoordinates, visited, result, queue);
+            }
         }
-        return result;
+    }
+
+    private static ModuleInfo workspaceModule(
+            Map<String, ModuleInfo> byName,
+            Map<String, ModuleInfo> byCoordinates,
+            DependencyInfo dependency
+    ) {
+        if (dependency == null) {
+            return null;
+        }
+        if (GRADLE_PROJECT_GROUP.equals(dependency.getGroupId())) {
+            return byName.get(dependency.getArtifactId());
+        }
+        if (dependency.getGroupId() == null || dependency.getGroupId().isBlank()
+                || dependency.getArtifactId() == null || dependency.getArtifactId().isBlank()) {
+            return null;
+        }
+        return byCoordinates.get(dependency.getGroupId() + ":" + dependency.getArtifactId());
     }
 
     private static void addExistingPaths(List<String> rawPaths, Set<Path> out) {

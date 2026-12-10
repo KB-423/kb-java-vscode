@@ -105,7 +105,11 @@ public final class CodeActionProvider {
                 && (msg.contains("cannot find symbol") || msg.contains("找不到符号"))) {
             String currentPkg = JavaCompilerEngine.extractPackageName(sourceText);
             Set<String> existing = JavaCompilerEngine.extractExistingImports(sourceText);
-            List<GlobalClassIndex.ClassEntry> candidates = engine.getGlobalClassIndex().findExactBySimpleName(symbol);
+            List<GlobalClassIndex.ClassEntry> candidates = engine.getGlobalClassIndex().findExactBySimpleName(
+                    symbol,
+                    engine.visibleSourceRootsForFile(normalizedUri),
+                    engine.visibleJarsForFile(normalizedUri)
+            );
             int limit = 0;
             for (GlobalClassIndex.ClassEntry entry : candidates) {
                 if (JavaCompilerEngine.needsImport(entry.packageName(), entry.fqn(), currentPkg, existing)) {

@@ -158,6 +158,16 @@ kb-java-vscode/
 }
 ```
 
+**项目内（工作区）依赖的识别契约**：语言服务器据此把一个文件解析为「所属模块 + 其依赖模块的源码根」，
+而不是把整个工作区的源码混在一起。
+
+- Gradle 导入器：`groupId = "project"`，`artifactId = 模块名`，`type = "project"`。
+- Maven 导入器：保留 reactor 模块的真实 `groupId:artifactId`（模块名即 `artifactId`）；reactor 兄弟模块不写入
+  `classpath`，只能从其源码根解析。
+
+消费方（如 `kb-java-server` 的 `WorkspaceIndex`）必须同时识别这两种形式，否则 Maven 多模块项目的跨模块跳转与
+诊断会失效。
+
 ### 4.2 后端命令行与传输契约
 所有三个后端可执行文件（`kb-java-server`、`kb-gradle-server`、`kb-maven-server`）统一支持以下启动参数：
 - `--stdio`（默认）：通过标准输入输出（`System.in` / `System.out`）进行 JSON-RPC 2.0 通信；**所有日志必须输出到 `System.err`**，严禁污染 `System.out`。

@@ -136,6 +136,30 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
         textDocumentService.setClient(client);
     }
 
+    public static final class SyncStatusParams {
+        private boolean syncing;
+
+        public boolean isSyncing() {
+            return syncing;
+        }
+
+        public void setSyncing(boolean syncing) {
+            this.syncing = syncing;
+        }
+    }
+
+    @JsonNotification("kb/syncStatus")
+    public void syncStatus(SyncStatusParams params) {
+        boolean syncing = params != null && params.isSyncing();
+        System.err.println("[kb-java-server] Received kb/syncStatus: syncing=" + syncing);
+        compilerEngine.setSyncInProgress(syncing);
+        if (syncing) {
+            textDocumentService.clearOpenDiagnostics();
+        } else {
+            textDocumentService.recheckOpenDocuments();
+        }
+    }
+
     @JsonNotification("kb/updateWorkspace")
     public void updateWorkspace(WorkspaceContext context) {
         if (context == null || context.getWorkspaceId() == null) {
