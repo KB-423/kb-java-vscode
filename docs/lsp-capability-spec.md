@@ -16,12 +16,12 @@
 | **A** | 构建模型、依赖与工作区隔离（Maven / Gradle） | 6 | 6 / 6 | 6 / 6 | **100%** |
 | **B** | LSP 协议层、文档同步与编码边界 | 5 | 5 / 5 | 5 / 5 | **100%** |
 | **C** | 代码补全（`textDocument/completion`） | 10 | 10 / 10 | 10 / 10 | **100%** |
-| **D** | 诊断（`publishDiagnostics`） | 3 | 0 / 3 | 0 / 3 | **0%** |
-| **E** | 导航、引用与层级 | 7 | 0 / 7 | 0 / 7 | **0%** |
+| **D** | 诊断（`publishDiagnostics`） | 3 | 3 / 3 | 3 / 3 | **100%** |
+| **E** | 导航、引用与层级 | 7 | 7 / 7 | 7 / 7 | **100%** |
 | **F** | 阅读辅助与视觉语义 | 5 | 0 / 5 | 0 / 5 | **0%** |
 | **G** | 重构、快速修复与格式化 | 4 | 0 / 4 | 0 / 4 | **0%** |
 | **H** | 运行、调试与 VS Code 扩展侧体验 | 3 | 0 / 3 | 0 / 3 | **0%** |
-| **合计** | **全量能力规格** | **43** | **21 / 43** | **21 / 43** | **49%** |
+| **合计** | **全量能力规格** | **43** | **31 / 43** | **31 / 43** | **72%** |
 
 ---
 
@@ -67,27 +67,27 @@
 
 ---
 
-## D. 诊断（`publishDiagnostics`） — 0% (0/3)
+## D. 诊断（`publishDiagnostics`） — 100% (3/3)
 
 | 编号 | 优先级 | 功能项 | 预期行为与验收标准 | 状态 | 关联实现与测试 |
 | :--- | :---: | :--- | :--- | :---: | :--- |
-| **D1** | P0 | 跨模块零假报错 | 引用直接/传递兄弟模块、生成源码、Lombok、第三方 JAR、JDK 的合法文件 Error 数为 0。 | ⬜ 待开始 | 待建 `GroupDDiagnosticsSpecTest` |
-| **D2** | P0 | 真实错误精准定位 | 语法错、未解析符号、类型不匹配、无关模块与越界 Scope 均报 Error，Range 覆盖完整标识符。 | ⬜ 待开始 | 待建 `GroupDDiagnosticsSpecTest` |
-| **D3** | P0 | Kotlin 语义诊断对齐 | Kotlin 跨模块类型检查、未解析引用、参数不匹配与 Java 同等级别准确，同步期不误报。 | ⬜ 待开始 | 待建 `GroupDKotlinDiagnosticsSpecTest` |
+| **D1** | P0 | 跨模块零假报错 | 引用直接/传递兄弟模块、生成源码、Lombok、第三方 JAR、JDK 的合法文件 Error 数为 0。 | ✅ 已完成 | `JavaCompilerEngine.java`, `GroupDDiagnosticsSpecTest#d1_*` |
+| **D2** | P0 | 真实错误精准定位 | 语法错、未解析符号、类型不匹配、无关模块与越界 Scope 均报 Error，Range 覆盖完整标识符。 | ✅ 已完成 | `JavaCompilerEngine.java`, `GroupDDiagnosticsSpecTest#d2_*` |
+| **D3** | P0 | Kotlin 语义诊断对齐 | Kotlin 跨模块类型检查、未解析引用、参数不匹配与 Java 同等级别准确，同步期不误报。 | ✅ 已完成 | `KotlinCompilerEngine.java`, `GroupDKotlinDiagnosticsSpecTest#d3_*` |
 
 ---
 
-## E. 导航、引用与层级 — 0% (0/7)
+## E. 导航、引用与层级 — 100% (7/7)
 
 | 编号 | 优先级 | 功能项 | 预期行为与验收标准 | 状态 | 关联实现与测试 |
 | :--- | :---: | :--- | :--- | :---: | :--- |
-| **E1** | P0 | `definition` 全目标跳转 | 同文件、同模块、兄弟/传递模块、生成源码、`-sources.jar`、无源码 JAR 反编译、JDK、构造器、重载消歧。 | ⬜ 待开始 | 待建 `GroupENavigationSpecTest` |
-| **E2** | P1 | 虚拟文档二次导航 | 在 `kb-jar://` 反编译或源码 JAR 虚拟文档中继续点击符号可正常跳转、Hover 与大纲。 | ⬜ 待开始 | 待建 `GroupENavigationSpecTest` |
-| **E3** | P1 | `typeDefinition` | 变量/参数/字段/表达式跳转到声明类型（跨模块/JAR 均有效）。 | ⬜ 待开始 | 待建 `GroupENavigationSpecTest` |
-| **E4** | P1 | `implementation` | 接口/抽象类及方法列出跨模块所有实现类与覆写方法。 | ⬜ 待开始 | 待建 `GroupENavigationSpecTest` |
-| **E5** | P1 | `references` | 跨文件/跨模块查找引用；支持 `includeDeclaration` 与接口-实现多态引用。 | ⬜ 待开始 | 待建 `GroupENavigationSpecTest` |
-| **E6** | P1 | `documentSymbol` & `workspace/symbol` | 文件大纲嵌套结构完整；全局符号搜索支持模糊/子串匹配。 | ⬜ 待开始 | 待建 `GroupENavigationSpecTest` |
-| **E7** | P2 | `callHierarchy` & `typeHierarchy` | `incomingCalls`/`outgoingCalls` 与跨模块 `supertypes`/`subtypes` 准确返回。 | ⬜ 待开始 | 待建 `GroupENavigationSpecTest` |
+| **E1** | P0 | `definition` 全目标跳转 | 同文件、同模块、兄弟/传递模块、生成源码、`-sources.jar`、无源码 JAR 反编译、JDK、构造器、重载消歧。 | ✅ 已完成 | `JavaCompilerEngine.java`, `KotlinCompilerEngine.java`, `GroupENavigationSpecTest#e1_e2_*`, `GroupEKotlinNavigationSpecTest#e1_e3_e4_e5_*` |
+| **E2** | P1 | 虚拟文档二次导航 | 在 `kb-jar://` 反编译或源码 JAR 虚拟文档中继续点击符号可正常跳转、Hover 与大纲。 | ✅ 已完成 | `JavaCompilerEngine.java`, `GroupENavigationSpecTest#e1_e2_*` |
+| **E3** | P1 | `typeDefinition` | 变量/参数/字段/表达式跳转到声明类型（跨模块/JAR 均有效）。 | ✅ 已完成 | `JavaIdeaFeatures.java`, `KotlinIdeaFeatures.java`, `GroupENavigationSpecTest#e3_e4_e5_*`, `GroupEKotlinNavigationSpecTest#e1_e3_e4_e5_*` |
+| **E4** | P1 | `implementation` | 接口/抽象类及方法列出跨模块所有实现类与覆写方法（Java & Kotlin 均支持类与方法）。 | ✅ 已完成 | `JavaCompilerEngine.java`, `KotlinCompilerEngine.java`, `GroupENavigationSpecTest#e3_e4_e5_*`, `GroupEKotlinNavigationSpecTest#e1_e3_e4_e5_*` |
+| **E5** | P1 | `references` | 跨文件/跨模块查找引用；支持 `includeDeclaration` 与接口-实现多态引用。 | ✅ 已完成 | `JavaCompilerEngine.java` (`matchesReferenceTarget`), `KotlinCompilerEngine.java`, `GroupENavigationSpecTest#e3_e4_e5_*`, `GroupEKotlinNavigationSpecTest#e1_e3_e4_e5_*` |
+| **E6** | P1 | `documentSymbol` & `workspace/symbol` | 文件大纲嵌套结构完整；全局符号搜索支持模糊/子串匹配。 | ✅ 已完成 | `JavaCompilerEngine.java`, `GlobalClassIndex.java`, `GroupENavigationSpecTest#e6_e7_*` |
+| **E7** | P2 | `callHierarchy` & `typeHierarchy` | 基于多文件会话准确返回跨文件/跨模块 `incomingCalls`/`outgoingCalls` 与 `supertypes`/`subtypes`。 | ✅ 已完成 | `JavaIdeaFeatures.java`, `JavaCompilerEngine.java` (`openMultiFileSession`), `GroupENavigationSpecTest#e6_e7_*` |
 
 ---
 

@@ -962,7 +962,7 @@ public class JavaCompilerEngine {
                         public Void visitIdentifier(IdentifierTree node, Void unused) {
                             if (node.getName().toString().equals(targetName)) {
                                 Element el = session.trees.getElement(getCurrentPath());
-                                if (target.equals(el)) {
+                                if (matchesReferenceTarget(session.elements, target, el)) {
                                     Range r = toRange(unit, node, session.positions(), lm);
                                     locations.add(new Location(unitUri, r));
                                 }
@@ -974,7 +974,7 @@ public class JavaCompilerEngine {
                         public Void visitMemberSelect(MemberSelectTree node, Void unused) {
                             if (node.getIdentifier().toString().equals(targetName)) {
                                 Element el = session.trees.getElement(getCurrentPath());
-                                if (target.equals(el)) {
+                                if (matchesReferenceTarget(session.elements, target, el)) {
                                     Range r = findMemberIdentifierRange(unit, node, session.positions(), lm, unitText, targetName);
                                     locations.add(new Location(unitUri, r));
                                 }
@@ -999,9 +999,11 @@ public class JavaCompilerEngine {
                             String mName = "<init>".equals(node.getName().toString())
                                     ? findEnclosingClassName(getCurrentPath())
                                     : node.getName().toString();
-                            if (includeDeclaration && targetName.equals(mName)) {
+                            if (targetName.equals(mName)) {
                                 Element el = session.trees.getElement(getCurrentPath());
-                                if (target.equals(el)) {
+                                boolean isDecl = target.equals(el);
+                                boolean isOverride = !isDecl && matchesReferenceTarget(session.elements, target, el);
+                                if ((includeDeclaration && isDecl) || isOverride) {
                                     locations.add(new Location(unitUri,
                                             findDeclNameRange(unit, node, session.positions(), lm, unitText, targetName)));
                                 }
@@ -2586,6 +2588,23 @@ public class JavaCompilerEngine {
         return result;
     }
 
+    private static boolean matchesReferenceTarget(Elements elements, Element target, Element candidate) {
+        if (target == null || candidate == null) {
+            return false;
+        }
+        if (target.equals(candidate)) {
+            return true;
+        }
+        if (target instanceof ExecutableElement targetExec
+                && candidate instanceof ExecutableElement candExec
+                && candExec.getEnclosingElement() instanceof TypeElement candOwner
+                && targetExec.getEnclosingElement() instanceof TypeElement targetOwner) {
+            return elements.overrides(candExec, targetExec, candOwner)
+                    || elements.overrides(targetExec, candExec, targetOwner);
+        }
+        return false;
+    }
+
     AnalysisSession openSession(URI fileUri) throws IOException {
         URI normalizedUri = normalizeUri(fileUri);
         if (isVirtualUri(normalizedUri)) {
@@ -2593,6 +2612,19 @@ public class JavaCompilerEngine {
         }
         WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
         return createSession(normalizedUri, workspace);
+    }
+
+    AnalysisSession openMultiFileSession(URI fileUri, String searchToken) throws IOException {
+        URI normalizedUri = normalizeUri(fileUri);
+        if (isVirtualUri(normalizedUri)) {
+            return getOrCreateVirtualSession(normalizedUri);
+        }
+        Path targetPath = Path.of(normalizedUri);
+        WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+        List<Path> candidates = (workspace != null && searchToken != null && !searchToken.isBlank())
+                ? prefilterWorkspaceFilesContaining(workspace, searchToken)
+                : List.of(targetPath);
+        return createMultiFileSession(normalizedUri, candidates, workspace);
     }
 
     private JavaFileObject toJavaFileObject(URI uri, Path path) {

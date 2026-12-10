@@ -1258,29 +1258,53 @@ public class KotlinCompilerEngine {
             DeclarationDescriptor targetDesc = ref != null
                     ? session.bindingContext().get(BindingContext.REFERENCE_TARGET, ref)
                     : (decl != null ? session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl) : null);
-            if (!(targetDesc instanceof ClassDescriptor targetClass)) {
-                return List.of();
-            }
-
-            List<Location> locs = new ArrayList<>();
-            for (KtFile file : session.ktFiles()) {
-                String fText = file.getText();
-                String fUri = uriForPsiFile(session, file, normalized);
-                file.accept(new PsiRecursiveElementWalkingVisitor() {
-                    @Override
-                    public void visitElement(PsiElement element) {
-                        if (element instanceof KtClassOrObject co && co.getNameIdentifier() != null) {
-                            DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, co);
-                            if (d instanceof ClassDescriptor cd && !cd.equals(targetClass)
-                                    && org.jetbrains.kotlin.resolve.DescriptorUtils.isSubclass(cd, targetClass)) {
-                                locs.add(new Location(fUri, offsetRangeToLsp(fText, co.getNameIdentifier().getTextRange())));
+            if (targetDesc instanceof ClassDescriptor targetClass) {
+                List<Location> locs = new ArrayList<>();
+                for (KtFile file : session.ktFiles()) {
+                    String fText = file.getText();
+                    String fUri = uriForPsiFile(session, file, normalized);
+                    file.accept(new PsiRecursiveElementWalkingVisitor() {
+                        @Override
+                        public void visitElement(PsiElement element) {
+                            if (element instanceof KtClassOrObject co && co.getNameIdentifier() != null) {
+                                DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, co);
+                                if (d instanceof ClassDescriptor cd && !cd.equals(targetClass)
+                                        && org.jetbrains.kotlin.resolve.DescriptorUtils.isSubclass(cd, targetClass)) {
+                                    locs.add(new Location(fUri, offsetRangeToLsp(fText, co.getNameIdentifier().getTextRange())));
+                                }
                             }
+                            super.visitElement(element);
                         }
-                        super.visitElement(element);
-                    }
-                });
+                    });
+                }
+                return locs;
             }
-            return locs;
+            if (targetDesc instanceof FunctionDescriptor targetFn) {
+                DeclarationDescriptor origTarget = targetFn.getOriginal();
+                List<Location> locs = new ArrayList<>();
+                for (KtFile file : session.ktFiles()) {
+                    String fText = file.getText();
+                    String fUri = uriForPsiFile(session, file, normalized);
+                    file.accept(new PsiRecursiveElementWalkingVisitor() {
+                        @Override
+                        public void visitElement(PsiElement element) {
+                            if (element instanceof KtNamedFunction fn && fn.getNameIdentifier() != null) {
+                                DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, fn);
+                                if (d instanceof FunctionDescriptor candFn && !candFn.getOriginal().equals(origTarget)) {
+                                    boolean overrides = candFn.getOverriddenDescriptors().stream()
+                                            .anyMatch(ov -> ov.getOriginal().equals(origTarget));
+                                    if (overrides) {
+                                        locs.add(new Location(fUri, offsetRangeToLsp(fText, fn.getNameIdentifier().getTextRange())));
+                                    }
+                                }
+                            }
+                            super.visitElement(element);
+                        }
+                    });
+                }
+                return locs;
+            }
+            return List.of();
         } catch (Exception e) {
             return List.of();
         }

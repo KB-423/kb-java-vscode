@@ -1,0 +1,460 @@
+package dev.kblang.semantic;
+
+import dev.kblang.api.DependencyInfo;
+import dev.kblang.api.ModuleInfo;
+import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.rpc.ResolveJarEntryParams;
+import dev.kblang.api.rpc.ResolveJarEntryResult;
+import org.eclipse.lsp4j.CallHierarchyIncomingCall;
+import org.eclipse.lsp4j.CallHierarchyIncomingCallsParams;
+import org.eclipse.lsp4j.CallHierarchyItem;
+import org.eclipse.lsp4j.CallHierarchyOutgoingCall;
+import org.eclipse.lsp4j.CallHierarchyOutgoingCallsParams;
+import org.eclipse.lsp4j.CallHierarchyPrepareParams;
+import org.eclipse.lsp4j.DefinitionParams;
+import org.eclipse.lsp4j.DidOpenTextDocumentParams;
+import org.eclipse.lsp4j.DocumentSymbol;
+import org.eclipse.lsp4j.DocumentSymbolParams;
+import org.eclipse.lsp4j.Hover;
+import org.eclipse.lsp4j.HoverParams;
+import org.eclipse.lsp4j.ImplementationParams;
+import org.eclipse.lsp4j.Location;
+import org.eclipse.lsp4j.LocationLink;
+import org.eclipse.lsp4j.Position;
+import org.eclipse.lsp4j.ReferenceContext;
+import org.eclipse.lsp4j.ReferenceParams;
+import org.eclipse.lsp4j.SymbolInformation;
+import org.eclipse.lsp4j.TextDocumentIdentifier;
+import org.eclipse.lsp4j.TextDocumentItem;
+import org.eclipse.lsp4j.TypeDefinitionParams;
+import org.eclipse.lsp4j.TypeHierarchyItem;
+import org.eclipse.lsp4j.TypeHierarchyPrepareParams;
+import org.eclipse.lsp4j.TypeHierarchySubtypesParams;
+import org.eclipse.lsp4j.TypeHierarchySupertypesParams;
+import org.eclipse.lsp4j.WorkspaceSymbol;
+import org.eclipse.lsp4j.WorkspaceSymbolParams;
+import org.eclipse.lsp4j.jsonrpc.messages.Either;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Group E specification tests for {@code kb-java-server}:
+ * complete coverage of E1–E7 in {@code docs/lsp-capability-spec.md}.
+ */
+class GroupENavigationSpecTest {
+
+    private static final long TIMEOUT_SEC = 10;
+    private KbJavaLanguageServer activeServer;
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (activeServer != null) {
+            activeServer.shutdown().get(TIMEOUT_SEC, TimeUnit.SECONDS);
+            activeServer = null;
+        }
+    }
+
+    @Test
+    @DisplayName("E1 & E2: Definition covers sibling/transitive/generated/JAR-sources/JAR-decompile/JDK/constructor/overloads + virtual secondary nav")
+    void e1_e2_definitionAllTargetsOverloadsConstructorsAndVirtualSecondaryNav(@TempDir Path tempDir) throws Exception {
+        Fixture f = createFixture(tempDir);
+        String appUri = f.appServiceFile.toUri().toString();
+        String appSrc = Files.readString(f.appServiceFile);
+        openDoc(f, appUri, appSrc);
+
+        // 1. Direct sibling & transitive sibling
+        List<Location> sysDef = def(f, appUri, findPos(appSrc, "user.displayName()", "displayName"));
+        assertTrue(sysDef.get(0).getUri().endsWith("/mod-system/src/main/java/system/SysUser.java"));
+
+        List<Location> baseDef = def(f, appUri, findPos(appSrc, "user.entityId()", "entityId"));
+        assertTrue(baseDef.get(0).getUri().endsWith("/mod-common/src/main/java/common/BaseEntity.java"));
+
+        // 2. Constructor jump (`new SysUser("Bob")`)
+        List<Location> ctorDef = def(f, appUri, findPos(appSrc, "new SysUser(\"Bob\")", "SysUser"));
+        assertFalse(ctorDef.isEmpty());
+        assertTrue(ctorDef.get(0).getUri().endsWith("SysUser.java"));
+
+        // 3. Overload disambiguation: format(String) vs format(String, int) jump to distinct lines
+        List<Location> ov1 = def(f, appUri, findPos(appSrc, "user.format(\"a\")", "format"));
+        List<Location> ov2 = def(f, appUri, findPos(appSrc, "user.format(\"a\", 2)", "format"));
+        assertFalse(ov1.isEmpty());
+        assertFalse(ov2.isEmpty());
+        assertNotEquals(ov1.get(0).getRange().getStart().getLine(), ov2.get(0).getRange().getStart().getLine(),
+                "Overloaded methods must disambiguate to their respective declarations");
+
+        // 4. Generated source root
+        List<Location> genDef = def(f, appUri, findPos(appSrc, "GenMeta.NAME", "GenMeta"));
+        assertTrue(genDef.get(0).getUri().contains("generated-sources"));
+
+        // 5. JAR with -sources.jar -> real source (not decompiled)
+        List<Location> srcJarDef = def(f, appUri, findPos(appSrc, "SourcedUtil.wrap", "wrap"));
+        ResolveJarEntryResult srcJarRes = f.server.resolveJarEntry(
+                new ResolveJarEntryParams(srcJarDef.get(0).getUri())
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertFalse(srcJarRes.isDecompiled());
+        assertTrue(srcJarRes.getContent().contains("wrap"));
+
+        // 6. Binary JAR without sources -> kb-jar:// decompiled + E2 secondary navigation/hover/outline inside virtual doc
+        List<Location> binJarDef = def(f, appUri, findPos(appSrc, "BinUtil.compute", "compute"));
+        String virtualUri = binJarDef.get(0).getUri();
+        assertTrue(virtualUri.startsWith("kb-jar://"));
+        ResolveJarEntryResult decompiled = f.server.resolveJarEntry(
+                new ResolveJarEntryParams(virtualUri)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(decompiled.isDecompiled());
+        assertTrue(decompiled.getContent().contains("BinHelper"));
+
+        // E2: Open virtual document and run documentSymbol + hover + secondary definition inside it
+        openDoc(f, virtualUri, decompiled.getContent());
+        List<Either<SymbolInformation, DocumentSymbol>> vSymbols = f.server.getTextDocumentService()
+                .documentSymbol(new DocumentSymbolParams(new TextDocumentIdentifier(virtualUri)))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertFalse(vSymbols.isEmpty(), "Virtual kb-jar:// document must provide DocumentSymbol outline");
+
+        Position helperInVirtual = findPos(decompiled.getContent(), "BinHelper", "BinHelper");
+        Hover vHover = f.server.getTextDocumentService()
+                .hover(new HoverParams(new TextDocumentIdentifier(virtualUri), helperInVirtual))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertNotNull(vHover, "Virtual kb-jar:// document must support Hover");
+
+        List<Location> secondaryDef = def(f, virtualUri, helperInVirtual);
+        assertFalse(secondaryDef.isEmpty(), "Virtual kb-jar:// document must support secondary Go-to-Definition");
+        assertTrue(secondaryDef.get(0).getUri().contains("BinHelper.class"),
+                "Expected secondary jump to BinHelper.class, got: " + secondaryDef.get(0).getUri());
+
+        // 7. JDK definition
+        List<Location> jdkDef = def(f, appUri, findPos(appSrc, "String s =", "String"));
+        assertFalse(jdkDef.isEmpty());
+    }
+
+    @Test
+    @DisplayName("E3, E4 & E5: TypeDefinition, cross-module Implementation (class & method), and polymorphic References with includeDeclaration")
+    void e3_e4_e5_typeDefinitionImplementationAndPolymorphicReferences(@TempDir Path tempDir) throws Exception {
+        Fixture f = createFixture(tempDir);
+        String appUri = f.appServiceFile.toUri().toString();
+        String appSrc = Files.readString(f.appServiceFile);
+        String contractUri = f.contractFile.toUri().toString();
+        String contractSrc = Files.readString(f.contractFile);
+        openDoc(f, appUri, appSrc);
+        openDoc(f, contractUri, contractSrc);
+
+        // E3: typeDefinition on variable `user` jumps to mod-system SysUser
+        List<Location> typeDef = unwrap(f.server.getTextDocumentService().typeDefinition(
+                new TypeDefinitionParams(new TextDocumentIdentifier(appUri), findPos(appSrc, "user.displayName()", "user"))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS));
+        assertFalse(typeDef.isEmpty());
+        assertTrue(typeDef.get(0).getUri().endsWith("SysUser.java"));
+
+        // E4: implementation on interface GreeterContract -> AppService
+        List<Location> classImpls = unwrap(f.server.getTextDocumentService().implementation(
+                new ImplementationParams(new TextDocumentIdentifier(contractUri),
+                        findPos(contractSrc, "interface GreeterContract", "GreeterContract"))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS));
+        assertTrue(classImpls.stream().anyMatch(l -> l.getUri().endsWith("AppService.java")),
+                "Expected AppService as implementation of GreeterContract, got: " + classImpls);
+
+        // E4: implementation on interface method greet() -> AppService.greet()
+        Position greetDecl = findPos(contractSrc, "String greet(", "greet");
+        List<Location> methodImpls = unwrap(f.server.getTextDocumentService().implementation(
+                new ImplementationParams(new TextDocumentIdentifier(contractUri), greetDecl)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS));
+        assertTrue(methodImpls.stream().anyMatch(l -> l.getUri().endsWith("AppService.java")),
+                "Expected AppService.greet as method implementation, got: " + methodImpls);
+
+        // E5: references with includeDeclaration=true vs false, including polymorphic call on AppService
+        List<? extends Location> refsWithDecl = f.server.getTextDocumentService().references(new ReferenceParams(
+                new TextDocumentIdentifier(contractUri), greetDecl, new ReferenceContext(true)
+        )).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        List<? extends Location> refsNoDecl = f.server.getTextDocumentService().references(new ReferenceParams(
+                new TextDocumentIdentifier(contractUri), greetDecl, new ReferenceContext(false)
+        )).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        assertTrue(refsWithDecl.size() > refsNoDecl.size(),
+                "includeDeclaration=true must include declaration (" + refsWithDecl.size() + " vs " + refsNoDecl.size() + ")");
+        assertTrue(refsNoDecl.stream().anyMatch(l -> l.getUri().endsWith("AppRunner.java")),
+                "Expected reference in AppRunner.java, got: " + refsNoDecl);
+    }
+
+    @Test
+    @DisplayName("E6 & E7: DocumentSymbol, WorkspaceSymbol, cross-module CallHierarchy, and cross-module TypeHierarchy")
+    void e6_e7_symbolsCallHierarchyAndCrossModuleTypeHierarchy(@TempDir Path tempDir) throws Exception {
+        Fixture f = createFixture(tempDir);
+        f.server.getGlobalClassIndex().reindexWorkspaceSync(f.server.getWorkspaceIndex());
+
+        String appUri = f.appServiceFile.toUri().toString();
+        String appSrc = Files.readString(f.appServiceFile);
+        String contractUri = f.contractFile.toUri().toString();
+        String contractSrc = Files.readString(f.contractFile);
+        openDoc(f, appUri, appSrc);
+        openDoc(f, contractUri, contractSrc);
+
+        // E6: DocumentSymbol & WorkspaceSymbol
+        List<Either<SymbolInformation, DocumentSymbol>> outline = f.server.getTextDocumentService()
+                .documentSymbol(new DocumentSymbolParams(new TextDocumentIdentifier(appUri)))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertFalse(outline.isEmpty());
+
+        Either<List<? extends SymbolInformation>, List<? extends WorkspaceSymbol>> wsSyms = f.server
+                .getWorkspaceService().symbol(new WorkspaceSymbolParams("SysUs"))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(wsSyms.isLeft() && wsSyms.getLeft().stream().anyMatch(s -> "SysUser".equals(s.getName())));
+
+        // E7: CallHierarchy incoming (from AppRunner across file!) and outgoing
+        Position greetImplPos = findPos(appSrc, "public String greet(", "greet");
+        List<CallHierarchyItem> callItems = f.server.getTextDocumentService().prepareCallHierarchy(
+                new CallHierarchyPrepareParams(new TextDocumentIdentifier(appUri), greetImplPos)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertFalse(callItems.isEmpty());
+
+        List<CallHierarchyOutgoingCall> outgoing = f.server.getTextDocumentService().callHierarchyOutgoingCalls(
+                new CallHierarchyOutgoingCallsParams(callItems.get(0))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertFalse(outgoing.isEmpty(), "Expected outgoing calls from AppService.greet");
+
+        Position helperPos = findPos(appSrc, "private String normalize(", "normalize");
+        List<CallHierarchyItem> helperItems = f.server.getTextDocumentService().prepareCallHierarchy(
+                new CallHierarchyPrepareParams(new TextDocumentIdentifier(appUri), helperPos)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        List<CallHierarchyIncomingCall> incoming = f.server.getTextDocumentService().callHierarchyIncomingCalls(
+                new CallHierarchyIncomingCallsParams(helperItems.get(0))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertFalse(incoming.isEmpty(), "Expected incoming call from greet() to normalize()");
+
+        // E7: Cross-module TypeHierarchy supertypes & subtypes
+        List<TypeHierarchyItem> appTypeItems = f.server.getTextDocumentService().prepareTypeHierarchy(
+                new TypeHierarchyPrepareParams(new TextDocumentIdentifier(appUri),
+                        findPos(appSrc, "public class AppService", "AppService"))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        List<TypeHierarchyItem> supers = f.server.getTextDocumentService().typeHierarchySupertypes(
+                new TypeHierarchySupertypesParams(appTypeItems.get(0))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(supers.stream().anyMatch(t -> t.getName().contains("GreeterContract")),
+                "Expected GreeterContract in supertypes, got: " + supers);
+
+        List<TypeHierarchyItem> contractTypeItems = f.server.getTextDocumentService().prepareTypeHierarchy(
+                new TypeHierarchyPrepareParams(new TextDocumentIdentifier(contractUri),
+                        findPos(contractSrc, "interface GreeterContract", "GreeterContract"))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        List<TypeHierarchyItem> subs = f.server.getTextDocumentService().typeHierarchySubtypes(
+                new TypeHierarchySubtypesParams(contractTypeItems.get(0))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(subs.stream().anyMatch(t -> t.getName().contains("AppService")),
+                "Expected cross-module AppService in GreeterContract subtypes, got: " + subs);
+    }
+
+    // =========================================================================
+    // Fixture & Helpers
+    // =========================================================================
+
+    private Fixture createFixture(Path tempDir) throws Exception {
+        // Binary JAR with 2 classes (BinUtil -> BinHelper) for E2 secondary virtual navigation
+        Path binJar = buildMultiClassJar(tempDir.resolve("jars/bin"), "bin-util-1.0.jar", List.of(
+                new SourceEntry("com/bin/BinHelper.java",
+                        "package com.bin; public class BinHelper { public static String tag() { return \"h\"; } }"),
+                new SourceEntry("com/bin/BinUtil.java",
+                        "package com.bin; public class BinUtil { public static String compute() { return BinHelper.tag(); } }")
+        ), false);
+
+        // Sourced JAR with -sources.jar
+        Path srcJarDir = tempDir.resolve("jars/src");
+        Path srcJar = buildMultiClassJar(srcJarDir, "sourced-util-1.0.jar", List.of(
+                new SourceEntry("com/srcjar/SourcedUtil.java",
+                        "package com.srcjar; public class SourcedUtil { public static String wrap(String v) { return \"[\" + v + \"]\"; } }")
+        ), true);
+        Path sourcesArchive = srcJarDir.resolve("sourced-util-1.0-sources.jar");
+
+        Path commonRoot = tempDir.resolve("mod-common");
+        Path sysRoot = tempDir.resolve("mod-system");
+        Path coreRoot = tempDir.resolve("mod-core");
+
+        Path commonPkg = Files.createDirectories(commonRoot.resolve("src/main/java/common"));
+        Path sysPkg = Files.createDirectories(sysRoot.resolve("src/main/java/system"));
+        Path corePkg = Files.createDirectories(coreRoot.resolve("src/main/java/core"));
+        Path coreGenPkg = Files.createDirectories(coreRoot.resolve("target/generated-sources/annotations/gen"));
+
+        Files.writeString(commonPkg.resolve("BaseEntity.java"), """
+                package common;
+                public class BaseEntity {
+                    public String entityId() { return "id-1"; }
+                }
+                """);
+        Path contractFile = commonPkg.resolve("GreeterContract.java");
+        Files.writeString(contractFile, """
+                package common;
+                public interface GreeterContract {
+                    String greet(String name);
+                }
+                """);
+        Files.writeString(sysPkg.resolve("SysUser.java"), """
+                package system;
+                import common.BaseEntity;
+                public class SysUser extends BaseEntity {
+                    private final String name;
+                    public SysUser(String name) { this.name = name; }
+                    public String displayName() { return name; }
+                    public String format(String a) { return a; }
+                    public String format(String a, int n) { return a + n; }
+                }
+                """);
+        Files.writeString(coreGenPkg.resolve("GenMeta.java"), """
+                package gen;
+                public class GenMeta { public static final String NAME = "meta"; }
+                """);
+
+        Path appServiceFile = corePkg.resolve("AppService.java");
+        Files.writeString(appServiceFile, """
+                package core;
+                import com.bin.BinUtil;
+                import com.srcjar.SourcedUtil;
+                import common.GreeterContract;
+                import gen.GenMeta;
+                import system.SysUser;
+                public class AppService implements GreeterContract {
+                    @Override
+                    public String greet(String name) {
+                        SysUser user = new SysUser("Bob");
+                        String s = user.displayName() + user.entityId();
+                        String f1 = user.format("a");
+                        String f2 = user.format("a", 2);
+                        return normalize(s + f1 + f2 + GenMeta.NAME + BinUtil.compute() + SourcedUtil.wrap(name));
+                    }
+                    private String normalize(String raw) {
+                        return raw.trim();
+                    }
+                }
+                """);
+        Files.writeString(corePkg.resolve("AppRunner.java"), """
+                package core;
+                import common.GreeterContract;
+                public class AppRunner {
+                    void run() {
+                        GreeterContract c = new AppService();
+                        c.greet("world");
+                        new AppService().greet("direct");
+                    }
+                }
+                """);
+
+        ModuleInfo common = mavenModule("mod-common", commonRoot);
+        ModuleInfo sys = mavenModule("mod-system", sysRoot, common);
+        ModuleInfo core = mavenModule("mod-core", coreRoot, sys);
+        core.setClasspath(List.of(binJar.toString(), srcJar.toString()));
+        core.setSourceJars(List.of(sourcesArchive.toString()));
+
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "maven");
+        ctx.setTargetJavaVersion("21");
+        ctx.setModules(List.of(common, sys, core));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        server.updateWorkspace(ctx);
+        this.activeServer = server;
+        return new Fixture(server, contractFile, appServiceFile);
+    }
+
+    private record SourceEntry(String relPath, String content) {
+    }
+
+    private static Path buildMultiClassJar(
+            Path workDir,
+            String jarName,
+            List<SourceEntry> entries,
+            boolean createSourcesJar
+    ) throws Exception {
+        Path srcRoot = Files.createDirectories(workDir.resolve("src"));
+        Path classesDir = Files.createDirectories(workDir.resolve("classes"));
+        List<String> args = new java.util.ArrayList<>(List.of("-g", "-d", classesDir.toString()));
+        for (SourceEntry e : entries) {
+            Path f = srcRoot.resolve(e.relPath());
+            Files.createDirectories(f.getParent());
+            Files.writeString(f, e.content());
+            args.add(f.toString());
+        }
+        JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac);
+        assertEquals(0, javac.run(null, null, null, args.toArray(String[]::new)));
+
+        Path jarPath = workDir.resolve(jarName);
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarPath))) {
+            for (SourceEntry e : entries) {
+                String cls = e.relPath().replace(".java", ".class");
+                jos.putNextEntry(new JarEntry(cls));
+                jos.write(Files.readAllBytes(classesDir.resolve(cls)));
+                jos.closeEntry();
+            }
+        }
+        if (createSourcesJar) {
+            Path srcJar = workDir.resolve(jarName.replace(".jar", "-sources.jar"));
+            try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(srcJar))) {
+                for (SourceEntry e : entries) {
+                    jos.putNextEntry(new JarEntry(e.relPath()));
+                    jos.write(Files.readAllBytes(srcRoot.resolve(e.relPath())));
+                    jos.closeEntry();
+                }
+            }
+        }
+        return jarPath;
+    }
+
+    private static ModuleInfo mavenModule(String name, Path root, ModuleInfo... deps) {
+        ModuleInfo m = new ModuleInfo(name, root.toString());
+        m.setGroupId("dev.kblang.groupe");
+        m.setSourceRoots(List.of(root.resolve("src/main/java").toString()));
+        m.setLanguages(List.of("java"));
+        for (ModuleInfo d : deps) {
+            m.getDependencies().add(new DependencyInfo(
+                    m.getGroupId(), d.getName(), "1.0.0-SNAPSHOT", "compile",
+                    Path.of(d.getRootDir()).resolve("pom.xml").toString(), null
+            ));
+        }
+        return m;
+    }
+
+    private static void openDoc(Fixture f, String uri, String text) {
+        f.server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(uri, "java", 1, text)
+        ));
+    }
+
+    private static List<Location> def(Fixture f, String uri, Position pos) throws Exception {
+        return unwrap(f.server.getTextDocumentService().definition(
+                new DefinitionParams(new TextDocumentIdentifier(uri), pos)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS));
+    }
+
+    private static List<Location> unwrap(Either<List<? extends Location>, List<? extends LocationLink>> res) {
+        if (res == null) return List.of();
+        if (res.isLeft()) return res.getLeft().stream().map(Location.class::cast).toList();
+        return res.getRight().stream()
+                .map(l -> new Location(l.getTargetUri(), l.getTargetSelectionRange()))
+                .toList();
+    }
+
+    private static Position findPos(String src, String lineSub, String tok) {
+        String[] lines = src.split("\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            int hit = lines[i].indexOf(lineSub);
+            if (hit >= 0) {
+                int col = lines[i].indexOf(tok, hit);
+                assertTrue(col >= 0);
+                return new Position(i, col + 1);
+            }
+        }
+        throw new AssertionError("Missing line substring: " + lineSub);
+    }
+
+    private record Fixture(KbJavaLanguageServer server, Path contractFile, Path appServiceFile) {
+    }
+}

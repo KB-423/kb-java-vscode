@@ -313,7 +313,11 @@ public final class JavaIdeaFeatures {
         if (item == null || item.getUri() == null) return List.of();
         URI normalized = JavaCompilerEngine.normalizeUriPublic(URI.create(item.getUri()));
         try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+            String searchToken = item.getName();
+            if (searchToken != null && searchToken.contains("(")) {
+                searchToken = searchToken.substring(0, searchToken.indexOf('('));
+            }
+            JavaCompilerEngine.AnalysisSession session = engine.openMultiFileSession(normalized, searchToken);
             if (session == null) return List.of();
             Element target = JavaCompilerEngine.findElementAtPublic(session, normalized, item.getSelectionRange().getStart());
             if (!(target instanceof ExecutableElement targetExec)) return List.of();
@@ -447,7 +451,8 @@ public final class JavaIdeaFeatures {
         if (item == null || item.getUri() == null) return List.of();
         URI normalized = JavaCompilerEngine.normalizeUriPublic(URI.create(item.getUri()));
         try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+            String searchToken = item.getName();
+            JavaCompilerEngine.AnalysisSession session = engine.openMultiFileSession(normalized, searchToken);
             if (session == null) return List.of();
             Element el = JavaCompilerEngine.findElementAtPublic(session, normalized, item.getSelectionRange().getStart());
             if (!(el instanceof TypeElement targetType)) return List.of();
