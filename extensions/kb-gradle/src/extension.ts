@@ -634,6 +634,7 @@ async function importAllGradleFolders(
   if (gradleDirs.length === 0) {
     output.appendLine('[KB Gradle] No Gradle projects discovered; clear the Gradle tree.');
     treeProvider.setWorkspaces([]);
+    void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', false);
     return;
   }
   output.appendLine(`[KB Gradle] Projects: ${gradleDirs.join(', ')}`);
@@ -693,6 +694,7 @@ async function importAllGradleFolders(
       }
     }
     treeProvider.setWorkspaces(imported);
+    void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', imported.length > 0);
   } finally {
     gradleSyncDepth = Math.max(0, gradleSyncDepth - 1);
     if (gradleSyncDepth === 0 && kotlinClient && kotlinClientReady) {
@@ -818,6 +820,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
   });
   watcher.onDidCreate((uri) => {
     output.appendLine(`\n[KB Gradle] Build configuration created: ${uri.fsPath}`);
+    void importAllGradleFolders(context, output, treeProvider);
+  });
+  watcher.onDidDelete((uri) => {
+    output.appendLine(`\n[KB Gradle] Build configuration deleted: ${uri.fsPath}`);
     void importAllGradleFolders(context, output, treeProvider);
   });
   context.subscriptions.push(watcher);

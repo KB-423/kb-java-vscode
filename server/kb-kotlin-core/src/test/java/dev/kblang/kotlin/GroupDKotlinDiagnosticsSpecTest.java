@@ -87,16 +87,19 @@ class GroupDKotlinDiagnosticsSpecTest {
         engine.openDocument(mismatchFile.toUri(), mismatchSrc);
 
         // 1. Valid cross-module Kotlin code -> 0 errors
-        assertTrue(errors(engine.diagnose(okFile.toUri())).isEmpty(),
-                "Expected 0 errors for valid cross-module Kotlin file");
+        List<Diagnostic> okDiags = engine.diagnose(okFile.toUri());
+        assertTrue(errors(okDiags).isEmpty(),
+                "Expected 0 errors for valid cross-module Kotlin file, got: " + okDiags);
 
         // 2. Unresolved symbol -> Error diagnostic
-        assertFalse(errors(engine.diagnose(unresolvedFile.toUri())).isEmpty(),
-                "Expected Error diagnostic for MissingType");
+        List<Diagnostic> unresolvedDiags = engine.diagnose(unresolvedFile.toUri());
+        assertFalse(errors(unresolvedDiags).isEmpty(),
+                "Expected Error diagnostic for MissingType, got: " + unresolvedDiags);
 
         // 3. Type mismatch (Int returned where String expected) -> Error diagnostic
-        assertFalse(errors(engine.diagnose(mismatchFile.toUri())).isEmpty(),
-                "Expected Error diagnostic for Int-to-String return mismatch");
+        List<Diagnostic> mismatchDiags = engine.diagnose(mismatchFile.toUri());
+        assertFalse(errors(mismatchDiags).isEmpty(),
+                "Expected Error diagnostic for Int-to-String return mismatch, got: " + mismatchDiags);
 
         // 4. Sync in progress suppresses diagnostics cleanly
         engine.setSyncInProgress(true);

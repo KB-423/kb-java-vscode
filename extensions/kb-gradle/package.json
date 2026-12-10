@@ -65,7 +65,8 @@
       "kb-gradle": [
         {
           "id": "kbGradleProjects",
-          "name": "Gradle Projects"
+          "name": "Gradle Projects",
+          "when": "kb.gradle.hasProjects"
         }
       ]
     },

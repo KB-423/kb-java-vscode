@@ -1223,6 +1223,7 @@ async function importAllMavenFolders(
   if (mavenDirs.length === 0) {
     output.appendLine('[KB Maven] No Maven projects discovered; clear the Maven tree.');
     treeProvider.setWorkspaces([]);
+    void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', false);
     return;
   }
   output.appendLine(`[KB Maven] Projects: ${mavenDirs.join(', ')}`);
@@ -1287,6 +1288,7 @@ async function importAllMavenFolders(
     }
   }
   treeProvider.setWorkspaces(imported);
+  void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', imported.length > 0);
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -1470,6 +1472,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
   watcher.onDidCreate((uri) => {
     output.appendLine(`\n[KB Maven] pom.xml created: ${uri.fsPath}`);
+    void importAllMavenFolders(context, output, treeProvider);
+  });
+  watcher.onDidDelete((uri) => {
+    output.appendLine(`\n[KB Maven] pom.xml deleted: ${uri.fsPath}`);
     void importAllMavenFolders(context, output, treeProvider);
   });
   context.subscriptions.push(watcher);

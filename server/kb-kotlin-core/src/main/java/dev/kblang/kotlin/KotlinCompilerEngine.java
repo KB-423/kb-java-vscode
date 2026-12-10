@@ -1510,9 +1510,7 @@ public class KotlinCompilerEngine {
                 continue;
             }
             boolean isTarget = u.equals(targetUri);
-            KtFile f = isGradleKts
-                    ? psiFactory.createPhysicalFile(p.getFileName().toString(), content)
-                    : psiFactory.createFile(p.getFileName().toString(), content);
+            KtFile f = psiFactory.createPhysicalFile(p.getFileName().toString(), content);
             if (isTarget) {
                 targetKtFile = f;
             }
@@ -1524,9 +1522,7 @@ public class KotlinCompilerEngine {
             String content = readCurrentContent(targetUri);
             if (content != null) {
                 Path targetPath = Path.of(targetUri).toAbsolutePath().normalize();
-                targetKtFile = isGradleKts
-                        ? psiFactory.createPhysicalFile(targetPath.getFileName().toString(), content)
-                        : psiFactory.createFile(targetPath.getFileName().toString(), content);
+                targetKtFile = psiFactory.createPhysicalFile(targetPath.getFileName().toString(), content);
                 ktFiles.add(targetKtFile);
                 filePaths.put(targetKtFile, targetPath);
             }
@@ -1914,7 +1910,25 @@ public class KotlinCompilerEngine {
                 }
             }
         }
+        boolean hasStdlib = files.stream().anyMatch(f -> f.getName().startsWith("kotlin-stdlib"));
+        if (!hasStdlib) {
+            File bundledStdlib = locateBundledKotlinStdlib();
+            if (bundledStdlib != null && bundledStdlib.exists()) {
+                files.add(bundledStdlib);
+            }
+        }
         return new ArrayList<>(files);
+    }
+
+    private static File locateBundledKotlinStdlib() {
+        try {
+            var codeSource = kotlin.Unit.class.getProtectionDomain().getCodeSource();
+            if (codeSource != null && codeSource.getLocation() != null) {
+                return Path.of(codeSource.getLocation().toURI()).toFile();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private List<Path> collectSourceFiles(WorkspaceContext ws, URI targetUri) {
