@@ -3022,14 +3022,28 @@ public class JavaCompilerEngine {
             int dotIdx,
             String prefix
     ) {
-        // Patch `.prefix` into `.__kb()` (plus `;` if end of line) so javac attributes the receiver cleanly.
+        // Patch `.prefix` into `.__kb()` and close any unmatched `(` on the line (e.g. `list.stream().map(x -> x.`)
+        // so javac cleanly attributes lambdas and incomplete call arguments.
         String[] lines = source.split("\n", -1);
         String rawLine = lines[lineIdx];
         boolean hasCr = rawLine.endsWith("\r");
         String originalLine = hasCr ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
         String receiverPart = originalLine.substring(0, dotIdx);
         String restPart = originalLine.substring(Math.min(originalLine.length(), dotIdx + 1 + prefix.length()));
-        String suffix = restPart.isBlank() ? ".__kb();" : (restPart.stripLeading().startsWith("(") ? ".__kb" + restPart : ".__kb()" + restPart);
+        String suffix;
+        if (restPart.isBlank()) {
+            int unclosedParens = countUnclosedParens(receiverPart);
+            StringBuilder sb = new StringBuilder(".__kb()");
+            for (int p = 0; p < unclosedParens; p++) {
+                sb.append(')');
+            }
+            sb.append(';');
+            suffix = sb.toString();
+        } else if (restPart.stripLeading().startsWith("(")) {
+            suffix = ".__kb" + restPart;
+        } else {
+            suffix = ".__kb()" + restPart;
+        }
         lines[lineIdx] = receiverPart + suffix + (hasCr ? "\r" : "");
         String patchedSource = String.join("\n", lines);
 
@@ -3073,6 +3087,36 @@ public class JavaCompilerEngine {
             System.err.println("[kb-java-server] completeMembers failed: " + e.getMessage());
             return List.of();
         }
+    }
+
+    private static int countUnclosedParens(String text) {
+        int depth = 0;
+        boolean inSingle = false;
+        boolean inDouble = false;
+        boolean escaped = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\' && (inSingle || inDouble)) {
+                escaped = true;
+                continue;
+            }
+            if (c == '\'' && !inDouble) {
+                inSingle = !inSingle;
+            } else if (c == '"' && !inSingle) {
+                inDouble = !inDouble;
+            } else if (!inSingle && !inDouble) {
+                if (c == '(') {
+                    depth++;
+                } else if (c == ')' && depth > 0) {
+                    depth--;
+                }
+            }
+        }
+        return depth;
     }
 
     private AnalysisSession getOrCreateCompletionSession(
@@ -3310,6 +3354,17 @@ public class JavaCompilerEngine {
             }
         }
 
+        // Static-imported members (explicit `import static pkg.T.member;` and wildcard `import static pkg.T.*;`)
+        if (sourceTextForParse != null && sourceTextForParse.contains("import static ")) {
+            addStaticImportCompletions(normalizedUri, sourceTextForParse, lowerPrefix, seen, items);
+        }
+
+        // @Override method skeleton completion when typing inside a class body with extends/implements
+        if (!prefix.isEmpty() && !isAfterNew && sourceTextForParse != null
+                && (sourceTextForParse.contains(" extends ") || sourceTextForParse.contains(" implements "))) {
+            addOverrideMethodCompletions(normalizedUri, sourceTextForParse, position, lowerPrefix, seen, items);
+        }
+
         for (String kw : JAVA_KEYWORDS) {
             if (matchesPrefix(kw, lowerPrefix) && seen.add("K:" + kw)) {
                 CompletionItem item = new CompletionItem(kw);
@@ -3318,15 +3373,16 @@ public class JavaCompilerEngine {
             }
         }
 
-        // Global class completion with auto-import additionalTextEdits (Top 50)
-        if (!prefix.isEmpty() && globalClassIndex != null) {
-            String sourceText = readCurrentContent(normalizedUri);
+        // Global class completion with auto-import additionalTextEdits (also supports empty prefix Ctrl+Space)
+        if (globalClassIndex != null) {
+            String sourceText = sourceTextForParse != null ? sourceTextForParse : readCurrentContent(normalizedUri);
             String currentPkg = extractPackageName(sourceText);
             Set<String> existingImports = extractExistingImports(sourceText);
+            int limit = prefix.isEmpty() ? 30 : 50;
             // Search visible workspace modules, visible dependency JARs, and JDK together so
             // workspace hits never shadow JDK/JAR classes while unrelated modules stay isolated.
             List<GlobalClassIndex.ClassEntry> globalEntries = globalClassIndex.searchByPrefix(
-                    prefix, currentPkg, 50,
+                    prefix, currentPkg, limit,
                     visibleSourceRootsForFile(normalizedUri),
                     visibleJarsForFile(normalizedUri)
             );
@@ -3360,6 +3416,195 @@ public class JavaCompilerEngine {
             }
         }
         return items;
+    }
+
+    private void addStaticImportCompletions(
+            URI normalizedUri,
+            String sourceText,
+            String lowerPrefix,
+            Set<String> seen,
+            List<CompletionItem> items
+    ) {
+        List<String> wildcardOwners = new ArrayList<>();
+        for (String rawLine : sourceText.split("\n")) {
+            String trimmed = rawLine.trim();
+            if (!trimmed.startsWith("import static ") || !trimmed.endsWith(";")) {
+                continue;
+            }
+            String spec = trimmed.substring("import static ".length(), trimmed.length() - 1).trim();
+            if (spec.endsWith(".*")) {
+                wildcardOwners.add(spec.substring(0, spec.length() - 2));
+            } else {
+                int lastDot = spec.lastIndexOf('.');
+                if (lastDot > 0 && lastDot < spec.length() - 1) {
+                    String owner = spec.substring(0, lastDot);
+                    String member = spec.substring(lastDot + 1);
+                    if (matchesPrefix(member, lowerPrefix) && seen.add("SI:" + member)) {
+                        CompletionItem item = new CompletionItem(member);
+                        item.setKind(CompletionItemKind.Method);
+                        item.setDetail("static " + owner);
+                        item.setSortText("01_si_" + member);
+                        items.add(item);
+                    }
+                }
+            }
+        }
+        if (wildcardOwners.isEmpty()) {
+            return;
+        }
+        try {
+            WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
+            try (AnalysisSession session = createSession(normalizedUri, workspace)) {
+                if (session == null) {
+                    return;
+                }
+                for (String ownerFqn : wildcardOwners) {
+                    TypeElement typeEl = session.elements.getTypeElement(ownerFqn);
+                    if (typeEl == null) {
+                        continue;
+                    }
+                    for (Element member : session.elements.getAllMembers(typeEl)) {
+                        if (!member.getModifiers().contains(Modifier.STATIC)
+                                || member.getModifiers().contains(Modifier.PRIVATE)) {
+                            continue;
+                        }
+                        String name = member.getSimpleName().toString();
+                        if (!matchesPrefix(name, lowerPrefix) || !seen.add("SI:" + name)) {
+                            continue;
+                        }
+                        CompletionItem item = new CompletionItem(name);
+                        if (member instanceof ExecutableElement exec) {
+                            item.setKind(CompletionItemKind.Method);
+                            item.setInsertText(exec.getParameters().isEmpty() ? name + "()" : name + "($1)");
+                            item.setInsertTextFormat(InsertTextFormat.Snippet);
+                            item.setDetail("static " + simplifyTypeName(exec.getReturnType().toString()) + " (" + typeEl.getSimpleName() + ")");
+                        } else {
+                            item.setKind(CompletionItemKind.Constant);
+                            item.setDetail("static " + simplifyTypeName(member.asType().toString()) + " (" + typeEl.getSimpleName() + ")");
+                        }
+                        item.setSortText("01_si_" + name);
+                        items.add(item);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void addOverrideMethodCompletions(
+            URI normalizedUri,
+            String sourceText,
+            Position position,
+            String lowerPrefix,
+            Set<String> seen,
+            List<CompletionItem> items
+    ) {
+        // Only trigger at class-body brace depth (depth == 1) to avoid polluting method-body expressions
+        int cursorOffset = positionToStringOffset(sourceText, position);
+        if (cursorOffset < 0 || braceDepthAt(sourceText, cursorOffset) != 1) {
+            return;
+        }
+        try {
+            // Replace the incomplete typed prefix on the current line with whitespace so javac parses the class cleanly
+            String[] lines = sourceText.split("\n", -1);
+            int lineIdx = position.getLine();
+            if (lineIdx < 0 || lineIdx >= lines.length) {
+                return;
+            }
+            String origLine = lines[lineIdx];
+            boolean hasCr = origLine.endsWith("\r");
+            lines[lineIdx] = hasCr ? "\r" : "";
+            String cleaned = String.join("\n", lines);
+
+            WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
+            try (AnalysisSession session = createSessionWithOverride(normalizedUri, cleaned, workspace)) {
+                if (session == null) {
+                    return;
+                }
+                CompilationUnitTree unit = findUnit(session.units, normalizedUri);
+                if (unit == null) {
+                    return;
+                }
+                for (Tree decl : unit.getTypeDecls()) {
+                    if (!(decl instanceof ClassTree classTree)) {
+                        continue;
+                    }
+                    TreePath classPath = session.trees.getPath(unit, classTree);
+                    if (classPath == null) {
+                        continue;
+                    }
+                    Element classEl = session.trees.getElement(classPath);
+                    if (!(classEl instanceof TypeElement typeEl)) {
+                        continue;
+                    }
+                    Set<String> declaredMethods = new java.util.HashSet<>();
+                    for (Element enclosed : typeEl.getEnclosedElements()) {
+                        if (enclosed instanceof ExecutableElement ex) {
+                            declaredMethods.add(ex.getSimpleName() + ":" + ex.getParameters().size());
+                        }
+                    }
+                    for (Element member : session.elements.getAllMembers(typeEl)) {
+                        if (!(member instanceof ExecutableElement exec)) {
+                            continue;
+                        }
+                        if (exec.getEnclosingElement().equals(typeEl)) {
+                            continue;
+                        }
+                        String ownerName = exec.getEnclosingElement() instanceof TypeElement te
+                                ? te.getQualifiedName().toString() : "";
+                        if ("java.lang.Object".equals(ownerName)) {
+                            continue;
+                        }
+                        Set<Modifier> mods = exec.getModifiers();
+                        if (mods.contains(Modifier.PRIVATE) || mods.contains(Modifier.STATIC) || mods.contains(Modifier.FINAL)) {
+                            continue;
+                        }
+                        String name = exec.getSimpleName().toString();
+                        if ("<init>".equals(name) || "<clinit>".equals(name)) {
+                            continue;
+                        }
+                        if (declaredMethods.contains(name + ":" + exec.getParameters().size())) {
+                            continue;
+                        }
+                        if (!matchesPrefix(name, lowerPrefix) || !seen.add("OVR:" + name + ":" + exec.getParameters().size())) {
+                            continue;
+                        }
+                        String retType = simplifyTypeName(exec.getReturnType().toString());
+                        StringBuilder paramsBuf = new StringBuilder();
+                        for (int i = 0; i < exec.getParameters().size(); i++) {
+                            VariableElement p = exec.getParameters().get(i);
+                            if (i > 0) paramsBuf.append(", ");
+                            paramsBuf.append(simplifyTypeName(p.asType().toString())).append(' ').append(p.getSimpleName());
+                        }
+                        String vis = mods.contains(Modifier.PROTECTED) ? "protected " : "public ";
+                        String snippet = "@Override\n" + vis + retType + " " + name + "(" + paramsBuf + ") {\n    $0\n}";
+                        CompletionItem item = new CompletionItem(name + "(" + paramsBuf + ") — Override");
+                        item.setKind(CompletionItemKind.Method);
+                        item.setDetail("@Override " + retType + " from " + simplifyTypeName(ownerName));
+                        item.setFilterText(name);
+                        item.setInsertText(snippet);
+                        item.setInsertTextFormat(InsertTextFormat.Snippet);
+                        item.setSortText("01_ovr_" + name);
+                        items.add(item);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static int braceDepthAt(String text, int offset) {
+        int depth = 0;
+        int limit = Math.min(offset, text.length());
+        for (int i = 0; i < limit; i++) {
+            char c = text.charAt(i);
+            if (c == '{') {
+                depth++;
+            } else if (c == '}' && depth > 0) {
+                depth--;
+            }
+        }
+        return depth;
     }
 
     public List<TextEdit> rangeFormat(URI fileUri, Range range, FormattingOptions options) {
