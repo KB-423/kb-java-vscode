@@ -1,0 +1,9 @@
+TODO List
+
+修复kotlin的语义解析
+修复自动补全只显示同项目的内容
+修复kts脚本解析只能跳转public方法
+增加GROOVY dsl语法支持
+确认dependency scope符合compile runtime testCompile testRuntime
+vscode拓展侧显示美化、项目检测，有项目时展示
+识别不到项目时，不显示边窗

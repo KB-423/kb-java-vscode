@@ -85,17 +85,33 @@ class GroupHRuntimeAndDebugSpecTest {
                         && "kb.java.debugMain".equals(l.getCommand().getCommand())),
                 "Expected kb.java.debugMain CodeLens");
 
-        // 2. First incremental compile compiles MainEntry.java; second run skips unchanged files
-        JavaCompilerEngine.CompileWorkspaceResult first = server.compileWorkspace(Map.of("workspaceId", wsId))
+        // 2a. Cold start (no prior .class files in outputDir) signals needsFullBuild=true
+        JavaCompilerEngine.CompileWorkspaceResult cold = server.compileWorkspace(Map.of("workspaceId", wsId))
                 .get(TIMEOUT_SEC, TimeUnit.SECONDS);
-        assertTrue(first.success(), "First compileWorkspace must succeed: " + first.errors());
-        assertTrue(first.compiledFiles() >= 1);
-        assertTrue(Files.isRegularFile(outDir.resolve("demo/MainEntry.class")));
+        assertFalse(cold.success());
+        assertTrue(cold.needsFullBuild(), "Empty outputDir must signal needsFullBuild=true");
 
-        JavaCompilerEngine.CompileWorkspaceResult second = server.compileWorkspace(Map.of("workspaceId", wsId))
+        // 2b. Seed initial build output, then touch source -> incremental compile compiles dirty file and skips unchanged
+        javax.tools.JavaCompiler javac = javax.tools.ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac);
+        assertEquals(0, javac.run(null, null, null, "-d", outDir.toString(), mainFile.toString()));
+        Path compiledClass = outDir.resolve("demo/MainEntry.class");
+        assertTrue(Files.isRegularFile(compiledClass));
+
+        // Unchanged file is skipped (0 compiled)
+        JavaCompilerEngine.CompileWorkspaceResult skipped = server.compileWorkspace(Map.of("workspaceId", wsId))
                 .get(TIMEOUT_SEC, TimeUnit.SECONDS);
-        assertTrue(second.success());
-        assertEquals(0, second.compiledFiles(), "Unchanged workspace should compile 0 files on second run");
+        assertTrue(skipped.success(), "Incremental compile on clean workspace must succeed: " + skipped.errors());
+        assertEquals(0, skipped.compiledFiles(), "Unchanged workspace should compile 0 files");
+
+        // Make source newer than .class -> incremental compile recompiles dirty file
+        Files.setLastModifiedTime(mainFile, java.nio.file.attribute.FileTime.fromMillis(
+                Files.getLastModifiedTime(compiledClass).toMillis() + 5_000
+        ));
+        JavaCompilerEngine.CompileWorkspaceResult dirty = server.compileWorkspace(Map.of("workspaceId", wsId))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(dirty.success(), "Incremental compile on dirty file must succeed: " + dirty.errors());
+        assertEquals(1, dirty.compiledFiles(), "Expected 1 dirty file compiled");
     }
 
     @Test

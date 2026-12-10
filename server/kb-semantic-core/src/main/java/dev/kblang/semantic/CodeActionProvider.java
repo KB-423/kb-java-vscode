@@ -150,7 +150,9 @@ public final class CodeActionProvider {
         }
 
         // 2. Implement unimplemented abstract/interface methods
-        if (msg.contains("does not override abstract method") || msg.contains("未覆盖抽象方法")) {
+        // Note: zh_CN javac prints "未覆盖<Type>中的抽象方法..." with the type name in between.
+        if (msg.contains("does not override abstract method")
+                || (msg.contains("未覆盖") && msg.contains("抽象方法"))) {
             CodeAction implAction = buildImplementMethodsAction(engine, rawUri, normalizedUri, sourceText, diag);
             if (implAction != null) {
                 actions.add(Either.forRight(implAction));

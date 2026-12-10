@@ -57,13 +57,26 @@ public class KotlinGlobalIndex {
     private final Map<String, ClassEntry> jdkClasses = new ConcurrentHashMap<>();
     private volatile boolean jdkIndexed = false;
 
+    public void reindexWorkspaceSourcesSync(Collection<WorkspaceContext> workspaces) {
+        Map<String, ClassEntry> newWs = new LinkedHashMap<>();
+        for (WorkspaceContext ctx : workspaces) {
+            for (ModuleInfo mod : ctx.getModules()) {
+                for (String rootStr : mod.getSourceRoots()) {
+                    scanSourceRoot(Path.of(rootStr), newWs);
+                }
+            }
+        }
+        workspaceClasses.clear();
+        workspaceClasses.putAll(newWs);
+    }
+
     public void reindexAsync(Collection<WorkspaceContext> workspaces) {
         CompletableFuture.runAsync(() -> reindexSync(workspaces));
     }
 
     public void reindexSync(Collection<WorkspaceContext> workspaces) {
+        reindexWorkspaceSourcesSync(workspaces);
         ensureJdkIndexed();
-        Map<String, ClassEntry> newWs = new LinkedHashMap<>();
         Map<String, ClassEntry> newJars = new LinkedHashMap<>();
 
         for (WorkspaceContext ctx : workspaces) {
@@ -76,9 +89,6 @@ public class KotlinGlobalIndex {
                 }
             }
             for (ModuleInfo mod : ctx.getModules()) {
-                for (String rootStr : mod.getSourceRoots()) {
-                    scanSourceRoot(Path.of(rootStr), newWs);
-                }
                 for (String cp : mod.getClasspath()) {
                     Path p = Path.of(cp);
                     if (Files.isRegularFile(p) && cp.endsWith(".jar")) {
@@ -88,8 +98,6 @@ public class KotlinGlobalIndex {
             }
         }
 
-        workspaceClasses.clear();
-        workspaceClasses.putAll(newWs);
         jarClasses.clear();
         jarClasses.putAll(newJars);
     }

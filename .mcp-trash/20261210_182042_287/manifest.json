@@ -1,0 +1,28 @@
+{
+  "files": [
+    {
+      "original_relative_path": "server/kb-kotlin-core/src/main/java/dev/kblang/kotlin/KotlinCompilerEngine.java",
+      "existed": true
+    },
+    {
+      "original_relative_path": "server/kb-kotlin-core/src/test/java/dev/kblang/kotlin/GroupDKotlinDiagnosticsSpecTest.java",
+      "existed": true
+    },
+    {
+      "original_relative_path": "extensions/kb-maven/package.json",
+      "existed": true
+    },
+    {
+      "original_relative_path": "extensions/kb-maven/src/extension.ts",
+      "existed": true
+    },
+    {
+      "original_relative_path": "extensions/kb-gradle/package.json",
+      "existed": true
+    },
+    {
+      "original_relative_path": "extensions/kb-gradle/src/extension.ts",
+      "existed": true
+    }
+  ]
+}

@@ -276,6 +276,7 @@ public class KotlinCompilerEngine {
             clearSnapshotCache();
             gradleDslOwnerUriCache.clear();
             clearSemanticClasspathCaches();
+            globalIndex.reindexWorkspaceSourcesSync(workspaces.values());
             globalIndex.reindexAsync(workspaces.values());
         }
     }
@@ -287,6 +288,7 @@ public class KotlinCompilerEngine {
             clearSnapshotCache();
             gradleDslOwnerUriCache.clear();
             clearSemanticClasspathCaches();
+            globalIndex.reindexWorkspaceSourcesSync(workspaces.values());
             globalIndex.reindexAsync(workspaces.values());
         }
     }
