@@ -20,4 +20,12 @@ public interface HostServices {
     LanguageClient client();
 
     ExecutorService pluginExecutor(String pluginId);
+
+    default SharedJarIndex jarIndex() {
+        return DiskBackedSharedJarIndex.defaultInstance();
+    }
+
+    default SharedDecompiler decompiler() {
+        return VineflowerSharedDecompiler.defaultInstance();
+    }
 }

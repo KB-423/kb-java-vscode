@@ -136,6 +136,14 @@ public class JavaCompilerEngine {
 
     public void setHostServices(HostServices hostServices) {
         this.hostServices = hostServices;
+        if (hostServices != null) {
+            if (hostServices.jarIndex() != null) {
+                this.globalClassIndex.setSharedJarIndex(hostServices.jarIndex());
+            }
+            if (hostServices.decompiler() != null) {
+                this.jarSourceResolver.setSharedDecompiler(hostServices.decompiler());
+            }
+        }
     }
 
     public JarSourceResolver getJarSourceResolver() {

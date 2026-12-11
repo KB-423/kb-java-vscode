@@ -54,6 +54,12 @@ public final class KotlinLanguagePlugin implements LanguagePlugin {
         this.host = host;
         if (host != null) {
             server.getEngine().setSharedDocumentStore(host.documents());
+            if (host.jarIndex() != null) {
+                server.getEngine().getGlobalIndex().setSharedJarIndex(host.jarIndex());
+            }
+            if (host.decompiler() != null) {
+                server.getEngine().getJarSourceResolver().setSharedDecompiler(host.decompiler());
+            }
         }
     }
 

@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -293,6 +294,147 @@ class K2AnalysisFacadeJavaTest {
             int maxOffset = src.indexOf("import kotlin.math.max") + "import kotlin.math.".length() + 1;
             List<K2ResolvedSymbol> maxSymbols = facade.resolveSymbolsAt(script, maxOffset);
             assertTrue(maxSymbols.size() >= 4, "Expected overloaded max symbols in .gradle.kts, got: " + maxSymbols);
+        }
+    }
+
+    @Test
+    void semanticOrganizeImportsPreservesOperatorsExtensionsDelegatesAndRemovesUnused(@TempDir Path tempDir) throws Exception {
+        Path srcRoot = tempDir.resolve("src/main/kotlin");
+        Files.createDirectories(srcRoot.resolve("demo/ops"));
+        Files.createDirectories(srcRoot.resolve("demo/app"));
+
+        Files.writeString(srcRoot.resolve("demo/ops/Ops.kt"), """
+                package demo.ops
+
+                import kotlin.reflect.KProperty
+
+                data class Vec(val x: Int)
+                class Box(val v: String)
+
+                operator fun Vec.plus(other: Vec): Vec = Vec(x + other.x)
+                operator fun Box.getValue(thisRef: Any?, prop: KProperty<*>): String = v
+                fun String.shout(): String = uppercase() + "!"
+                """);
+
+        Path consumer = srcRoot.resolve("demo/app/Consumer.kt");
+        Files.writeString(consumer, """
+                package demo.app
+
+                import java.util.UUID
+                import java.util.Date as UnusedDate
+                import demo.ops.Vec as V
+                import demo.ops.Box
+                import demo.ops.plus
+                import demo.ops.getValue
+                import demo.ops.shout
+                import kotlin.math.min
+                import kotlin.math.max
+
+                fun run(box: Box): String {
+                    val sum = V(1) + V(2)
+                    val label by box
+                    val lo = min(sum.x, 10)
+                    return "$label:$lo".shout()
+                }
+                """);
+
+        K2WorkspaceSpec spec = new K2WorkspaceSpec(
+                jdkHome(),
+                List.of(new K2ModuleSpec("app", List.of(srcRoot), List.of(stdlibJar()), List.of())),
+                List.of()
+        );
+
+        try (K2AnalysisFacade facade = K2AnalysisFacade.create(spec)) {
+            K2OrganizeImportsResult result = facade.organizeImports(consumer, null).orElseThrow();
+            List<String> kept = result.keptImports();
+            assertEquals(
+                    List.of(
+                            "import demo.ops.Box",
+                            "import demo.ops.Vec as V",
+                            "import demo.ops.getValue",
+                            "import demo.ops.plus",
+                            "import demo.ops.shout",
+                            "import kotlin.math.min"
+                    ),
+                    kept,
+                    "Expected K2 Organize Imports to preserve operators/extensions/delegates/used-alias and drop unused imports"
+            );
+        }
+    }
+
+    @Test
+    void unsavedJavaOverridesAreImmediatelyVisibleToKotlinAnalysis(@TempDir Path tempDir) throws Exception {
+        Path javaRoot = tempDir.resolve("src/main/java");
+        Path ktRoot = tempDir.resolve("src/main/kotlin");
+        Files.createDirectories(javaRoot.resolve("demo"));
+        Files.createDirectories(ktRoot.resolve("demo"));
+
+        // Disk version of JavaUtil only has oldMethod()
+        Path javaUtil = javaRoot.resolve("demo/JavaUtil.java");
+        Files.writeString(javaUtil, """
+                package demo;
+                public final class JavaUtil {
+                    public static String oldMethod() { return "old"; }
+                }
+                """);
+
+        // Brand-new unsaved Java class (does not exist on disk yet)
+        Path unsavedNewJava = javaRoot.resolve("demo/BrandNewJava.java");
+        String brandNewJavaContent = """
+                package demo;
+                public final class BrandNewJava {
+                    public static int magicNumber() { return 42; }
+                }
+                """;
+
+        // Unsaved modified JavaUtil adds liveMethod(String)
+        String unsavedJavaUtilContent = """
+                package demo;
+                public final class JavaUtil {
+                    public static String oldMethod() { return "old"; }
+                    public static String liveMethod(String name) { return "live:" + name; }
+                }
+                """;
+
+        Path ktCaller = ktRoot.resolve("demo/Caller.kt");
+        String ktSrc = """
+                package demo
+
+                fun callUnsavedJava(): String {
+                    val a = JavaUtil.liveMethod("ok")
+                    val b = BrandNewJava.magicNumber()
+                    return "$a:$b"
+                }
+                """;
+        Files.writeString(ktCaller, ktSrc);
+
+        K2WorkspaceSpec spec = new K2WorkspaceSpec(
+                jdkHome(),
+                List.of(new K2ModuleSpec("app", List.of(javaRoot, ktRoot), List.of(stdlibJar()), List.of())),
+                List.of(),
+                Map.of(
+                        javaUtil, unsavedJavaUtilContent,
+                        unsavedNewJava, brandNewJavaContent
+                )
+        );
+
+        try (K2AnalysisFacade facade = K2AnalysisFacade.create(spec)) {
+            List<K2Diagnostic> errors = facade.collectDiagnostics(ktCaller).stream()
+                    .filter(d -> "ERROR".equals(d.severity()))
+                    .toList();
+            assertEquals(List.of(), errors, "Expected 0 errors when calling unsaved Java methods, got: " + errors);
+
+            int liveOffset = ktSrc.indexOf("liveMethod(") + 2;
+            K2DefinitionResult def = facade.resolveDefinitionAt(ktCaller, null, liveOffset).orElseThrow();
+            assertFalse(def.symbols().isEmpty());
+            assertTrue(def.symbols().get(0).javaSource());
+            assertEquals(javaUtil.toAbsolutePath().normalize(), def.symbols().get(0).targetFile());
+
+            int dotOffset = ktSrc.indexOf("JavaUtil.liveMethod") + "JavaUtil.".length();
+            String dotUnsaved = ktSrc.replace("JavaUtil.liveMethod(\"ok\")", "JavaUtil.");
+            List<K2ScopeCandidate> members = facade.collectMemberCandidates(ktCaller, dotUnsaved, dotOffset, "live");
+            assertTrue(members.stream().anyMatch(c -> "liveMethod".equals(c.name())),
+                    "Expected unsaved Java method 'liveMethod' in K2 member completion, got: " + members);
         }
     }
 }

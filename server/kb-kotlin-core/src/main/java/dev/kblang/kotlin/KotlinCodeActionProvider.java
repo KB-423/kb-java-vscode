@@ -2,6 +2,7 @@ package dev.kblang.kotlin;
 
 import dev.kblang.kotlin.k2.K2AbstractMembersResult;
 import dev.kblang.kotlin.k2.K2AnalysisFacade;
+import dev.kblang.kotlin.k2.K2OrganizeImportsResult;
 import org.eclipse.lsp4j.CodeAction;
 import org.eclipse.lsp4j.CodeActionKind;
 import org.eclipse.lsp4j.CodeActionParams;
@@ -157,39 +158,52 @@ public final class KotlinCodeActionProvider {
             String sourceText
     ) {
         try {
-            String fileName = Path.of(normalized).getFileName().toString();
-            KtFile file = K2AnalysisFacade.parseFile(fileName, sourceText);
-            if (file == null || file.getImportDirectives().isEmpty()) {
-                return null;
-            }
-            Set<String> usedNames = new HashSet<>();
-            file.accept(new PsiRecursiveElementWalkingVisitor() {
-                @Override
-                public void visitElement(PsiElement element) {
-                    if (element instanceof KtImportDirective) {
-                        return;
-                    }
-                    if (element instanceof KtNameReferenceExpression ref) {
-                        usedNames.add(ref.getReferencedName());
-                    }
-                    super.visitElement(element);
-                }
-            });
+            int firstOffset;
+            int lastOffset;
+            List<String> keptList;
 
-            TreeSet<String> kept = new TreeSet<>();
-            int firstOffset = Integer.MAX_VALUE;
-            int lastOffset = -1;
-            for (KtImportDirective imp : file.getImportDirectives()) {
-                firstOffset = Math.min(firstOffset, imp.getTextRange().getStartOffset());
-                lastOffset = Math.max(lastOffset, imp.getTextRange().getEndOffset());
-                if (imp.isAllUnder() || imp.getAliasName() != null) {
-                    kept.add(imp.getText().strip());
-                } else if (imp.getImportedFqName() != null) {
-                    String simple = imp.getImportedFqName().shortName().asString();
-                    if (usedNames.contains(simple)) {
+            Optional<K2OrganizeImportsResult> k2Opt = engine.organizeK2Imports(normalized);
+            if (k2Opt.isPresent()) {
+                K2OrganizeImportsResult res = k2Opt.get();
+                firstOffset = res.startOffset();
+                lastOffset = res.endOffset();
+                keptList = res.keptImports();
+            } else {
+                String fileName = Path.of(normalized).getFileName().toString();
+                KtFile file = K2AnalysisFacade.parseFile(fileName, sourceText);
+                if (file == null || file.getImportDirectives().isEmpty()) {
+                    return null;
+                }
+                Set<String> usedNames = new HashSet<>();
+                file.accept(new PsiRecursiveElementWalkingVisitor() {
+                    @Override
+                    public void visitElement(PsiElement element) {
+                        if (element instanceof KtImportDirective) {
+                            return;
+                        }
+                        if (element instanceof KtNameReferenceExpression ref) {
+                            usedNames.add(ref.getReferencedName());
+                        }
+                        super.visitElement(element);
+                    }
+                });
+
+                TreeSet<String> kept = new TreeSet<>();
+                firstOffset = Integer.MAX_VALUE;
+                lastOffset = -1;
+                for (KtImportDirective imp : file.getImportDirectives()) {
+                    firstOffset = Math.min(firstOffset, imp.getTextRange().getStartOffset());
+                    lastOffset = Math.max(lastOffset, imp.getTextRange().getEndOffset());
+                    if (imp.isAllUnder() || imp.getAliasName() != null) {
                         kept.add(imp.getText().strip());
+                    } else if (imp.getImportedFqName() != null) {
+                        String simple = imp.getImportedFqName().shortName().asString();
+                        if (usedNames.contains(simple)) {
+                            kept.add(imp.getText().strip());
+                        }
                     }
                 }
+                keptList = new ArrayList<>(kept);
             }
             if (firstOffset == Integer.MAX_VALUE || lastOffset < firstOffset) {
                 return null;
@@ -203,7 +217,7 @@ public final class KotlinCodeActionProvider {
             int nextCol = eLine + 1 < origLines.length ? 0 : origLines[eLine].length();
 
             StringBuilder sb = new StringBuilder();
-            for (String s : kept) {
+            for (String s : keptList) {
                 sb.append(s).append("\n");
             }
             CodeAction ca = new CodeAction("Organize Imports");

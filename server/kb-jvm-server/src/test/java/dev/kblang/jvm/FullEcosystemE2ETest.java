@@ -162,6 +162,10 @@ class FullEcosystemE2ETest {
         assertTrue(server.getRegistry().isPluginLoaded("kotlin"), "Kotlin plugin must be loaded after opening .kt");
         assertTrue(server.getDocumentStore().getOpenContent(multiStringJava.toUri()).isPresent());
         assertTrue(server.getDocumentStore().getOpenContent(kotlinMathExt.toUri()).isPresent());
+        assertNotNull(server.getRegistry().jarIndex(), "Host SharedJarIndex must be initialized");
+        assertTrue(server.getRegistry().jarIndex().cacheDir().toString().endsWith("jar-index"));
+        assertNotNull(server.getRegistry().decompiler(), "Host SharedDecompiler must be initialized");
+        assertTrue(server.getRegistry().decompiler().cacheDir().toString().endsWith("decompile"));
     }
 
     @Test
@@ -509,6 +513,59 @@ class FullEcosystemE2ETest {
                 "Expected rename edit in MultiStringJava.java, got: " + renameEdit.getChanges().keySet());
         assertTrue(renameEdit.getChanges().keySet().stream().anyMatch(u -> u.endsWith("KotlinMathExt.kt")),
                 "Expected cross-language rename edit in KotlinMathExt.kt, got: " + renameEdit.getChanges().keySet());
+    }
+
+    @Test
+    @Order(9)
+    @DisplayName("Unsaved Java edits in SharedDocumentStore are immediately visible to Kotlin K2 diagnostics, completion, and definition")
+    void unsavedJavaEditsVisibleToKotlinK2Immediately() throws Exception {
+        String origJava = Files.readString(coreUtilJava);
+        String origKt = Files.readString(kotlinMathExt);
+        try {
+            // 1. Add a brand-new method `liveEcho(String)` to CoreUtil.java in memory ONLY (never saved to disk)
+            int lastBrace = origJava.lastIndexOf('}');
+            String updatedJava = origJava.substring(0, lastBrace)
+                    + "    public static String liveEcho(String msg) { return \"echo:\" + msg; }\n}\n";
+            replaceDoc(coreUtilJava, 20, updatedJava);
+
+            // 2. Call CoreUtil.liveEcho(...) from KotlinMathExt.kt in memory
+            publishedDiagnostics.remove(kotlinMathExt.toUri().normalize().toString());
+            String updatedKt = origKt.replace(
+                    "val badge: String = CoreUtil.formatBadge(primaryTitle)",
+                    "val badge: String = CoreUtil.formatBadge(primaryTitle) + CoreUtil.liveEcho(primaryTitle)"
+            );
+            assertNotEquals(origKt, updatedKt, "Replacement in KotlinMathExt.kt must match");
+            replaceDoc(kotlinMathExt, 20, updatedKt);
+
+            // 3. Kotlin K2 diagnostics must see CoreUtil.liveEcho with 0 errors
+            List<Diagnostic> ktErrors = awaitDiagnostics(kotlinMathExt, 8_000, false).stream()
+                    .filter(d -> d.getSeverity() == DiagnosticSeverity.Error)
+                    .toList();
+            assertEquals(List.of(), ktErrors,
+                    "Expected 0 errors when Kotlin calls unsaved Java method CoreUtil.liveEcho, got: " + ktErrors);
+
+            // 4. Kotlin Go-to-Definition on `liveEcho` resolves to CoreUtil.java
+            Position livePos = findPosInLine(updatedKt, "CoreUtil.liveEcho", "liveEcho");
+            List<LocationLink> defs = definitionLinks(kotlinMathExt, livePos);
+            assertEquals(1, defs.size(), "Expected definition link for unsaved Java method CoreUtil.liveEcho");
+            assertTrue(defs.get(0).getTargetUri().endsWith("CoreUtil.java"),
+                    "Expected CoreUtil.java target, got: " + defs.get(0).getTargetUri());
+
+            // 5. Kotlin dot-completion on `CoreUtil.` surfaces `liveEcho`
+            String dotKt = origKt.replace(
+                    "val badge: String = CoreUtil.formatBadge(primaryTitle)",
+                    "val badge: String = CoreUtil."
+            );
+            replaceDoc(kotlinMathExt, 21, dotKt);
+            Position dotPos = findPosInLine(dotKt, "CoreUtil.", "CoreUtil.");
+            List<String> labels = completionLabels(kotlinMathExt,
+                    new Position(dotPos.getLine(), dotPos.getCharacter() + "CoreUtil.".length()));
+            assertTrue(labels.contains("liveEcho"),
+                    "Expected unsaved Java method 'liveEcho' in Kotlin CoreUtil. completion, got: " + labels);
+        } finally {
+            replaceDoc(coreUtilJava, 22, origJava);
+            replaceDoc(kotlinMathExt, 22, origKt);
+        }
     }
 
     // --- Helpers ---

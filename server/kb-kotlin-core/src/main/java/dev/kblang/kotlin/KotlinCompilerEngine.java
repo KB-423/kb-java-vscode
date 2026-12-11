@@ -18,6 +18,7 @@ import dev.kblang.kotlin.k2.K2Diagnostic;
 import dev.kblang.kotlin.k2.K2HoverInfo;
 import dev.kblang.kotlin.k2.K2InlayHint;
 import dev.kblang.kotlin.k2.K2ModuleSpec;
+import dev.kblang.kotlin.k2.K2OrganizeImportsResult;
 import dev.kblang.kotlin.k2.K2ResolvedSymbol;
 import dev.kblang.kotlin.k2.K2ScopeCandidate;
 import dev.kblang.kotlin.k2.K2ScriptSpec;
@@ -120,35 +121,6 @@ public class KotlinCompilerEngine {
             )
     );
 
-    private static final List<String> GRADLE_IMPLICIT_RECEIVERS = List.of(
-            "org.gradle.api.Project",
-            "org.gradle.api.artifacts.dsl.DependencyHandler",
-            "org.gradle.api.artifacts.dsl.RepositoryHandler",
-            "org.gradle.api.tasks.TaskContainer",
-            "org.gradle.plugin.use.PluginDependenciesSpec",
-            "org.gradle.api.initialization.Settings"
-    );
-
-    private static final Map<String, String> GRADLE_DSL_FQNS = Map.ofEntries(
-            Map.entry("plugins", "org.gradle.plugin.use.PluginDependenciesSpec"),
-            Map.entry("repositories", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
-            Map.entry("dependencies", "org.gradle.api.artifacts.dsl.DependencyHandler"),
-            Map.entry("tasks", "org.gradle.api.tasks.TaskContainer"),
-            Map.entry("java", "org.gradle.api.plugins.JavaPluginExtension"),
-            Map.entry("application", "org.gradle.api.plugins.JavaApplication"),
-            Map.entry("mavenCentral", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
-            Map.entry("google", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
-            Map.entry("gradlePluginPortal", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
-            Map.entry("mavenLocal", "org.gradle.api.artifacts.dsl.RepositoryHandler"),
-            Map.entry("implementation", "org.gradle.api.artifacts.dsl.DependencyHandler"),
-            Map.entry("api", "org.gradle.api.artifacts.dsl.DependencyHandler"),
-            Map.entry("compileOnly", "org.gradle.api.artifacts.dsl.DependencyHandler"),
-            Map.entry("runtimeOnly", "org.gradle.api.artifacts.dsl.DependencyHandler"),
-            Map.entry("testImplementation", "org.gradle.api.artifacts.dsl.DependencyHandler"),
-            Map.entry("testRuntimeOnly", "org.gradle.api.artifacts.dsl.DependencyHandler"),
-            Map.entry("annotationProcessor", "org.gradle.api.artifacts.dsl.DependencyHandler")
-    );
-
     private static final Map<String, String> GRADLE_DSL_OWNER_FQNS = Map.ofEntries(
             Map.entry("allprojects", "org.gradle.api.Project"),
             Map.entry("subprojects", "org.gradle.api.Project"),
@@ -213,7 +185,11 @@ public class KotlinCompilerEngine {
     private final Map<String, Optional<PropertyAccessorNames>> propertyAccessorCache =
             new ConcurrentHashMap<>();
 
-    private record K2SessionEntry(K2AnalysisFacade facade, boolean gradleTemplateBacked, int overridesHash) {
+    private record K2SessionEntry(
+            K2AnalysisFacade facade,
+            boolean gradleTemplateBacked,
+            Map<Path, String> unsavedOverrides
+    ) {
     }
 
     private record PropertyAccessorNames(String getter, String setter) {
@@ -221,6 +197,10 @@ public class KotlinCompilerEngine {
 
     public KotlinGlobalIndex getGlobalIndex() {
         return globalIndex;
+    }
+
+    KotlinJarSourceResolver getJarSourceResolver() {
+        return jarSourceResolver;
     }
 
     public void setSharedDocumentStore(SharedDocumentStore sharedDocumentStore) {
@@ -1155,8 +1135,9 @@ public class KotlinCompilerEngine {
                 return Optional.empty();
             }
             K2ResolvedSymbol sym = symOpt.get();
-            if (sym.targetFile() != null && Files.isRegularFile(sym.targetFile())) {
-                String targetText = readCurrentContent(normalizeUri(sym.targetFile().toUri()));
+            if (sym.targetFile() != null) {
+                URI targetUri = normalizeUri(sym.targetFile().toUri());
+                String targetText = readCurrentContent(targetUri);
                 if (targetText != null) {
                     int s = Math.max(0, Math.min(sym.targetOffset(), targetText.length()));
                     int e = Math.max(s, Math.min(sym.targetEndOffset(), targetText.length()));
@@ -1175,6 +1156,21 @@ public class KotlinCompilerEngine {
             System.err.println("[kb-kotlin-server] K2 typeDefinition failed: " + e.getMessage());
         }
         return Optional.empty();
+    }
+
+    Optional<K2OrganizeImportsResult> organizeK2Imports(URI normalizedUri) {
+        if (normalizedUri == null) return Optional.empty();
+        String text = readCurrentContent(normalizedUri);
+        if (text == null) return Optional.empty();
+        K2AnalysisFacade k2 = getOrCreateK2Facade(normalizedUri);
+        if (k2 == null) return Optional.empty();
+        try {
+            Path filePath = Path.of(normalizedUri).toAbsolutePath().normalize();
+            return k2.organizeImports(filePath, unsavedContentIfOpen(normalizedUri, text));
+        } catch (Exception e) {
+            System.err.println("[kb-kotlin-server] K2 organizeImports failed: " + e.getMessage());
+            return Optional.empty();
+        }
     }
 
     Optional<K2AbstractMembersResult> findK2MissingAbstractMembers(URI normalizedUri, Position pos) {
@@ -1341,7 +1337,7 @@ public class KotlinCompilerEngine {
                             List.of(),
                             List.of(new K2ScriptSpec(filePath, cpPaths, scriptDef))
                     );
-                    K2SessionEntry created = new K2SessionEntry(K2AnalysisFacade.create(spec), gradleBacked, 0);
+                    K2SessionEntry created = new K2SessionEntry(K2AnalysisFacade.create(spec), gradleBacked, Map.of());
                     k2Facades.put(key, created);
                     return created;
                 } catch (Exception e) {
@@ -1355,22 +1351,21 @@ public class KotlinCompilerEngine {
             return null;
         }
 
-        // 2. Workspace .kt file (rebuilds only when sibling files have unsaved changes)
+        // 2. Workspace .kt file (rebuilds only when sibling .kt/.java files have unsaved changes)
         WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
         if (ws != null && ws.getWorkspaceId() != null) {
-            Map<Path, String> siblingOverrides = collectUnsavedSiblingOverrides(filePath);
-            int siblingHash = siblingOverrides.hashCode();
+            Map<Path, String> siblingOverrides = collectUnsavedSiblingOverrides(ws, filePath);
             String wsKey = "ws:" + ws.getWorkspaceId();
             K2SessionEntry cached = k2Facades.get(wsKey);
             if (cached != null
-                    && cached.overridesHash() == siblingHash
+                    && cached.unsavedOverrides().equals(siblingOverrides)
                     && cached.facade().getIndexedKotlinFiles().contains(filePath)) {
                 return cached;
             }
             synchronized (k2FacadeLock) {
                 cached = k2Facades.get(wsKey);
                 if (cached != null
-                        && cached.overridesHash() == siblingHash
+                        && cached.unsavedOverrides().equals(siblingOverrides)
                         && cached.facade().getIndexedKotlinFiles().contains(filePath)) {
                     return cached;
                 }
@@ -1381,7 +1376,9 @@ public class KotlinCompilerEngine {
                     if (!spec.modules().isEmpty()) {
                         K2AnalysisFacade facade = K2AnalysisFacade.create(spec);
                         if (facade.getIndexedKotlinFiles().contains(filePath)) {
-                            K2SessionEntry prev = k2Facades.put(wsKey, new K2SessionEntry(facade, false, siblingHash));
+                            K2SessionEntry prev = k2Facades.put(
+                                    wsKey, new K2SessionEntry(facade, false, Map.copyOf(siblingOverrides))
+                            );
                             if (prev != null) {
                                 try {
                                     prev.facade().close();
@@ -1419,7 +1416,7 @@ public class KotlinCompilerEngine {
                         List.of(new K2ModuleSpec("standalone", List.of(filePath), extraStdlib, List.of())),
                         List.of()
                 );
-                K2SessionEntry created = new K2SessionEntry(K2AnalysisFacade.create(spec), false, 0);
+                K2SessionEntry created = new K2SessionEntry(K2AnalysisFacade.create(spec), false, Map.of());
                 k2Facades.put(standaloneKey, created);
                 return created;
             } catch (Exception e) {
@@ -1429,9 +1426,22 @@ public class KotlinCompilerEngine {
         }
     }
 
-    private Map<Path, String> collectUnsavedSiblingOverrides(Path excludePath) {
-        Map<Path, String> dirty = new LinkedHashMap<>();
+    private Map<Path, String> collectUnsavedSiblingOverrides(WorkspaceContext ws, Path excludePath) {
+        Map<URI, String> combined = new LinkedHashMap<>();
+        if (sharedDocumentStore != null) {
+            combined.putAll(sharedDocumentStore.snapshotOpenDocuments());
+        }
         for (Map.Entry<URI, String> entry : openDocuments.entrySet()) {
+            combined.putIfAbsent(entry.getKey(), entry.getValue());
+        }
+        if (combined.isEmpty()) {
+            return Map.of();
+        }
+        Path wsRoot = ws != null && ws.getProjectRoot() != null
+                ? Path.of(ws.getProjectRoot()).toAbsolutePath().normalize()
+                : null;
+        Map<Path, String> dirty = new LinkedHashMap<>();
+        for (Map.Entry<URI, String> entry : combined.entrySet()) {
             URI uri = entry.getKey();
             if (uri == null || !"file".equalsIgnoreCase(uri.getScheme())) continue;
             Path p;
@@ -1443,6 +1453,7 @@ public class KotlinCompilerEngine {
             if (p.equals(excludePath)) continue;
             String name = p.getFileName() != null ? p.getFileName().toString() : "";
             if (!name.endsWith(".kt") && !name.endsWith(".java")) continue;
+            if (wsRoot != null && !p.startsWith(wsRoot) && !belongsToWorkspace(ws, p)) continue;
             String content = entry.getValue();
             String persisted = readPersistedContent(uri);
             if (content != null && !content.equals(persisted)) {
@@ -1450,6 +1461,29 @@ public class KotlinCompilerEngine {
             }
         }
         return dirty;
+    }
+
+    private static boolean belongsToWorkspace(WorkspaceContext ws, Path path) {
+        if (ws == null || ws.getModules() == null) return false;
+        for (ModuleInfo mod : ws.getModules()) {
+            if (isUnderAnyRoot(path, mod.getSourceRoots())
+                    || isUnderAnyRoot(path, mod.getGeneratedSourceRoots())
+                    || isUnderAnyRoot(path, mod.getTestSourceRoots())
+                    || isUnderAnyRoot(path, mod.getTestGeneratedSourceRoots())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isUnderAnyRoot(Path path, List<String> roots) {
+        if (roots == null) return false;
+        for (String r : roots) {
+            if (r != null && !r.isBlank() && path.startsWith(Path.of(r).toAbsolutePath().normalize())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String unsavedContentIfOpen(URI normalized, String currentText) {
@@ -1486,11 +1520,11 @@ public class KotlinCompilerEngine {
             }
 
             K2ResolvedSymbol chosen = def.symbols().stream()
-                    .filter(s -> s.targetFile() != null && Files.isRegularFile(s.targetFile()))
+                    .filter(s -> s.targetFile() != null)
                     .findFirst()
                     .orElse(def.symbols().get(0));
 
-            if (chosen.targetFile() != null && Files.isRegularFile(chosen.targetFile())) {
+            if (chosen.targetFile() != null) {
                 URI targetUri = normalizeUri(chosen.targetFile().toUri());
                 String targetText = readCurrentContent(targetUri);
                 if (targetText != null) {

@@ -61,6 +61,8 @@ import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtElement
 import org.jetbrains.kotlin.psi.KtExpression
 import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtImportDirective
+import org.jetbrains.kotlin.psi.KtImportList
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
 import org.jetbrains.kotlin.psi.KtNamedFunction
@@ -203,11 +205,13 @@ class K2AnalysisFacade private constructor(
                                                 ?.let { addSourceVirtualFile(it) }
                                         }
                                     } else if (Files.isDirectory(normRoot)) {
+                                        val addedPaths = HashSet<Path>()
                                         Files.walk(normRoot).use { stream ->
                                             stream.filter { Files.isRegularFile(it) }.forEach { file ->
                                                 val p = file.toAbsolutePath().normalize()
                                                 val nameStr = p.fileName?.toString() ?: ""
                                                 if (!nameStr.endsWith(".kt") && !nameStr.endsWith(".java")) return@forEach
+                                                addedPaths.add(p)
                                                 val ov = overrides[p]
                                                 if (ov != null) {
                                                     addSourceVirtualFile(createPathBoundVirtualFile(p, ov))
@@ -215,6 +219,15 @@ class K2AnalysisFacade private constructor(
                                                     coreApplicationEnvironment.localFileSystem
                                                         .findFileByNioFile(p)
                                                         ?.let { addSourceVirtualFile(it) }
+                                                }
+                                            }
+                                        }
+                                        // Include brand-new unsaved .kt/.java files under normRoot not yet on disk
+                                        for ((ovPath, ovContent) in overrides) {
+                                            if (ovPath.startsWith(normRoot) && addedPaths.add(ovPath)) {
+                                                val nameStr = ovPath.fileName?.toString() ?: ""
+                                                if (nameStr.endsWith(".kt") || nameStr.endsWith(".java")) {
+                                                    addSourceVirtualFile(createPathBoundVirtualFile(ovPath, ovContent))
                                                 }
                                             }
                                         }
@@ -1119,6 +1132,143 @@ class K2AnalysisFacade private constructor(
                 }
             }
             return subs
+        }
+    }
+
+    /**
+     * Organizes imports using K2 semantic resolution across all {@link KtReference}s (including operators,
+     * infix calls, extension functions/properties, delegates, destructuring, constructors, aliases, and KDoc),
+     * preserving only semantically used imports and sorting them deterministically.
+     */
+    fun organizeImports(filePath: Path, unsavedContent: String?): Optional<K2OrganizeImportsResult> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, Optional.empty()) { ktFile ->
+            val directives = ktFile.importDirectives
+            if (directives.isEmpty()) {
+                return@withAnalyzedFile Optional.empty()
+            }
+
+            val usedFqNames = HashSet<String>()
+            val usedStarOwners = HashSet<String>()
+            val usedSymbolKeys = HashSet<String>()
+            val unresolvedRefNames = HashSet<String>()
+
+            fun recordSymbol(sym: KaSymbol) {
+                val key = symbolMatchKey(sym)
+                if (key.isNotEmpty()) {
+                    usedSymbolKeys.add(key)
+                }
+                when (sym) {
+                    is KaConstructorSymbol -> {
+                        val cid = sym.containingClassId
+                        if (cid != null) {
+                            usedFqNames.add(cid.asFqNameString())
+                            usedStarOwners.add(cid.packageFqName.asString())
+                            cid.outerClassId?.let { usedStarOwners.add(it.asFqNameString()) }
+                        }
+                    }
+                    is KaClassLikeSymbol -> {
+                        val cid = sym.classId
+                        if (cid != null) {
+                            usedFqNames.add(cid.asFqNameString())
+                            usedStarOwners.add(cid.packageFqName.asString())
+                            cid.outerClassId?.let { usedStarOwners.add(it.asFqNameString()) }
+                        }
+                    }
+                    is KaCallableSymbol -> {
+                        val cid = sym.callableId
+                        if (cid != null) {
+                            usedFqNames.add(cid.asSingleFqName().asString())
+                            usedStarOwners.add(cid.packageName.asString())
+                            cid.classId?.let { usedStarOwners.add(it.asFqNameString()) }
+                        }
+                        val fakeOrig = runCatching { sym.fakeOverrideOriginal }.getOrNull()
+                        if (fakeOrig != null && fakeOrig !== sym) {
+                            val origCid = fakeOrig.callableId
+                            if (origCid != null) {
+                                usedFqNames.add(origCid.asSingleFqName().asString())
+                                usedStarOwners.add(origCid.packageName.asString())
+                                origCid.classId?.let { usedStarOwners.add(it.asFqNameString()) }
+                            }
+                        }
+                    }
+                    is KaPackageSymbol -> {
+                        usedFqNames.add(sym.fqName.asString())
+                    }
+                }
+            }
+
+            ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                override fun visitElement(element: PsiElement) {
+                    if (element is KtImportList || element is KtImportDirective) {
+                        return
+                    }
+                    val ktRefs = element.references.filterIsInstance<KtReference>()
+                    if (ktRefs.isNotEmpty()) {
+                        var resolvedAny = false
+                        for (ref in ktRefs) {
+                            val syms = runCatching { ref.resolveToSymbols() }.getOrDefault(emptyList())
+                            if (syms.isNotEmpty()) {
+                                resolvedAny = true
+                                for (sym in syms) {
+                                    recordSymbol(sym)
+                                }
+                            }
+                        }
+                        if (!resolvedAny && element is KtNameReferenceExpression) {
+                            unresolvedRefNames.add(element.getReferencedName())
+                        }
+                    }
+                    super.visitElement(element)
+                }
+            })
+
+            val kept = java.util.TreeSet<String>()
+            var firstOffset = Int.MAX_VALUE
+            var lastOffset = -1
+            for (imp in directives) {
+                val range = imp.textRange
+                firstOffset = minOf(firstOffset, range.startOffset)
+                lastOffset = maxOf(lastOffset, range.endOffset)
+
+                val fqName = imp.importedFqName?.asString() ?: continue
+                if (imp.isAllUnder) {
+                    if (fqName in usedStarOwners || unresolvedRefNames.isNotEmpty()) {
+                        kept.add(imp.text.trim())
+                    }
+                    continue
+                }
+
+                var used = fqName in usedFqNames
+                if (!used) {
+                    val impRef = imp.importedReference
+                    val refTarget = when (impRef) {
+                        is KtDotQualifiedExpression -> impRef.selectorExpression as? KtReferenceExpression
+                        is KtReferenceExpression -> impRef
+                        else -> null
+                    }
+                    val impSymbols = refTarget?.references
+                        ?.filterIsInstance<KtReference>()
+                        ?.flatMap { runCatching { it.resolveToSymbols() }.getOrDefault(emptyList()) }
+                        .orEmpty()
+                    if (impSymbols.isNotEmpty()) {
+                        used = impSymbols.any { symbolMatchKey(it) in usedSymbolKeys }
+                    } else {
+                        val effectiveName = imp.aliasName ?: imp.importedFqName?.shortName()?.asString()
+                        if (effectiveName != null && effectiveName in unresolvedRefNames) {
+                            used = true
+                        }
+                    }
+                }
+                if (used) {
+                    kept.add(imp.text.trim())
+                }
+            }
+
+            if (firstOffset == Int.MAX_VALUE || lastOffset < firstOffset) {
+                return@withAnalyzedFile Optional.empty()
+            }
+            Optional.of(K2OrganizeImportsResult(firstOffset, lastOffset, kept.toList()))
         }
     }
 

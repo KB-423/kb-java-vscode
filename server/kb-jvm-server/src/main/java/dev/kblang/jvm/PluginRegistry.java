@@ -2,9 +2,13 @@ package dev.kblang.jvm;
 
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.plugin.CrossLanguageBridge;
+import dev.kblang.api.plugin.DiskBackedSharedJarIndex;
 import dev.kblang.api.plugin.HostServices;
 import dev.kblang.api.plugin.LanguagePlugin;
 import dev.kblang.api.plugin.SharedDocumentStore;
+import dev.kblang.api.plugin.SharedDecompiler;
+import dev.kblang.api.plugin.SharedJarIndex;
+import dev.kblang.api.plugin.VineflowerSharedDecompiler;
 import dev.kblang.api.plugin.VirtualJavaStub;
 import dev.kblang.api.rpc.RegisterLanguagePluginParams;
 import org.eclipse.lsp4j.DidOpenTextDocumentParams;
@@ -73,6 +77,8 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
     }
 
     private final InMemoryDocumentStore documentStore;
+    private final DiskBackedSharedJarIndex sharedJarIndex;
+    private final VineflowerSharedDecompiler sharedDecompiler;
     private final Map<String, WorkspaceContext> workspaces = new ConcurrentHashMap<>();
     private final Map<String, RegisteredPlugin> plugins = new ConcurrentHashMap<>();
     private final Map<String, ExecutorService> executors = new ConcurrentHashMap<>();
@@ -81,7 +87,21 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
     private volatile InitializeParams lastInitializeParams;
 
     public PluginRegistry(InMemoryDocumentStore documentStore) {
+        this(documentStore, DiskBackedSharedJarIndex.defaultInstance(), VineflowerSharedDecompiler.defaultInstance());
+    }
+
+    public PluginRegistry(InMemoryDocumentStore documentStore, DiskBackedSharedJarIndex sharedJarIndex) {
+        this(documentStore, sharedJarIndex, VineflowerSharedDecompiler.defaultInstance());
+    }
+
+    public PluginRegistry(
+            InMemoryDocumentStore documentStore,
+            DiskBackedSharedJarIndex sharedJarIndex,
+            VineflowerSharedDecompiler sharedDecompiler
+    ) {
         this.documentStore = documentStore;
+        this.sharedJarIndex = sharedJarIndex != null ? sharedJarIndex : DiskBackedSharedJarIndex.defaultInstance();
+        this.sharedDecompiler = sharedDecompiler != null ? sharedDecompiler : VineflowerSharedDecompiler.defaultInstance();
     }
 
     public void setClient(LanguageClient client) {
@@ -410,6 +430,16 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
     @Override
     public SharedDocumentStore documents() {
         return documentStore;
+    }
+
+    @Override
+    public SharedJarIndex jarIndex() {
+        return sharedJarIndex;
+    }
+
+    @Override
+    public SharedDecompiler decompiler() {
+        return sharedDecompiler;
     }
 
     @Override

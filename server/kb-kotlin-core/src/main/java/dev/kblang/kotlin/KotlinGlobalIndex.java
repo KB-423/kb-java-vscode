@@ -2,20 +2,15 @@ package dev.kblang.kotlin;
 
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.plugin.DiskBackedSharedJarIndex;
+import dev.kblang.api.plugin.SharedJarIndex;
 
-import java.io.BufferedInputStream;
-import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.net.URI;
-import java.nio.file.FileSystem;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -23,8 +18,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.jar.JarEntry;
-import java.util.jar.JarFile;
 import java.util.stream.Stream;
 
 /**
@@ -48,19 +41,28 @@ public class KotlinGlobalIndex {
     ) {
     }
 
-    private static final Set<String> EXCLUDED_PREFIXES = Set.of(
-            "sun/", "com/sun/", "jdk/internal/", "META-INF/", "module-info", "package-info"
-    );
-
     private final Map<String, ClassEntry> workspaceClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jarClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jdkClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> workspaceTopLevelSymbols = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> stdlibTopLevelSymbols = new ConcurrentHashMap<>();
+    private volatile SharedJarIndex sharedJarIndex = DiskBackedSharedJarIndex.defaultInstance();
     private volatile boolean jdkIndexed = false;
 
     public KotlinGlobalIndex() {
         seedStandardTopLevelSymbols();
+    }
+
+    public void setSharedJarIndex(SharedJarIndex sharedJarIndex) {
+        if (sharedJarIndex != null && sharedJarIndex != this.sharedJarIndex) {
+            this.sharedJarIndex = sharedJarIndex;
+            this.jdkIndexed = false;
+            this.jdkClasses.clear();
+        }
+    }
+
+    public SharedJarIndex getSharedJarIndex() {
+        return sharedJarIndex;
     }
 
     private void seedStandardTopLevelSymbols() {
@@ -327,98 +329,35 @@ public class KotlinGlobalIndex {
         }
     }
 
-    private static void scanJar(Path jarPath, Map<String, ClassEntry> out) {
-        try (JarFile jar = new JarFile(jarPath.toFile())) {
-            Enumeration<JarEntry> entries = jar.entries();
-            while (entries.hasMoreElements()) {
-                JarEntry entry = entries.nextElement();
-                String name = entry.getName();
-                if (!entry.isDirectory() && name.endsWith(".class") && !name.contains("$")) {
-                    boolean isAnno = false;
-                    try (InputStream is = jar.getInputStream(entry)) {
-                        isAnno = isAnnotationClassBytes(is);
-                    } catch (IOException ignored) {
-                    }
-                    String kbUri = "kb-jar://" + jarPath.toAbsolutePath().normalize() + "!/" + name;
-                    addClassEntry(name, SourceOrigin.DEPENDENCY_JAR, kbUri, isAnno, out);
-                }
-            }
-        } catch (IOException ignored) {
+    private void scanJar(Path jarPath, Map<String, ClassEntry> out) {
+        Path normalized = jarPath.toAbsolutePath().normalize();
+        Map<String, SharedJarIndex.JarSymbolEntry> sharedEntries = this.sharedJarIndex.getJarSymbols(normalized);
+        for (SharedJarIndex.JarSymbolEntry se : sharedEntries.values()) {
+            String kbUri = "kb-jar://" + normalized + "!/" + se.internalPath();
+            out.putIfAbsent(se.fqn(), new ClassEntry(
+                    se.simpleName(),
+                    se.packageName(),
+                    se.fqn(),
+                    SourceOrigin.DEPENDENCY_JAR,
+                    kbUri,
+                    se.isAnnotation()
+            ));
         }
     }
 
     private synchronized void ensureJdkIndexed() {
         if (jdkIndexed) return;
-        try {
-            FileSystem jrtFs = FileSystems.getFileSystem(URI.create("jrt:/"));
-            Path modulesDir = jrtFs.getPath("modules");
-            try (Stream<Path> modStream = Files.list(modulesDir)) {
-                modStream.filter(Files::isDirectory).forEach(modDir -> {
-                    String modName = modDir.getFileName().toString();
-                    if (!modName.startsWith("java.") && !modName.startsWith("jdk.")) return;
-                    try (Stream<Path> files = Files.walk(modDir)) {
-                        files.filter(p -> p.toString().endsWith(".class")).forEach(p -> {
-                            String rel = modDir.relativize(p).toString().replace('\\', '/');
-                            if (!rel.contains("$")) {
-                                boolean isAnno = false;
-                                try (InputStream is = Files.newInputStream(p)) {
-                                    isAnno = isAnnotationClassBytes(is);
-                                } catch (IOException ignored) {
-                                }
-                                addClassEntry(rel, SourceOrigin.JDK,
-                                        "kb-jar://jrt/" + modName + "/" + rel, isAnno, jdkClasses);
-                            }
-                        });
-                    } catch (IOException ignored) {
-                    }
-                });
-            }
-        } catch (Exception ignored) {
+        Map<String, SharedJarIndex.JarSymbolEntry> sharedJdk = this.sharedJarIndex.getJdkSymbols();
+        for (SharedJarIndex.JarSymbolEntry se : sharedJdk.values()) {
+            jdkClasses.putIfAbsent(se.fqn(), new ClassEntry(
+                    se.simpleName(),
+                    se.packageName(),
+                    se.fqn(),
+                    SourceOrigin.JDK,
+                    "kb-jar://jrt/" + se.jdkModule() + "/" + se.internalPath(),
+                    se.isAnnotation()
+            ));
         }
         jdkIndexed = true;
-    }
-
-    private static void addClassEntry(
-            String internalPath,
-            SourceOrigin origin,
-            String locationUri,
-            boolean isAnnotation,
-            Map<String, ClassEntry> out
-    ) {
-        for (String excluded : EXCLUDED_PREFIXES) {
-            if (internalPath.startsWith(excluded)) return;
-        }
-        String withoutExt = internalPath.substring(0, internalPath.length() - 6);
-        int lastSlash = withoutExt.lastIndexOf('/');
-        if (lastSlash <= 0) return;
-        String pkg = withoutExt.substring(0, lastSlash).replace('/', '.');
-        String simple = withoutExt.substring(lastSlash + 1);
-        String fqn = pkg + "." + simple;
-        out.putIfAbsent(fqn, new ClassEntry(simple, pkg, fqn, origin, locationUri, isAnnotation));
-    }
-
-    private static boolean isAnnotationClassBytes(InputStream raw) throws IOException {
-        DataInputStream in = new DataInputStream(new BufferedInputStream(raw, 512));
-        if (in.readInt() != 0xCAFEBABE) return false;
-        in.readUnsignedShort();
-        in.readUnsignedShort();
-        int cpCount = in.readUnsignedShort();
-        for (int i = 1; i < cpCount; i++) {
-            int tag = in.readUnsignedByte();
-            switch (tag) {
-                case 1 -> in.skipBytes(in.readUnsignedShort());
-                case 3, 4, 9, 10, 11, 12, 17, 18 -> in.skipBytes(4);
-                case 5, 6 -> {
-                    in.skipBytes(8);
-                    i++;
-                }
-                case 7, 8, 16, 19, 20 -> in.skipBytes(2);
-                case 15 -> in.skipBytes(3);
-                default -> {
-                    return false;
-                }
-            }
-        }
-        return (in.readUnsignedShort() & 0x2000) != 0;
     }
 }
