@@ -1,6 +1,6 @@
 # KB Lang Platform — LSP 功能规格与完成度追踪文档
 
-本文档定义 `kb-lang-platform`（`kb-java-server`、`kb-kotlin-server`、Maven/Gradle 导入器、VS Code 扩展）的完整预期能力、验收标准与自动化测试覆盖情况。
+本文档定义 `kb-lang-platform`（统一单 JVM 语言服务端 `kb-jvm-server` [内置 Java `kb-semantic-core` + Kotlin `kb-kotlin-core`]、Maven/Gradle 导入器，以及前端 3 个 VS Code 扩展：`kb-java` / `kb-maven` / `kb-gradle`）的完整预期能力、验收标准与自动化测试覆盖情况。
 
 > **状态约定**：
 > - `✅ 已完成`：生产代码与专项自动化测试均已落地

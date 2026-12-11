@@ -10,14 +10,14 @@
 
 - `server/`：Gradle 多模块后端（JDK 8+ 目标项目支持，后端本身基于 Java 21 LTS）
   - `kb-workspace-api`：共享契约（`WorkspaceContext`、`ModuleInfo`、`DependencyInfo`、`BuildAnalyzerRpc`、`WorkspaceSnapshotCache`）
-  - `kb-semantic-core`：`kb-java-server`（LSP4J + `javac` Compiler Tree API + Vineflower JAR 反编译 + 内存级快照索引）
-  - `kb-kotlin-core`：`kb-kotlin-server`（Kotlin / `.gradle.kts` 语义分析、语法高亮、补全与跳转）
+  - `kb-jvm-server`：单 JVM 统一语言后端（静态集成 `kb-semantic-core` 与 `kb-kotlin-core`，Kotlin 引擎按需惰性初始化）
+  - `kb-semantic-core`：Java 语义引擎（LSP4J + `javac` Compiler Tree API + Vineflower JAR 反编译 + DAP 调试）
+  - `kb-kotlin-core`：Kotlin / `.gradle.kts` 语义引擎（语法高亮、补全、跳转与未编译 Java Stub 互通）
   - `kb-plugin-gradle`：`kb-gradle-server`（Gradle Tooling API + JSON-RPC + 严格指纹缓存）
-  - `kb-plugin-maven`：`kb-maven-server`（Maven Resolver / Aether + `maven-model-builder` + `settings.xml` 解析 + 严格指纹缓存）
+  - `kb-plugin-maven` + `kb-maven-worker`：`kb-maven-server`（Maven Resolver / Aether + 隔离工作进程 + `settings.xml` 解析 + 严格指纹缓存）
 - `extensions/`：三个独立 VS Code 扩展
-  - `kb-workspace`：Extension Host 内的粘性 WorkspaceContext 总线，提供统一发布、订阅与晚激活回放
-  - `kb-java`：Java LSP 客户端、`kb-jar://` 虚拟只读源码/反编译文档提供器
-  - `kb-gradle`：Gradle 工具窗口、内置 Kotlin/KTS 语言支持与 `kb-kotlin-server` 客户端
+  - `kb-java`：Java / Kotlin 统一 LSP 插件（内置 `kb-jvm-server`、粘性工作区总线、`kb-jar://`/`kb-kt-jar://` 虚拟文档与 Java DAP 调试）
+  - `kb-gradle`：Gradle 工具窗口、Task 执行器与 Groovy DSL 支持
   - `kb-maven`：Maven 工具窗口与插件托管构建客户端
 
 ---
@@ -73,12 +73,11 @@ npm install
 cd ../server
 ./gradlew packageVsix
 
-# 3. 安装
+# 3. 安装（共 3 个 VSIX 扩展）
 cd ../extensions
-code --install-extension "./kb-workspace/kb-workspace-0.1.0.vsix" --force
-code --install-extension "./kb-java/kb-java-0.1.0.vsix" --force
-code --install-extension "./kb-gradle/kb-gradle-0.1.0.vsix" --force
-code --install-extension "./kb-maven/kb-maven-0.1.0.vsix" --force
+code --install-extension "./kb-java/kb-java-0.2.0.vsix" --force
+code --install-extension "./kb-gradle/kb-gradle-0.2.0.vsix" --force
+code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 ```
 
 打包流程只复制 Gradle `application` 插件生成的运行时 `lib/*.jar`，不创建 Fat JAR。扩展默认使用 VSIX 内置后端；`kb.java.serverPath`、`kb.gradle.serverPath`、`kb.maven.serverPath` 等配置仍可覆盖为外部后端程序。

@@ -11,7 +11,7 @@ data class VsixBackend(
 
 allprojects {
     group = "dev.kblang"
-    version = "0.1.0-SNAPSHOT"
+    version = "0.2.0-SNAPSHOT"
 
     repositories {
         mavenCentral()
@@ -22,9 +22,8 @@ allprojects {
 val extensionsDir = rootProject.layout.projectDirectory.dir("../extensions").asFile
 val isWindowsHost = System.getProperty("os.name").lowercase().contains("windows")
 val vsixBackends = listOf(
-    VsixBackend("kb-semantic-core", "kb-java-server", "kb-java", "copyKbJavaServerRuntime"),
+    VsixBackend("kb-jvm-server", "kb-jvm-server", "kb-java", "copyKbJvmServerRuntime"),
     VsixBackend("kb-plugin-gradle", "kb-gradle-server", "kb-gradle", "copyKbGradleServerRuntime"),
-    VsixBackend("kb-kotlin-core", "kb-kotlin-server", "kb-gradle", "copyKbKotlinServerRuntime"),
     VsixBackend("kb-plugin-maven", "kb-maven-server", "kb-maven", "copyKbMavenServerRuntime"),
     VsixBackend("kb-maven-worker", "maven-worker", "kb-maven", "copyKbMavenWorkerRuntime")
 )

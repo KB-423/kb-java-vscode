@@ -23,6 +23,7 @@ import {
   GradleMainLaunchRequest,
   KbGradleExtensionApi,
 } from './gradleLaunch';
+import { createWorkspaceBus } from './workspaceBus';
 
 interface ResolveJarEntryResult {
   content: string;
@@ -60,9 +61,21 @@ let clientReady = false;
 const pendingWorkspaces = new Map<string, WorkspaceContext>();
 let statusBarItem: vscode.StatusBarItem | undefined;
 
-async function getWorkspaceBus(): Promise<KbWorkspaceBusApi | undefined> {
-  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb-lang.kb-workspace');
-  return extension?.activate();
+function isJavaBackendReady(): boolean {
+  return Boolean(client && clientReady);
+}
+
+async function sendJavaServerRequest<R>(method: string, params?: unknown): Promise<R | undefined> {
+  if (!client || !clientReady) {
+    return undefined;
+  }
+  return client.sendRequest<R>(method, params);
+}
+
+function sendJavaServerNotification(method: string, params?: unknown): void {
+  if (client && clientReady) {
+    void client.sendNotification(method, params);
+  }
 }
 
 function updateStatusBar(): void {
@@ -184,17 +197,17 @@ function createServerOptions(
       });
   }
 
-  const configured = cfg.get<string>('serverPath', 'kb-java-server');
+  const configured = cfg.get<string>('serverPath', 'kb-jvm-server');
   const launch = resolveBackendLaunch(
     context,
-    'kb-java-server',
-    'kb-semantic-core',
-    'dev.kblang.semantic.Main',
+    'kb-jvm-server',
+    'kb-jvm-server',
+    'dev.kblang.jvm.Main',
     KB_JAVA_SERVER_JVM_ARGS,
     configured
   );
   outputChannel.appendLine(
-    `[KB Java] Backend (${launch.origin}${launch.javaHome ? `, JDK=${launch.javaHome}` : ''}): ${formatBackendLaunch(launch)}`
+    `[KB JVM] Backend (${launch.origin}${launch.javaHome ? `, JDK=${launch.javaHome}` : ''}): ${formatBackendLaunch(launch)}`
   );
 
   return {
@@ -385,12 +398,15 @@ async function compileModuleBeforeLaunch(
   // Save dirty buffers first so timestamp-based incremental compilation sees latest edits
   await vscode.workspace.saveAll(false);
 
-  // 1. Fast path: resident in-process incremental javac inside kb-java-server (IDEA JPS style, ~15ms-800ms)
-  if (client && clientReady) {
+  // 1. Fast path: resident in-process incremental javac inside kb-java-server / kb-jvm-server (IDEA JPS style, ~15ms-800ms)
+  if (isJavaBackendReady()) {
     try {
-      const incRes = await client.sendRequest<CompileWorkspaceResult>('kb/compileWorkspace', {
+      const incRes = await sendJavaServerRequest<CompileWorkspaceResult>('kb/compileWorkspace', {
         workspaceId: ws.workspaceId,
       });
+      if (!incRes) {
+        throw new Error('Java backend is not ready');
+      }
       if (incRes.success) {
         outputChannel.appendLine(
           `[KB Java] Incremental build succeeded (${incRes.compiledFiles} class(es), ${incRes.copiedResources} resource(s) in ${incRes.durationMs}ms).`
@@ -494,41 +510,56 @@ function writeClasspathArgFile(classPaths: string[], mainClass: string): string 
   return argFile;
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  const outputChannel = vscode.window.createOutputChannel('KB Java');
+export async function activate(context: vscode.ExtensionContext): Promise<KbWorkspaceBusApi> {
+  const outputChannel = vscode.window.createOutputChannel('KB Java & Kotlin');
   const serverOptions = createServerOptions(context, outputChannel);
-  const workspaceBus = await getWorkspaceBus();
-  if (!workspaceBus) {
-    outputChannel.appendLine(
-      '[KB Java] kb-lang.kb-workspace extension not found; waiting for no workspace contexts.'
-    );
-  }
 
-  const javaWatcher = vscode.workspace.createFileSystemWatcher('**/*.java');
+  const jvmWatcher = vscode.workspace.createFileSystemWatcher('**/*.{java,kt,kts}');
   const clientOptions: LanguageClientOptions = {
     documentSelector: [
       { scheme: 'file', language: 'java' },
+      { scheme: 'file', language: 'kotlin' },
       { scheme: 'kb-jar', language: 'java' },
       { scheme: 'kb-class', language: 'java' },
+      { scheme: 'kb-kt-jar', language: 'kotlin' },
+      { scheme: 'kb-kt-jar', language: 'java' },
     ],
     synchronize: {
-      fileEvents: javaWatcher,
+      fileEvents: jvmWatcher,
     },
     outputChannel,
   };
 
-  client = new LanguageClient('kb-java', 'KB Java Language Server', serverOptions, clientOptions);
+  client = new LanguageClient('kb-jvm-server', 'KB Java & Kotlin Language Server', serverOptions, clientOptions);
 
-  // Virtual document provider for JAR sources, JDK sources, and local/archived bytecode.
+  const workspaceBus = createWorkspaceBus(context, {
+    onWorkspacePublished: (workspace) => {
+      pendingWorkspaces.set(workspace.workspaceId, workspace);
+      updateStatusBar();
+      sendJavaServerNotification('kb/updateWorkspace', workspace);
+    },
+    onWorkspaceCleared: (workspaceId) => {
+      pendingWorkspaces.delete(workspaceId);
+      updateStatusBar();
+      sendJavaServerNotification('kb/removeWorkspace', { workspaceId });
+    },
+    sendJvmRequest: <R>(method: string, params?: unknown) => sendJavaServerRequest<R>(method, params),
+    sendJvmNotification: (method: string, params?: unknown) => sendJavaServerNotification(method, params),
+  });
+
+  // Virtual document provider for JAR sources, JDK sources, Kotlin stdlib/deps, and decompiled bytecode.
   const jarContentProvider: vscode.TextDocumentContentProvider = {
     async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
-      if (!client) {
-        return '// KB Java Language Server is not running.';
+      if (!isJavaBackendReady()) {
+        return '// KB Java & Kotlin Language Server is not running.';
       }
       try {
-        const res = await client.sendRequest<ResolveJarEntryResult>('kb/resolveJarEntry', {
+        const res = await sendJavaServerRequest<ResolveJarEntryResult>('kb/resolveJarEntry', {
           uri: uri.toString(true),
         });
+        if (!res) {
+          return '// KB Java & Kotlin Language Server is not ready.';
+        }
         return res.content;
       } catch (err) {
         return `// Failed to resolve ${uri.toString()}\n// ${String(err)}`;
@@ -540,13 +571,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   updateStatusBar();
   statusBarItem.show();
 
-  const ensureVirtualJavaLanguage = (doc: vscode.TextDocument): void => {
-    if ((doc.uri.scheme === 'kb-jar' || doc.uri.scheme === 'kb-class') && doc.languageId !== 'java') {
-      void vscode.languages.setTextDocumentLanguage(doc, 'java');
+  const ensureVirtualJvmLanguage = (doc: vscode.TextDocument): void => {
+    if (doc.uri.scheme === 'kb-jar' || doc.uri.scheme === 'kb-class') {
+      if (doc.languageId !== 'java') {
+        void vscode.languages.setTextDocumentLanguage(doc, 'java');
+      }
+      return;
+    }
+    if (doc.uri.scheme === 'kb-kt-jar') {
+      const targetLang = doc.uri.path.endsWith('.kt') ? 'kotlin' : 'java';
+      if (doc.languageId !== targetLang) {
+        void vscode.languages.setTextDocumentLanguage(doc, targetLang);
+      }
     }
   };
   for (const doc of vscode.workspace.textDocuments) {
-    ensureVirtualJavaLanguage(doc);
+    ensureVirtualJvmLanguage(doc);
   }
 
   const debugConfigurationProvider: vscode.DebugConfigurationProvider = {
@@ -682,7 +722,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     async createDebugAdapterDescriptor(
       session: vscode.DebugSession
     ): Promise<vscode.DebugAdapterDescriptor | undefined> {
-      if (!client || !clientReady) {
+      if (!isJavaBackendReady()) {
         void vscode.window.showErrorMessage('KB Java Language Server is not ready yet.');
         return undefined;
       }
@@ -694,7 +734,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           new GradleLaunchSessionAdapter(session, gradlePlan, outputChannel)
         );
       }
-      const port = await client.sendRequest<number>('kb/startDebugSession');
+      const port = await sendJavaServerRequest<number>('kb/startDebugSession');
+      if (typeof port !== 'number') {
+        void vscode.window.showErrorMessage('KB Java: failed to start debug adapter.');
+        return undefined;
+      }
       return new vscode.DebugAdapterServer(port, '127.0.0.1');
     },
   };
@@ -702,14 +746,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider('kb-jar', jarContentProvider),
     vscode.workspace.registerTextDocumentContentProvider('kb-class', jarContentProvider),
-    vscode.workspace.onDidOpenTextDocument(ensureVirtualJavaLanguage),
+    vscode.workspace.registerTextDocumentContentProvider('kb-kt-jar', jarContentProvider),
+    vscode.workspace.onDidOpenTextDocument(ensureVirtualJvmLanguage),
     outputChannel,
     statusBarItem,
-    javaWatcher,
+    jvmWatcher,
     vscode.commands.registerCommand('kb.java.recheckWorkspace', () => {
-      if (client && clientReady) {
-        client.sendNotification('kb/recheckWorkspace');
-      }
+      sendJavaServerNotification('kb/recheckWorkspace');
     }),
     vscode.commands.registerCommand('kb.java.openDecompiledClass', async (resource?: vscode.Uri) => {
       const target =
@@ -808,6 +851,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         __fileUri: fileUri,
       });
     }),
+    vscode.commands.registerCommand('kb.kotlin.runMain', (fileUri: string) => {
+      const fsPath = vscode.Uri.parse(fileUri).fsPath;
+      outputChannel.show(true);
+      outputChannel.appendLine(`\n[KB Kotlin] Running ${fsPath}...`);
+      const child = cp.spawn(
+        'bash',
+        ['-lc', `kotlinc "${fsPath}" -include-runtime -d /tmp/kb_kt_run.jar && java -jar /tmp/kb_kt_run.jar`],
+        { cwd: path.dirname(fsPath), env: process.env }
+      );
+      child.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+      child.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+      child.on('error', (err) => outputChannel.appendLine(`\n[KB Kotlin] Failed to start: ${err.message}`));
+      child.on('close', (code, signal) => {
+        outputChannel.appendLine(
+          `\n[KB Kotlin] Finished${code !== null ? ` with code ${code}` : ''}${signal ? ` (signal ${signal})` : ''}`
+        );
+      });
+    }),
     ...JAVA_DEBUG_TYPES.flatMap((debugType) => [
       vscode.debug.registerDebugConfigurationProvider(debugType, debugConfigurationProvider),
       vscode.debug.registerDebugAdapterDescriptorFactory(debugType, debugAdapterDescriptorFactory),
@@ -815,12 +876,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   const pushServerConfiguration = (): void => {
-    if (!client || !clientReady) {
+    if (!isJavaBackendReady()) {
       return;
     }
     const javaCfg = vscode.workspace.getConfiguration('kb.java');
     const fmtCfg = vscode.workspace.getConfiguration('kb.java.format');
-    void client.sendNotification('workspace/didChangeConfiguration', {
+    sendJavaServerNotification('workspace/didChangeConfiguration', {
       settings: {
         kb: {
           java: {
@@ -853,20 +914,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   updateStatusBar();
   pushServerConfiguration();
 
-  if (workspaceBus) {
-    context.subscriptions.push(
-      workspaceBus.subscribeWorkspace(
-        (workspace) => {
-          pendingWorkspaces.set(workspace.workspaceId, workspace);
-          updateStatusBar();
-          if (client && clientReady) {
-            client.sendNotification('kb/updateWorkspace', workspace);
-          }
-        },
-        { sources: ['gradle', 'maven'], replay: true }
-      )
-    );
+  for (const workspace of pendingWorkspaces.values()) {
+    sendJavaServerNotification('kb/updateWorkspace', workspace);
   }
+
+  return workspaceBus;
 }
 
 export async function deactivate(): Promise<void> {

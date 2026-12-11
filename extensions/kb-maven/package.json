@@ -2,7 +2,7 @@
   "name": "kb-maven",
   "displayName": "KB Maven Support",
   "description": "Maven project analyzer client and IDEA-style Maven tool window for kb-java",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "kb-lang",
   "license": "Apache-2.0",
   "engines": {
@@ -15,7 +15,7 @@
     "workspaceContains:**/pom.xml"
   ],
   "extensionDependencies": [
-    "kb-lang.kb-workspace"
+    "kb-lang.kb-java"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -424,7 +424,7 @@
     "vscode:prepublish": "npm run build"
   },
   "dependencies": {
-    "@kb-lang/workspace-protocol": "0.1.0",
+    "@kb-lang/workspace-protocol": "0.2.0",
     "vscode-jsonrpc": "^8.2.0"
   },
   "devDependencies": {

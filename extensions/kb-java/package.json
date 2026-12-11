@@ -1,8 +1,8 @@
 {
   "name": "kb-java",
-  "displayName": "KB Java Language Support",
-  "description": "Lightweight Java LSP client powered by kb-java-server and the sticky KB workspace bus",
-  "version": "0.1.0",
+  "displayName": "KB Java & Kotlin Language Support",
+  "description": "Unified Java & Kotlin/KTS LSP client and debugger powered by single-JVM kb-jvm-server",
+  "version": "0.2.0",
   "publisher": "kb-lang",
   "license": "Apache-2.0",
   "engines": {
@@ -13,15 +13,28 @@
   ],
   "activationEvents": [
     "onLanguage:java",
+    "onLanguage:kotlin",
     "onDebugResolve:java",
     "onDebugResolve:kb-java",
     "onCommand:kb.java.openDecompiledClass"
   ],
-  "extensionDependencies": [
-    "kb-lang.kb-workspace"
-  ],
   "main": "./dist/extension.js",
   "contributes": {
+    "languages": [
+      {
+        "id": "kotlin",
+        "aliases": ["Kotlin", "kotlin", "Gradle Kotlin DSL"],
+        "extensions": [".kt", ".kts", ".gradle.kts"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "kotlin",
+        "scopeName": "source.kotlin",
+        "path": "./syntaxes/kotlin.tmLanguage.json"
+      }
+    ],
     "semanticTokenTypes": [
       {
         "id": "annotation",
@@ -77,8 +90,8 @@
         },
         "kb.java.serverPath": {
           "type": "string",
-          "default": "kb-java-server",
-          "description": "Optional external kb-java-server executable override. The backend bundled inside the extension is used by default."
+          "default": "kb-jvm-server",
+          "description": "Optional external kb-jvm-server executable override. The unified Java & Kotlin backend bundled inside the extension is used by default."
         },
         "kb.java.javaHome": {
           "type": "string",
@@ -326,7 +339,7 @@
     "vscode:prepublish": "npm run build"
   },
   "dependencies": {
-    "@kb-lang/workspace-protocol": "0.1.0",
+    "@kb-lang/workspace-protocol": "0.2.0",
     "vscode-languageclient": "^9.0.1"
   }
 }

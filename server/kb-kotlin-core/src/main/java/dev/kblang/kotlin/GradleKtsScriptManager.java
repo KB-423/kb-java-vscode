@@ -17,17 +17,25 @@ import kotlin.script.experimental.host.ScriptingHostConfiguration;
 import kotlin.script.experimental.jvm.JvmDependency;
 import kotlin.script.experimental.jvm.JvmScriptingHostConfigurationKt;
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
-import org.jetbrains.kotlin.com.intellij.mock.MockProject;
+import com.intellij.mock.MockProject;
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar;
 import org.jetbrains.kotlin.config.CompilerConfiguration;
+import org.jetbrains.kotlin.container.DslKt;
+import org.jetbrains.kotlin.container.StorageComponentContainer;
+import org.jetbrains.kotlin.descriptors.ClassDescriptor;
+import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
+import org.jetbrains.kotlin.descriptors.FunctionDescriptor;
+import org.jetbrains.kotlin.descriptors.ModuleDescriptor;
 import org.jetbrains.kotlin.extensions.CompilerConfigurationExtension;
 import org.jetbrains.kotlin.extensions.StorageComponentContainerContributor;
 import org.jetbrains.kotlin.cli.FrontendConfigurationKeysKt;
+import org.jetbrains.kotlin.name.FqName;
+import org.jetbrains.kotlin.platform.TargetPlatform;
 import org.jetbrains.kotlin.resolve.extensions.ExtraImportsProviderExtension;
 import org.jetbrains.kotlin.resolve.extensions.SyntheticResolveExtension;
+import org.jetbrains.kotlin.resolve.sam.SamWithReceiverResolver;
 import org.jetbrains.kotlin.scripting.compiler.plugin.ScriptingCompilerConfigurationExtension;
 import org.jetbrains.kotlin.scripting.compiler.plugin.definitions.CliScriptDefinitionProvider;
-import org.jetbrains.kotlin.scripting.compiler.plugin.impl.ScriptingSamWithReceiverComponentContributor;
 import org.jetbrains.kotlin.scripting.configuration.ScriptingConfigurationKeys;
 import org.jetbrains.kotlin.scripting.definitions.ScriptConfigurationsProvider;
 import org.jetbrains.kotlin.scripting.definitions.ScriptDefinition;
@@ -330,16 +338,9 @@ final class GradleKtsScriptManager {
                     ExtraImportsProviderExtension.Companion,
                     new ScriptExtraImportsProviderExtension()
             );
-            List<String> samAnnotations = new ArrayList<>();
-            if (scriptDef.getAnnotationsForSamWithReceivers() != null) {
-                samAnnotations.addAll(scriptDef.getAnnotationsForSamWithReceivers());
-            }
-            if (!samAnnotations.contains("org.gradle.api.HasImplicitReceiver")) {
-                samAnnotations.add("org.gradle.api.HasImplicitReceiver");
-            }
             storage.registerExtension(
                     StorageComponentContainerContributor.Companion,
-                    new ScriptingSamWithReceiverComponentContributor(samAnnotations)
+                    createSamWithReceiverContributor(scriptDef)
             );
         }
     }
@@ -350,20 +351,13 @@ final class GradleKtsScriptManager {
         }
         CliScriptDefinitionProvider provider = new CliScriptDefinitionProvider();
         provider.setScriptDefinitions(List.of(scriptDef));
-        List<String> samAnnotations = new ArrayList<>();
-        if (scriptDef.getAnnotationsForSamWithReceivers() != null) {
-            samAnnotations.addAll(scriptDef.getAnnotationsForSamWithReceivers());
-        }
-        if (!samAnnotations.contains("org.gradle.api.HasImplicitReceiver")) {
-            samAnnotations.add("org.gradle.api.HasImplicitReceiver");
-        }
         if (!env.getProject().getExtensionArea().hasExtensionPoint(
                 StorageComponentContainerContributor.Companion.getExtensionPointName().getName())) {
             StorageComponentContainerContributor.Companion.registerExtensionPoint(env.getProject());
         }
         StorageComponentContainerContributor.Companion.registerExtension(
                 env.getProject(),
-                new ScriptingSamWithReceiverComponentContributor(samAnnotations)
+                createSamWithReceiverContributor(scriptDef)
         );
         if (env.getProject() instanceof MockProject mockProject) {
             if (ScriptDefinitionProvider.Companion.getServiceIfCreated(mockProject) == null) {
@@ -422,6 +416,50 @@ final class GradleKtsScriptManager {
             }
         }
         return null;
+    }
+
+    private static StorageComponentContainerContributor createSamWithReceiverContributor(ScriptDefinition scriptDef) {
+        List<FqName> samFqNames = new ArrayList<>();
+        if (scriptDef.getAnnotationsForSamWithReceivers() != null) {
+            for (String ann : scriptDef.getAnnotationsForSamWithReceivers()) {
+                if (ann != null && !ann.isBlank()) {
+                    samFqNames.add(new FqName(ann));
+                }
+            }
+        }
+        FqName gradleImplicit = new FqName("org.gradle.api.HasImplicitReceiver");
+        if (!samFqNames.contains(gradleImplicit)) {
+            samFqNames.add(gradleImplicit);
+        }
+        SamWithReceiverResolver resolver = functionDescriptor -> hasSamWithReceiverAnnotation(functionDescriptor, samFqNames);
+        return new StorageComponentContainerContributor() {
+            @Override
+            public void registerModuleComponents(
+                    StorageComponentContainer container,
+                    TargetPlatform platform,
+                    ModuleDescriptor moduleDescriptor
+            ) {
+                DslKt.useInstance(container, resolver);
+            }
+        };
+    }
+
+    private static boolean hasSamWithReceiverAnnotation(FunctionDescriptor fn, List<FqName> samFqNames) {
+        if (fn == null) return false;
+        DeclarationDescriptor owner = fn.getContainingDeclaration();
+        if (owner instanceof ClassDescriptor cls) {
+            for (FqName fqName : samFqNames) {
+                if (cls.getAnnotations().hasAnnotation(fqName)) {
+                    return true;
+                }
+            }
+        }
+        for (FqName fqName : samFqNames) {
+            if (fn.getAnnotations().hasAnnotation(fqName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String buildCacheKey(

@@ -16,21 +16,15 @@ const isWindows = process.platform === 'win32';
 const backends = [
   {
     extension: 'kb-java',
-    module: 'kb-semantic-core',
-    application: 'kb-java-server',
-    mainClass: 'dev.kblang.semantic.Main',
+    module: 'kb-jvm-server',
+    application: 'kb-jvm-server',
+    mainClass: 'dev.kblang.jvm.Main',
   },
   {
     extension: 'kb-gradle',
     module: 'kb-plugin-gradle',
     application: 'kb-gradle-server',
     mainClass: 'dev.kblang.gradle.Main',
-  },
-  {
-    extension: 'kb-gradle',
-    module: 'kb-kotlin-core',
-    application: 'kb-kotlin-server',
-    mainClass: 'dev.kblang.kotlin.Main',
   },
   {
     extension: 'kb-maven',
@@ -174,7 +168,7 @@ try {
   }
 
   if (!stageOnly) {
-    for (const extensionName of ['kb-workspace', 'kb-java', 'kb-gradle', 'kb-maven']) {
+    for (const extensionName of ['kb-java', 'kb-gradle', 'kb-maven']) {
       packageExtension(extensionName);
     }
   }

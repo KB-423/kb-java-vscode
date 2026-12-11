@@ -21,6 +21,9 @@ import com.sun.source.util.TreeScanner;
 import com.sun.source.util.Trees;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.plugin.CrossLanguageBridge;
+import dev.kblang.api.plugin.HostServices;
+import dev.kblang.api.plugin.VirtualJavaStub;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionItemKind;
 import org.eclipse.lsp4j.DiagnosticSeverity;
@@ -29,6 +32,7 @@ import org.eclipse.lsp4j.FormattingOptions;
 import org.eclipse.lsp4j.Hover;
 import org.eclipse.lsp4j.InsertTextFormat;
 import org.eclipse.lsp4j.Location;
+import org.eclipse.lsp4j.LocationLink;
 import org.eclipse.lsp4j.MarkupContent;
 import org.eclipse.lsp4j.MarkupKind;
 import org.eclipse.lsp4j.ParameterInformation;
@@ -104,6 +108,7 @@ public class JavaCompilerEngine {
     private final Map<URI, CachedCompletionSession> completionSessionCache = new ConcurrentHashMap<>();
     private volatile Path configuredJavaHome;
     private volatile boolean syncInProgress = false;
+    private volatile HostServices hostServices;
 
     private record CachedSnapshot(long revision, String workspaceKey, URI targetUri, AnalysisSession session) {
     }
@@ -127,6 +132,10 @@ public class JavaCompilerEngine {
 
     public WorkspaceIndex getWorkspaceIndex() {
         return workspaceIndex;
+    }
+
+    public void setHostServices(HostServices hostServices) {
+        this.hostServices = hostServices;
     }
 
     public JarSourceResolver getJarSourceResolver() {
@@ -756,6 +765,136 @@ public class JavaCompilerEngine {
         return result;
     }
 
+    /**
+     * Returns definition links with exact {@code originSelectionRange} for the hovered source token
+     * so VS Code updates Ctrl/Cmd+Hover underlines and link anchors cleanly across multiple occurrences
+     * of the same symbol (e.g. multiple {@code String} references in the same file).
+     */
+    public List<LocationLink> goToDefinitionLinks(URI fileUri, Position position) {
+        URI normalizedUri = normalizeUri(fileUri);
+        Range originRange = computeOriginSelectionRange(normalizedUri, position);
+        if (originRange == null || !isSingleLineRange(originRange) || !containsPosition(originRange, position)) {
+            return List.of();
+        }
+        List<Location> locations = goToDefinition(fileUri, position);
+        if (locations.isEmpty()) {
+            return List.of();
+        }
+        List<LocationLink> links = new ArrayList<>(locations.size());
+        for (Location loc : locations) {
+            links.add(new LocationLink(
+                    loc.getUri(),
+                    loc.getRange(),
+                    loc.getRange(),
+                    originRange
+            ));
+        }
+        return links;
+    }
+
+    private Range computeOriginSelectionRange(URI normalizedUri, Position position) {
+        try {
+            WorkspaceContext workspace = isVirtualUri(normalizedUri)
+                    ? null
+                    : workspaceIndex.findWorkspaceForFile(Path.of(normalizedUri)).orElse(null);
+            try (AnalysisSession session = createSession(normalizedUri, workspace)) {
+                if (session == null) {
+                    return null;
+                }
+                CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
+                if (targetUnit == null) {
+                    return null;
+                }
+                long offset = toOffset(targetUnit, position);
+                if (offset < 0) {
+                    return null;
+                }
+                TreePath nodePath = findDeepestNodeAtOffset(targetUnit, session.positions(), offset);
+                if (nodePath == null) {
+                    return null;
+                }
+                return originSelectionRangeForNode(
+                        targetUnit, nodePath, session.positions(), readCurrentContent(normalizedUri), position
+                );
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static Range originSelectionRangeForNode(
+            CompilationUnitTree unit,
+            TreePath nodePath,
+            SourcePositions positions,
+            String sourceText,
+            Position cursorPosition
+    ) {
+        LineMap lm = unit.getLineMap();
+        if (lm == null || nodePath == null || nodePath.getLeaf() == null) {
+            return null;
+        }
+        Tree leaf = nodePath.getLeaf();
+        Range candidate = null;
+        if (leaf instanceof MemberSelectTree mst) {
+            candidate = findMemberIdentifierRange(unit, mst, positions, lm, sourceText, mst.getIdentifier().toString());
+        } else if (leaf instanceof IdentifierTree id) {
+            long start = positions.getStartPosition(unit, id);
+            long end = positions.getEndPosition(unit, id);
+            if (start >= 0) {
+                if (end < start) {
+                    end = start + id.getName().length();
+                }
+                Position s = new Position(
+                        (int) Math.max(0, lm.getLineNumber(start) - 1),
+                        (int) Math.max(0, lm.getColumnNumber(start) - 1)
+                );
+                Position e = new Position(
+                        (int) Math.max(0, lm.getLineNumber(end) - 1),
+                        (int) Math.max(0, lm.getColumnNumber(end) - 1)
+                );
+                candidate = new Range(s, e);
+            }
+        } else if (leaf instanceof ClassTree ct) {
+            String simpleName = ct.getSimpleName().toString();
+            candidate = findDeclNameRangeStrict(unit, ct, positions, lm, sourceText, simpleName);
+        } else if (leaf instanceof MethodTree mt) {
+            String rawName = mt.getName().toString();
+            String effectiveName = "<init>".equals(rawName) ? findEnclosingClassName(nodePath) : rawName;
+            candidate = findDeclNameRangeStrict(unit, mt, positions, lm, sourceText, effectiveName);
+        } else if (leaf instanceof VariableTree vt) {
+            candidate = findDeclNameRangeStrict(unit, vt, positions, lm, sourceText, vt.getName().toString());
+        }
+        if (candidate == null || !isSingleLineRange(candidate)) {
+            return null;
+        }
+        if (cursorPosition != null && !containsPosition(candidate, cursorPosition)) {
+            return null;
+        }
+        return candidate;
+    }
+
+    private static boolean isSingleLineRange(Range r) {
+        return r != null && r.getStart() != null && r.getEnd() != null
+                && r.getStart().getLine() == r.getEnd().getLine()
+                && r.getEnd().getCharacter() > r.getStart().getCharacter();
+    }
+
+    private static boolean containsPosition(Range r, Position p) {
+        if (r == null || p == null || r.getStart() == null || r.getEnd() == null) {
+            return false;
+        }
+        if (p.getLine() < r.getStart().getLine() || p.getLine() > r.getEnd().getLine()) {
+            return false;
+        }
+        if (p.getLine() == r.getStart().getLine() && p.getCharacter() < r.getStart().getCharacter()) {
+            return false;
+        }
+        if (p.getLine() == r.getEnd().getLine() && p.getCharacter() > r.getEnd().getCharacter()) {
+            return false;
+        }
+        return true;
+    }
+
     public List<Location> goToDefinition(URI fileUri, Position position) {
         URI normalizedUri = normalizeUri(fileUri);
         WorkspaceContext workspace = isVirtualUri(normalizedUri)
@@ -787,6 +926,12 @@ public class JavaCompilerEngine {
                 return List.of();
             }
 
+            // Case 0: Symbol is synthesized from an uncompiled Kotlin file via CrossLanguageBridge VirtualJavaStub
+            Optional<Location> kotlinStubLoc = resolveKotlinStubLocation(session, resolvedElement);
+            if (kotlinStubLoc.isPresent()) {
+                return List.of(kotlinStubLoc.get());
+            }
+
             // Case 1: Symbol is defined in a workspace .java source file
             TreePath declPath = session.trees.getPath(resolvedElement);
             if (declPath == null && resolvedElement.getKind() == ElementKind.CONSTRUCTOR
@@ -795,13 +940,25 @@ public class JavaCompilerEngine {
                 declPath = session.trees.getPath(resolvedElement.getEnclosingElement());
             }
             if (declPath != null) {
+                CompilationUnitTree declUnit = declPath.getCompilationUnit();
+                if (declUnit.getSourceFile() instanceof InMemorySourceFileManager.VirtualStubJavaFileObject stubJfo) {
+                    VirtualJavaStub stub = stubJfo.stub();
+                    String symbolName = resolvedElement.getKind() == ElementKind.CONSTRUCTOR
+                            ? resolvedElement.getEnclosingElement().getSimpleName().toString()
+                            : resolvedElement.getSimpleName().toString();
+                    int line = stub.symbolLines() != null
+                            ? stub.symbolLines().getOrDefault(symbolName, 0)
+                            : 0;
+                    Range ktRange = new Range(new Position(line, 0), new Position(line, 0));
+                    return List.of(new Location(stub.originKotlinUri().toString(), ktRange));
+                }
+
                 // If Lombok/APT generated a synthetic getter/setter (e.g. setVar -> var), jump to the field declaration
                 Optional<Location> lombokFieldLoc = resolveLombokGeneratedFieldLocation(session, resolvedElement, declPath);
                 if (lombokFieldLoc.isPresent()) {
                     return List.of(lombokFieldLoc.get());
                 }
 
-                CompilationUnitTree declUnit = declPath.getCompilationUnit();
                 URI declSourceUri = normalizeUri(declUnit.getSourceFile().toUri());
                 // If decl is inside the current virtual document, map its URI back to the kb-jar:// URI
                 URI effectiveDeclUri = isVirtualUri(normalizedUri) && "string".equalsIgnoreCase(declSourceUri.getScheme())
@@ -911,7 +1068,13 @@ public class JavaCompilerEngine {
                 }
             }
 
-            return new Hover(new MarkupContent(MarkupKind.MARKDOWN, md.toString()));
+            Range hoverRange = originSelectionRangeForNode(
+                    targetUnit, nodePath, session.positions(), readCurrentContent(normalizedUri), position
+            );
+            if (hoverRange == null) {
+                return null;
+            }
+            return new Hover(new MarkupContent(MarkupKind.MARKDOWN, md.toString()), hoverRange);
         } catch (Exception e) {
             System.err.println("[kb-java-server] hover failed: " + e.getMessage());
             return null;
@@ -2193,7 +2356,8 @@ public class JavaCompilerEngine {
             }
         }
 
-        JavaFileManager fileManager = new InMemorySourceFileManager(baseFileManager, openDocuments);
+        Map<String, VirtualJavaStub> kotlinStubs = collectKotlinStubsForModule(workspace, targetModule);
+        JavaFileManager fileManager = new InMemorySourceFileManager(baseFileManager, openDocuments, kotlinStubs);
 
         List<JavaFileObject> compilationUnits = new ArrayList<>();
         if (extraSourceFiles == null) {
@@ -2280,8 +2444,32 @@ public class JavaCompilerEngine {
                 parsedUnits,
                 Trees.instance(task),
                 task.getElements(),
-                task.getTypes()
+                task.getTypes(),
+                kotlinStubs
         );
+    }
+
+    private Optional<Location> resolveKotlinStubLocation(AnalysisSession session, Element element) {
+        if (session == null || element == null || session.kotlinStubs == null || session.kotlinStubs.isEmpty()) {
+            return Optional.empty();
+        }
+        TypeElement topLevel = topLevelType(element);
+        if (topLevel == null) {
+            return Optional.empty();
+        }
+        String binaryName = session.elements.getBinaryName(topLevel).toString();
+        VirtualJavaStub stub = session.kotlinStubs.get(binaryName);
+        if (stub == null || stub.originKotlinUri() == null) {
+            return Optional.empty();
+        }
+        String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
+                ? element.getEnclosingElement().getSimpleName().toString()
+                : element.getSimpleName().toString();
+        int line = stub.symbolLines() != null
+                ? stub.symbolLines().getOrDefault(symbolName, 0)
+                : 0;
+        Range ktRange = new Range(new Position(line, 0), new Position(line, 0));
+        return Optional.of(new Location(stub.originKotlinUri().toString(), ktRange));
     }
 
     /**
@@ -2299,6 +2487,17 @@ public class JavaCompilerEngine {
                     StandardLocation.SOURCE_PATH, binaryName, JavaFileObject.Kind.SOURCE);
             if (srcFile == null) {
                 return Optional.empty();
+            }
+            if (srcFile instanceof InMemorySourceFileManager.VirtualStubJavaFileObject stubJfo) {
+                VirtualJavaStub stub = stubJfo.stub();
+                String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
+                        ? element.getEnclosingElement().getSimpleName().toString()
+                        : element.getSimpleName().toString();
+                int line = stub.symbolLines() != null
+                        ? stub.symbolLines().getOrDefault(symbolName, 0)
+                        : 0;
+                Range ktRange = new Range(new Position(line, 0), new Position(line, 0));
+                return Optional.of(new Location(stub.originKotlinUri().toString(), ktRange));
             }
             URI srcUri = normalizeUri(srcFile.toUri());
             String content = readCurrentContent(srcUri);
@@ -2401,21 +2600,68 @@ public class JavaCompilerEngine {
         return new Range(new Position(0, 0), new Position(0, 0));
     }
 
+    private Map<String, VirtualJavaStub> collectKotlinStubsForModule(
+            WorkspaceContext workspace,
+            ModuleInfo targetModule
+    ) {
+        HostServices hs = this.hostServices;
+        if (hs == null || hs.bridge() == null || workspace == null || targetModule == null) {
+            return Map.of();
+        }
+        CrossLanguageBridge bridge = hs.bridge();
+        Map<String, VirtualJavaStub> stubs = new HashMap<>();
+        List<ModuleInfo> modulesToCheck = new ArrayList<>();
+        modulesToCheck.add(targetModule);
+        if (workspace.getModules() != null) {
+            for (ModuleInfo mod : workspace.getModules()) {
+                if (mod != targetModule && mod.getLanguages() != null && mod.getLanguages().contains("kotlin")) {
+                    modulesToCheck.add(mod);
+                }
+            }
+        }
+        for (ModuleInfo mod : modulesToCheck) {
+            if (mod.getLanguages() != null && mod.getLanguages().contains("kotlin")) {
+                for (VirtualJavaStub stub : bridge.getKotlinJavaStubs(workspace.getWorkspaceId(), mod.getName())) {
+                    if (stub != null && stub.fqn() != null) {
+                        stubs.putIfAbsent(stub.fqn(), stub);
+                    }
+                }
+            }
+        }
+        return stubs;
+    }
+
     /**
      * Wraps {@link StandardJavaFileManager} so {@code SOURCE_PATH} reads serve unsaved in-memory editor buffers
-     * from {@link #openDocuments} when present.
+     * from {@link #openDocuments} and synthesized Kotlin {@link VirtualJavaStub}s when present.
      */
     private static final class InMemorySourceFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
         private final Map<URI, String> openDocuments;
+        private final Map<String, VirtualJavaStub> kotlinStubs;
 
         InMemorySourceFileManager(StandardJavaFileManager fileManager, Map<URI, String> openDocuments) {
+            this(fileManager, openDocuments, Map.of());
+        }
+
+        InMemorySourceFileManager(
+                StandardJavaFileManager fileManager,
+                Map<URI, String> openDocuments,
+                Map<String, VirtualJavaStub> kotlinStubs
+        ) {
             super(fileManager);
             this.openDocuments = openDocuments;
+            this.kotlinStubs = kotlinStubs != null ? kotlinStubs : Map.of();
         }
 
         @Override
         public JavaFileObject getJavaFileForInput(Location location, String className, JavaFileObject.Kind kind)
                 throws IOException {
+            if (location == StandardLocation.SOURCE_PATH && kind == JavaFileObject.Kind.SOURCE) {
+                VirtualJavaStub stub = kotlinStubs.get(className);
+                if (stub != null) {
+                    return new VirtualStubJavaFileObject(stub);
+                }
+            }
             JavaFileObject jfo = super.getJavaFileForInput(location, className, kind);
             return wrapIfInMemory(jfo, kind);
         }
@@ -2428,23 +2674,44 @@ public class JavaCompilerEngine {
                 boolean recurse
         ) throws IOException {
             Iterable<JavaFileObject> base = super.list(location, packageName, kinds, recurse);
-            if (!kinds.contains(JavaFileObject.Kind.SOURCE) || openDocuments.isEmpty()) {
+            boolean includeStubs = location == StandardLocation.SOURCE_PATH
+                    && kinds.contains(JavaFileObject.Kind.SOURCE)
+                    && !kotlinStubs.isEmpty();
+            if (!kinds.contains(JavaFileObject.Kind.SOURCE) || (openDocuments.isEmpty() && !includeStubs)) {
                 return base;
             }
             List<JavaFileObject> wrapped = new ArrayList<>();
             for (JavaFileObject jfo : base) {
                 wrapped.add(wrapIfInMemory(jfo, jfo.getKind()));
             }
+            if (includeStubs) {
+                String pkg = packageName == null ? "" : packageName;
+                for (VirtualJavaStub stub : kotlinStubs.values()) {
+                    String stubPkg = stub.packageName() == null ? "" : stub.packageName();
+                    boolean match = recurse
+                            ? (pkg.isEmpty() || stubPkg.equals(pkg) || stubPkg.startsWith(pkg + "."))
+                            : stubPkg.equals(pkg);
+                    if (match) {
+                        wrapped.add(new VirtualStubJavaFileObject(stub));
+                    }
+                }
+            }
             return wrapped;
         }
 
         @Override
         public String inferBinaryName(Location location, JavaFileObject file) {
+            if (file instanceof VirtualStubJavaFileObject stubJfo) {
+                return stubJfo.stub().fqn();
+            }
             return super.inferBinaryName(location, unwrap(file));
         }
 
         @Override
         public boolean isSameFile(javax.tools.FileObject a, javax.tools.FileObject b) {
+            if (a instanceof VirtualStubJavaFileObject || b instanceof VirtualStubJavaFileObject) {
+                return a != null && b != null && a.toUri().equals(b.toUri());
+            }
             javax.tools.FileObject ua = a instanceof JavaFileObject ja ? unwrap(ja) : a;
             javax.tools.FileObject ub = b instanceof JavaFileObject jb ? unwrap(jb) : b;
             return super.isSameFile(ua, ub);
@@ -2464,6 +2731,24 @@ public class JavaCompilerEngine {
 
         private static JavaFileObject unwrap(JavaFileObject jfo) {
             return jfo instanceof InMemoryJavaFileObject mem ? mem.delegate() : jfo;
+        }
+
+        static final class VirtualStubJavaFileObject extends SimpleJavaFileObject {
+            private final VirtualJavaStub stub;
+
+            VirtualStubJavaFileObject(VirtualJavaStub stub) {
+                super(URI.create("string:///" + stub.fqn().replace('.', '/') + Kind.SOURCE.extension), Kind.SOURCE);
+                this.stub = stub;
+            }
+
+            VirtualJavaStub stub() {
+                return stub;
+            }
+
+            @Override
+            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                return stub.javaSource();
+            }
         }
 
         private static final class InMemoryJavaFileObject extends ForwardingJavaFileObject<JavaFileObject> {
@@ -2695,6 +2980,9 @@ public class JavaCompilerEngine {
     }
 
     private static String readDiskContent(URI normalizedUri) {
+        if (normalizedUri == null || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return null;
+        }
         try {
             return Files.readString(Path.of(normalizedUri), StandardCharsets.UTF_8);
         } catch (IOException e) {
@@ -3764,29 +4052,180 @@ public class JavaCompilerEngine {
             String sourceText,
             String name
     ) {
-        if (sourceText != null && name != null && !name.isEmpty()) {
-            long declStart = positions.getStartPosition(unit, node);
-            if (declStart >= 0 && declStart < sourceText.length()) {
-                int from = (int) declStart;
-                int limit = Math.min(sourceText.length(), from + 200);
-                String window = sourceText.substring(from, limit);
-                int idx = 0;
-                while ((idx = window.indexOf(name, idx)) >= 0) {
-                    boolean leftOk = idx == 0 || !Character.isJavaIdentifierPart(window.charAt(idx - 1));
-                    int after = idx + name.length();
-                    boolean rightOk = after >= window.length() || !Character.isJavaIdentifierPart(window.charAt(after));
-                    if (leftOk && rightOk) {
-                        int absStart = from + idx;
-                        Position s = new Position((int) Math.max(0, lm.getLineNumber(absStart) - 1),
-                                (int) Math.max(0, lm.getColumnNumber(absStart) - 1));
-                        Position e = new Position(s.getLine(), s.getCharacter() + name.length());
-                        return new Range(s, e);
-                    }
-                    idx += name.length();
+        Range strict = findDeclNameRangeStrict(unit, node, positions, lm, sourceText, name);
+        if (strict != null) {
+            return strict;
+        }
+        // Safe single-line fallback at declaration start; never return a multi-line class/method body
+        long start = positions.getStartPosition(unit, node);
+        if (start >= 0 && lm != null) {
+            Position s = new Position(
+                    (int) Math.max(0, lm.getLineNumber(start) - 1),
+                    (int) Math.max(0, lm.getColumnNumber(start) - 1)
+            );
+            return new Range(s, s);
+        }
+        return new Range(new Position(0, 0), new Position(0, 0));
+    }
+
+    private static Range findDeclNameRangeStrict(
+            CompilationUnitTree unit,
+            Tree node,
+            SourcePositions positions,
+            LineMap lm,
+            String sourceText,
+            String name
+    ) {
+        if (sourceText == null || name == null || name.isEmpty() || lm == null) {
+            return null;
+        }
+        long declStart = positions.getStartPosition(unit, node);
+        long declEnd = positions.getEndPosition(unit, node);
+        if (declStart < 0 || declStart >= sourceText.length()) {
+            return null;
+        }
+        int from = (int) declStart;
+        int limit = declEnd > declStart ? (int) Math.min(declEnd, sourceText.length()) : sourceText.length();
+
+        // Advance past ModifiersTree (annotations + modifier keywords) and return/variable types
+        if (node instanceof ClassTree ct) {
+            from = advancePastTree(unit, ct.getModifiers(), positions, from, limit);
+            int brace = findHeaderTerminator(sourceText, from, limit, '{');
+            if (brace > from) {
+                limit = brace;
+            }
+        } else if (node instanceof MethodTree mt) {
+            from = advancePastTree(unit, mt.getModifiers(), positions, from, limit);
+            for (var tp : mt.getTypeParameters()) {
+                from = advancePastTree(unit, tp, positions, from, limit);
+            }
+            from = advancePastTree(unit, mt.getReturnType(), positions, from, limit);
+            if (mt.getBody() != null) {
+                long bodyStart = positions.getStartPosition(unit, mt.getBody());
+                if (bodyStart > from && bodyStart < limit) {
+                    limit = (int) bodyStart;
+                }
+            }
+            int paren = findHeaderTerminator(sourceText, from, limit, '(');
+            if (paren > from) {
+                limit = paren;
+            }
+        } else if (node instanceof VariableTree vt) {
+            from = advancePastTree(unit, vt.getModifiers(), positions, from, limit);
+            from = advancePastTree(unit, vt.getType(), positions, from, limit);
+            if (vt.getInitializer() != null) {
+                long initStart = positions.getStartPosition(unit, vt.getInitializer());
+                if (initStart > from && initStart < limit) {
+                    limit = (int) initStart;
                 }
             }
         }
-        return toRange(unit, node, positions, lm);
+
+        if (from >= limit) {
+            return null;
+        }
+
+        int foundOffset = findIdentifierSkippingCommentsAndStrings(sourceText, from, limit, name);
+        if (foundOffset >= 0) {
+            Position s = new Position(
+                    (int) Math.max(0, lm.getLineNumber(foundOffset) - 1),
+                    (int) Math.max(0, lm.getColumnNumber(foundOffset) - 1)
+            );
+            Position e = new Position(s.getLine(), s.getCharacter() + name.length());
+            return new Range(s, e);
+        }
+        return null;
+    }
+
+    private static int advancePastTree(
+            CompilationUnitTree unit,
+            Tree child,
+            SourcePositions positions,
+            int currentFrom,
+            int limit
+    ) {
+        if (child == null) {
+            return currentFrom;
+        }
+        long end = positions.getEndPosition(unit, child);
+        if (end > currentFrom && end <= limit) {
+            return (int) end;
+        }
+        return currentFrom;
+    }
+
+    private static int findHeaderTerminator(String src, int from, int limit, char target) {
+        int i = from;
+        while (i < limit) {
+            char c = src.charAt(i);
+            if (c == '/' && i + 1 < limit && src.charAt(i + 1) == '/') {
+                int nl = src.indexOf('\n', i + 2);
+                i = nl < 0 ? limit : nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < limit && src.charAt(i + 1) == '*') {
+                int close = src.indexOf("*/", i + 2);
+                i = close < 0 ? limit : close + 2;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                i = skipQuotedLiteral(src, i, limit, c);
+                continue;
+            }
+            if (c == target) {
+                return i;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    private static int findIdentifierSkippingCommentsAndStrings(String src, int from, int limit, String name) {
+        int nameLen = name.length();
+        int i = from;
+        while (i + nameLen <= limit) {
+            char c = src.charAt(i);
+            if (c == '/' && i + 1 < limit && src.charAt(i + 1) == '/') {
+                int nl = src.indexOf('\n', i + 2);
+                i = nl < 0 ? limit : nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < limit && src.charAt(i + 1) == '*') {
+                int close = src.indexOf("*/", i + 2);
+                i = close < 0 ? limit : close + 2;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                i = skipQuotedLiteral(src, i, limit, c);
+                continue;
+            }
+            if (c == name.charAt(0) && src.regionMatches(i, name, 0, nameLen)) {
+                boolean leftOk = i == 0 || !Character.isJavaIdentifierPart(src.charAt(i - 1));
+                int after = i + nameLen;
+                boolean rightOk = after >= src.length() || !Character.isJavaIdentifierPart(src.charAt(after));
+                if (leftOk && rightOk) {
+                    return i;
+                }
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    private static int skipQuotedLiteral(String src, int start, int limit, char quote) {
+        int i = start + 1;
+        while (i < limit) {
+            char c = src.charAt(i);
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                return i + 1;
+            }
+            i++;
+        }
+        return limit;
     }
 
     private static String findEnclosingClassName(TreePath path) {
@@ -4057,8 +4496,20 @@ public class JavaCompilerEngine {
             Iterable<? extends CompilationUnitTree> units,
             Trees trees,
             Elements elements,
-            Types types
+            Types types,
+            Map<String, VirtualJavaStub> kotlinStubs
     ) implements AutoCloseable {
+        AnalysisSession(
+                StandardJavaFileManager fileManager,
+                DiagnosticCollector<JavaFileObject> diagnostics,
+                Iterable<? extends CompilationUnitTree> units,
+                Trees trees,
+                Elements elements,
+                Types types
+        ) {
+            this(fileManager, diagnostics, units, trees, elements, types, Map.of());
+        }
+
         SourcePositions positions() {
             return trees.getSourcePositions();
         }

@@ -55,19 +55,71 @@ public class KotlinGlobalIndex {
     private final Map<String, ClassEntry> workspaceClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jarClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jdkClasses = new ConcurrentHashMap<>();
+    private final Map<String, ClassEntry> workspaceTopLevelSymbols = new ConcurrentHashMap<>();
+    private final Map<String, ClassEntry> stdlibTopLevelSymbols = new ConcurrentHashMap<>();
     private volatile boolean jdkIndexed = false;
+
+    public KotlinGlobalIndex() {
+        seedStandardTopLevelSymbols();
+    }
+
+    private void seedStandardTopLevelSymbols() {
+        String[][] stdFns = {
+                {"min", "kotlin.math"}, {"max", "kotlin.math"}, {"abs", "kotlin.math"},
+                {"ceil", "kotlin.math"}, {"floor", "kotlin.math"}, {"round", "kotlin.math"},
+                {"roundToInt", "kotlin.math"}, {"roundToLong", "kotlin.math"},
+                {"sqrt", "kotlin.math"}, {"pow", "kotlin.math"}, {"sin", "kotlin.math"},
+                {"cos", "kotlin.math"}, {"tan", "kotlin.math"}, {"ln", "kotlin.math"},
+                {"log10", "kotlin.math"}, {"exp", "kotlin.math"}, {"sign", "kotlin.math"},
+                {"PI", "kotlin.math"}, {"E", "kotlin.math"},
+                {"min", "java.lang.Math"}, {"max", "java.lang.Math"}, {"abs", "java.lang.Math"}
+        };
+        for (String[] pair : stdFns) {
+            String fqn = pair[1] + "." + pair[0];
+            stdlibTopLevelSymbols.put(fqn, new ClassEntry(
+                    pair[0], pair[1], fqn, SourceOrigin.DEPENDENCY_JAR, "", false
+            ));
+        }
+    }
 
     public void reindexWorkspaceSourcesSync(Collection<WorkspaceContext> workspaces) {
         Map<String, ClassEntry> newWs = new LinkedHashMap<>();
+        Map<String, ClassEntry> newTopLevel = new LinkedHashMap<>();
         for (WorkspaceContext ctx : workspaces) {
             for (ModuleInfo mod : ctx.getModules()) {
                 for (String rootStr : mod.getSourceRoots()) {
-                    scanSourceRoot(Path.of(rootStr), newWs);
+                    scanSourceRoot(Path.of(rootStr), newWs, newTopLevel);
                 }
             }
         }
         workspaceClasses.clear();
         workspaceClasses.putAll(newWs);
+        workspaceTopLevelSymbols.clear();
+        workspaceTopLevelSymbols.putAll(newTopLevel);
+    }
+
+    public List<ClassEntry> findTopLevelExact(String simpleName) {
+        List<ClassEntry> matches = new ArrayList<>();
+        for (ClassEntry e : workspaceTopLevelSymbols.values()) {
+            if (e.simpleName().equals(simpleName)) matches.add(e);
+        }
+        for (ClassEntry e : stdlibTopLevelSymbols.values()) {
+            if (e.simpleName().equals(simpleName)) matches.add(e);
+        }
+        matches.sort(Comparator.comparingInt(e -> score(e, simpleName.toLowerCase(Locale.ROOT), "")));
+        return matches;
+    }
+
+    public List<ClassEntry> searchTopLevelByPrefix(String prefix, String currentPkg, int limit) {
+        String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        List<ClassEntry> matches = new ArrayList<>();
+        collectMatching(workspaceTopLevelSymbols, lower, false, matches);
+        collectMatching(stdlibTopLevelSymbols, lower, false, matches);
+        matches.sort(Comparator
+                .comparingInt((ClassEntry e) -> score(e, lower, currentPkg))
+                .thenComparing(ClassEntry::simpleName)
+                .thenComparing(ClassEntry::fqn));
+        return matches.size() > limit ? matches.subList(0, limit) : matches;
     }
 
     public void reindexAsync(Collection<WorkspaceContext> workspaces) {
@@ -204,7 +256,16 @@ public class KotlinGlobalIndex {
         return s;
     }
 
-    private static void scanSourceRoot(Path root, Map<String, ClassEntry> out) {
+    private static final java.util.regex.Pattern KT_PACKAGE_RE =
+            java.util.regex.Pattern.compile("^\\s*package\\s+([A-Za-z0-9_.]+)", java.util.regex.Pattern.MULTILINE);
+    private static final java.util.regex.Pattern KT_TOP_TYPE_RE =
+            java.util.regex.Pattern.compile("^(?:(?:public|internal|open|abstract|sealed|data|final|enum|annotation|value)\\s+)*(?:class|interface|object|typealias)\\s+([A-Za-z_][A-Za-z0-9_]*)", java.util.regex.Pattern.MULTILINE);
+    private static final java.util.regex.Pattern KT_TOP_FUN_RE =
+            java.util.regex.Pattern.compile("^(?:(?:public|internal|inline|suspend|tailrec|infix|operator|external)\\s+)*fun\\s+(?:<[^>]+>\\s+)?(?:[A-Za-z0-9_.<>?]+\\.)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(", java.util.regex.Pattern.MULTILINE);
+    private static final java.util.regex.Pattern KT_TOP_PROP_RE =
+            java.util.regex.Pattern.compile("^(?:(?:public|internal|const|lateinit)\\s+)*(?:val|var)\\s+(?:<[^>]+>\\s+)?(?:[A-Za-z0-9_.<>?]+\\.)?([A-Za-z_][A-Za-z0-9_]*)\\b", java.util.regex.Pattern.MULTILINE);
+
+    private static void scanSourceRoot(Path root, Map<String, ClassEntry> out, Map<String, ClassEntry> topLevelOut) {
         if (!Files.isDirectory(root)) return;
         try (Stream<Path> stream = Files.walk(root)) {
             stream.filter(Files::isRegularFile)
@@ -217,17 +278,50 @@ public class KotlinGlobalIndex {
                         String relStr = rel.toString().replace('\\', '/');
                         int lastSlash = relStr.lastIndexOf('/');
                         String pkg = lastSlash > 0 ? relStr.substring(0, lastSlash).replace('/', '.') : "";
-                        String fqn = pkg.isEmpty() ? simple : pkg + "." + simple;
+                        String uri = file.toUri().toString();
                         boolean isAnno = false;
+                        String content = null;
                         try {
-                            String content = Files.readString(file);
+                            content = Files.readString(file);
+                            java.util.regex.Matcher pm = KT_PACKAGE_RE.matcher(content);
+                            if (pm.find()) {
+                                pkg = pm.group(1);
+                            }
                             isAnno = content.contains("annotation class " + simple)
                                     || content.contains("@interface " + simple);
                         } catch (IOException ignored) {
                         }
+                        String fqn = pkg.isEmpty() ? simple : pkg + "." + simple;
                         out.putIfAbsent(fqn, new ClassEntry(
-                                simple, pkg, fqn, SourceOrigin.WORKSPACE, file.toUri().toString(), isAnno
+                                simple, pkg, fqn, SourceOrigin.WORKSPACE, uri, isAnno
                         ));
+                        if (content != null && fileName.endsWith(".kt")) {
+                            java.util.regex.Matcher tm = KT_TOP_TYPE_RE.matcher(content);
+                            while (tm.find()) {
+                                String typeName = tm.group(1);
+                                String typeFqn = pkg.isEmpty() ? typeName : pkg + "." + typeName;
+                                boolean typeAnno = content.contains("annotation class " + typeName);
+                                out.putIfAbsent(typeFqn, new ClassEntry(
+                                        typeName, pkg, typeFqn, SourceOrigin.WORKSPACE, uri, typeAnno
+                                ));
+                            }
+                            java.util.regex.Matcher fm = KT_TOP_FUN_RE.matcher(content);
+                            while (fm.find()) {
+                                String fnName = fm.group(1);
+                                String fnFqn = pkg.isEmpty() ? fnName : pkg + "." + fnName;
+                                topLevelOut.putIfAbsent(fnFqn, new ClassEntry(
+                                        fnName, pkg, fnFqn, SourceOrigin.WORKSPACE, uri, false
+                                ));
+                            }
+                            java.util.regex.Matcher prm = KT_TOP_PROP_RE.matcher(content);
+                            while (prm.find()) {
+                                String propName = prm.group(1);
+                                String propFqn = pkg.isEmpty() ? propName : pkg + "." + propName;
+                                topLevelOut.putIfAbsent(propFqn, new ClassEntry(
+                                        propName, pkg, propFqn, SourceOrigin.WORKSPACE, uri, false
+                                ));
+                            }
+                        }
                     });
         } catch (IOException ignored) {
         }

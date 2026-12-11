@@ -1,17 +1,18 @@
 package dev.kblang.kotlin;
 
-import org.jetbrains.kotlin.com.intellij.openapi.Disposable;
-import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer;
-import org.jetbrains.kotlin.com.intellij.openapi.util.TextRange;
-import org.jetbrains.kotlin.com.intellij.psi.PsiElement;
-import org.jetbrains.kotlin.com.intellij.psi.PsiErrorElement;
-import org.jetbrains.kotlin.com.intellij.psi.PsiFile;
-import org.jetbrains.kotlin.com.intellij.psi.PsiRecursiveElementWalkingVisitor;
-import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil;
+import com.intellij.openapi.Disposable;
+import com.intellij.openapi.util.Disposer;
+import com.intellij.openapi.util.TextRange;
+import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiErrorElement;
+import com.intellij.psi.PsiFile;
+import com.intellij.psi.PsiRecursiveElementWalkingVisitor;
+import com.intellij.psi.util.PsiTreeUtil;
 import dev.kblang.api.KotlinDslScriptInfo;
 import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.plugin.SharedDocumentStore;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionItemKind;
@@ -42,7 +43,9 @@ import org.eclipse.lsp4j.WorkspaceEdit;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.jetbrains.kotlin.analyzer.AnalysisResult;
 import org.jetbrains.kotlin.cli.common.CLIConfigurationKeys;
+import org.jetbrains.kotlin.cli.common.CLIConfigurationKeysKt;
 import org.jetbrains.kotlin.cli.common.config.ContentRootsKt;
+import org.jetbrains.kotlin.diagnostics.impl.DiagnosticsCollectorImpl;
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector;
 import org.jetbrains.kotlin.cli.FrontendConfigurationKeysKt;
 import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles;
@@ -57,12 +60,17 @@ import org.jetbrains.kotlin.config.JvmTarget;
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar;
 import org.jetbrains.kotlin.descriptors.CallableDescriptor;
 import org.jetbrains.kotlin.descriptors.ClassDescriptor;
+import org.jetbrains.kotlin.descriptors.ClassKind;
 import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
 import org.jetbrains.kotlin.descriptors.FindClassInModuleKt;
 import org.jetbrains.kotlin.descriptors.FunctionDescriptor;
 import org.jetbrains.kotlin.descriptors.ModuleDescriptor;
+import org.jetbrains.kotlin.descriptors.PackageFragmentDescriptor;
+import org.jetbrains.kotlin.descriptors.PackageViewDescriptor;
 import org.jetbrains.kotlin.descriptors.PropertyDescriptor;
 import org.jetbrains.kotlin.descriptors.ValueParameterDescriptor;
+import org.jetbrains.kotlin.descriptors.VariableDescriptor;
+import org.jetbrains.kotlin.diagnostics.rendering.DefaultErrorMessages;
 import org.jetbrains.kotlin.load.kotlin.KotlinJvmBinaryClass;
 import org.jetbrains.kotlin.load.kotlin.KotlinJvmBinarySourceElement;
 import org.jetbrains.kotlin.name.ClassId;
@@ -130,19 +138,23 @@ public class KotlinCompilerEngine {
 
     public static final SemanticTokensLegend SEMANTIC_LEGEND = new SemanticTokensLegend(
             List.of(
-                    SemanticTokenTypes.Namespace,
-                    SemanticTokenTypes.Class,
-                    SemanticTokenTypes.Interface,
-                    SemanticTokenTypes.Enum,
-                    SemanticTokenTypes.Function,
-                    SemanticTokenTypes.Property,
-                    SemanticTokenTypes.Variable,
-                    SemanticTokenTypes.Parameter,
-                    SemanticTokenTypes.Decorator
+                    SemanticTokenTypes.Namespace,     // 0
+                    SemanticTokenTypes.Class,         // 1
+                    SemanticTokenTypes.Interface,     // 2
+                    SemanticTokenTypes.Enum,          // 3
+                    SemanticTokenTypes.TypeParameter, // 4
+                    SemanticTokenTypes.Method,        // 5
+                    SemanticTokenTypes.Property,      // 6
+                    SemanticTokenTypes.Variable,      // 7
+                    SemanticTokenTypes.Parameter,     // 8
+                    SemanticTokenTypes.EnumMember,    // 9
+                    "annotation"                      // 10
             ),
             List.of(
-                    SemanticTokenModifiers.Declaration,
-                    SemanticTokenModifiers.Readonly
+                    SemanticTokenModifiers.Declaration, // bit 0
+                    SemanticTokenModifiers.Static,      // bit 1
+                    SemanticTokenModifiers.Readonly,    // bit 2
+                    SemanticTokenModifiers.Deprecated   // bit 3
             )
     );
 
@@ -226,6 +238,7 @@ public class KotlinCompilerEngine {
 
     private final Map<String, WorkspaceContext> workspaces = new ConcurrentHashMap<>();
     private final Map<URI, String> openDocuments = new ConcurrentHashMap<>();
+    private volatile SharedDocumentStore sharedDocumentStore;
     private final KotlinGlobalIndex globalIndex = new KotlinGlobalIndex();
     private final KotlinJarSourceResolver jarSourceResolver = new KotlinJarSourceResolver();
     private final GradleKtsScriptManager gradleKtsScriptManager = new GradleKtsScriptManager();
@@ -250,6 +263,34 @@ public class KotlinCompilerEngine {
 
     public KotlinGlobalIndex getGlobalIndex() {
         return globalIndex;
+    }
+
+    public void setSharedDocumentStore(SharedDocumentStore sharedDocumentStore) {
+        this.sharedDocumentStore = sharedDocumentStore;
+    }
+
+    public void trimMemory() {
+        clearSnapshotCache();
+        clearSemanticClasspathCaches();
+    }
+
+    static List<DeclarationDescriptor> resolveReferenceDescriptorsPublic(
+            BindingContext bc,
+            KtReferenceExpression ref
+    ) {
+        if (bc == null || ref == null) {
+            return List.of();
+        }
+        DeclarationDescriptor single = bc.get(BindingContext.REFERENCE_TARGET, ref);
+        if (single != null) {
+            return List.of(single);
+        }
+        Collection<? extends DeclarationDescriptor> ambiguous =
+                bc.get(BindingContext.AMBIGUOUS_REFERENCE_TARGET, ref);
+        if (ambiguous != null && !ambiguous.isEmpty()) {
+            return new ArrayList<>(ambiguous);
+        }
+        return List.of();
     }
 
     public String getDocumentContent(URI normalizedUri) {
@@ -452,7 +493,13 @@ public class KotlinCompilerEngine {
                     Range r = ranges.isEmpty()
                             ? new Range(new Position(0, 0), new Position(0, 1))
                             : offsetRangeToLsp(text, ranges.get(0));
-                    result.add(new Diagnostic(r, diag.getFactory().getName(), sev, "kotlinc"));
+                    String renderedMsg = DefaultErrorMessages.render(diag);
+                    if (renderedMsg == null || renderedMsg.isBlank()) {
+                        renderedMsg = diag.getFactory().getName();
+                    }
+                    Diagnostic lspDiag = new Diagnostic(r, renderedMsg, sev, "kotlinc");
+                    lspDiag.setCode(diag.getFactory().getName());
+                    result.add(lspDiag);
                 }
             }
         } catch (Exception e) {
@@ -518,9 +565,10 @@ public class KotlinCompilerEngine {
             KtReferenceExpression ref = PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression.class, false);
             String refName = ref != null ? ref.getText() : (leaf != null ? leaf.getText() : null);
 
-            DeclarationDescriptor descriptor = ref != null
-                    ? session.bindingContext().get(BindingContext.REFERENCE_TARGET, ref)
-                    : null;
+            List<DeclarationDescriptor> descriptors = resolveReferenceDescriptorsPublic(
+                    session.bindingContext(), ref
+            );
+            DeclarationDescriptor descriptor = descriptors.isEmpty() ? null : descriptors.get(0);
 
             if (descriptor == null && refName != null && normalized.toString().endsWith(".gradle.kts")) {
                 descriptor = resolveGradleDslDescriptor(session.moduleDescriptor(), refName);
@@ -535,6 +583,9 @@ public class KotlinCompilerEngine {
                     offsetRangeToLsp(target.getText(), originRange),
                     session.lineOffset()
             );
+            if (!isSingleLineRange(lspOriginRange) || !containsPosition(lspOriginRange, position)) {
+                return Optional.empty();
+            }
 
             // Case 1: Workspace source declaration
             PsiElement declPsi = DescriptorToSourceUtils.descriptorToDeclaration(descriptor);
@@ -581,6 +632,28 @@ public class KotlinCompilerEngine {
             e.printStackTrace(System.err);
             return Optional.empty();
         }
+    }
+
+    private static boolean isSingleLineRange(Range r) {
+        return r != null && r.getStart() != null && r.getEnd() != null
+                && r.getStart().getLine() == r.getEnd().getLine()
+                && r.getEnd().getCharacter() > r.getStart().getCharacter();
+    }
+
+    private static boolean containsPosition(Range r, Position p) {
+        if (r == null || p == null || r.getStart() == null || r.getEnd() == null) {
+            return false;
+        }
+        if (p.getLine() < r.getStart().getLine() || p.getLine() > r.getEnd().getLine()) {
+            return false;
+        }
+        if (p.getLine() == r.getStart().getLine() && p.getCharacter() < r.getStart().getCharacter()) {
+            return false;
+        }
+        if (p.getLine() == r.getEnd().getLine() && p.getCharacter() > r.getEnd().getCharacter()) {
+            return false;
+        }
+        return true;
     }
 
     private static TextRange declarationNameRange(PsiElement declaration) {
@@ -840,25 +913,52 @@ public class KotlinCompilerEngine {
             }
             PsiElement leaf = target.findElementAt(targetOffset);
             KtReferenceExpression ref = PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression.class, false);
-            DeclarationDescriptor descriptor = ref != null
-                    ? session.bindingContext().get(BindingContext.REFERENCE_TARGET, ref)
-                    : null;
+            List<DeclarationDescriptor> descriptors = resolveReferenceDescriptorsPublic(
+                    session.bindingContext(), ref
+            );
 
-            if (descriptor == null && leaf != null && normalized.toString().endsWith(".gradle.kts")) {
-                descriptor = resolveGradleDslDescriptor(session.moduleDescriptor(), leaf.getText());
+            if (descriptors.isEmpty() && leaf != null && normalized.toString().endsWith(".gradle.kts")) {
+                DeclarationDescriptor dsl = resolveGradleDslDescriptor(session.moduleDescriptor(), leaf.getText());
+                if (dsl != null) descriptors = List.of(dsl);
             }
-            if (descriptor == null) {
-                KtNamedDeclaration decl = PsiTreeUtil.getParentOfType(leaf, KtNamedDeclaration.class, false);
-                if (decl != null) {
-                    descriptor = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl);
+            KtNamedDeclaration decl = null;
+            if (descriptors.isEmpty()) {
+                KtNamedDeclaration candidate = PsiTreeUtil.getParentOfType(leaf, KtNamedDeclaration.class, false);
+                if (candidate != null
+                        && candidate.getNameIdentifier() != null
+                        && candidate.getNameIdentifier().getTextRange().containsOffset(targetOffset)) {
+                    decl = candidate;
+                    DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl);
+                    if (d != null) descriptors = List.of(d);
                 }
             }
-            if (descriptor == null) {
+            if (descriptors.isEmpty()) {
                 return null;
             }
 
-            String rendered = DescriptorRenderer.SHORT_NAMES_IN_TYPES.render(descriptor);
-            return new Hover(new MarkupContent(MarkupKind.MARKDOWN, "```kotlin\n" + rendered + "\n```"));
+            TextRange hoverTextRange = ref != null
+                    ? ref.getTextRange()
+                    : (decl != null && decl.getNameIdentifier() != null
+                            ? decl.getNameIdentifier().getTextRange()
+                            : identifierRangeAt(target.getText(), targetOffset));
+            Range hoverRange = shiftRange(
+                    offsetRangeToLsp(target.getText(), hoverTextRange),
+                    session.lineOffset()
+            );
+            if (!isSingleLineRange(hoverRange) || !containsPosition(hoverRange, position)) {
+                return null;
+            }
+
+            StringBuilder rendered = new StringBuilder();
+            int limit = Math.min(descriptors.size(), 6);
+            for (int i = 0; i < limit; i++) {
+                if (i > 0) rendered.append("\n");
+                rendered.append(DescriptorRenderer.SHORT_NAMES_IN_TYPES.render(descriptors.get(i)));
+            }
+            if (descriptors.size() > limit) {
+                rendered.append("\n// ... and ").append(descriptors.size() - limit).append(" more overloads");
+            }
+            return new Hover(new MarkupContent(MarkupKind.MARKDOWN, "```kotlin\n" + rendered + "\n```"), hoverRange);
         } catch (Exception e) {
             return null;
         }
@@ -895,9 +995,9 @@ public class KotlinCompilerEngine {
             return completeAnnotations(annoPrefix, text, currentPkg, existingImports);
         }
 
-        // Context 3: `import ` line
+        // Context 3: `import ` line (qualified package / class / top-level function / static member completion)
         if (before.stripLeading().startsWith("import ")) {
-            return completeGlobalTypes(prefix, text, currentPkg, existingImports, false);
+            return completeImportLine(normalized, before, prefix, lowerPrefix, text, currentPkg, existingImports);
         }
 
         // Context 4: Type position after `:` (e.g. `val x: `, `fun f(a: `, `class Foo : `)
@@ -973,10 +1073,23 @@ public class KotlinCompilerEngine {
             System.err.println("[kb-kotlin-server] complete failed: " + e.getMessage());
         }
 
-        // Global classes with auto-import when typing an identifier prefix
+        // Global classes & top-level functions with auto-import when typing an identifier prefix
         if (!prefix.isEmpty()) {
             for (CompletionItem ci : completeGlobalTypes(prefix, text, currentPkg, existingImports, true)) {
                 if (seen.add("G:" + ci.getDetail())) {
+                    items.add(ci);
+                }
+            }
+            for (KotlinGlobalIndex.ClassEntry e : globalIndex.searchTopLevelByPrefix(prefix, currentPkg, 20)) {
+                if (seen.add("TF:" + e.fqn())) {
+                    CompletionItem ci = new CompletionItem(e.simpleName());
+                    ci.setKind(CompletionItemKind.Function);
+                    ci.setDetail(e.fqn());
+                    ci.setFilterText(e.simpleName());
+                    if (needsImport(e.packageName(), e.fqn(), currentPkg, existingImports)) {
+                        TextEdit edit = createImportEdit(text, e.fqn());
+                        if (edit != null) ci.setAdditionalTextEdits(List.of(edit));
+                    }
                     items.add(ci);
                 }
             }
@@ -1115,26 +1228,47 @@ public class KotlinCompilerEngine {
                 @Override
                 public void visitElement(PsiElement element) {
                     if (element instanceof KtAnnotationEntry ae && ae.getCalleeExpression() != null) {
-                        addTokShifted(tokens, wrappedText, lineOffset, ae.getCalleeExpression().getTextRange(), 8, 0);
+                        addTokShifted(tokens, wrappedText, lineOffset, ae.getCalleeExpression().getTextRange(), 10, 0);
                     } else if (element instanceof KtClassOrObject co && co.getNameIdentifier() != null) {
-                        boolean isIface = co instanceof KtClass kc && kc.isInterface();
-                        addTokShifted(tokens, wrappedText, lineOffset, co.getNameIdentifier().getTextRange(), isIface ? 2 : 1, 1);
+                        int kind = 1;
+                        if (co instanceof KtClass kc) {
+                            if (kc.isInterface()) kind = 2;
+                            else if (kc.isEnum()) kind = 3;
+                        }
+                        addTokShifted(tokens, wrappedText, lineOffset, co.getNameIdentifier().getTextRange(), kind, 1);
                     } else if (element instanceof KtNamedFunction fn && fn.getNameIdentifier() != null) {
-                        addTokShifted(tokens, wrappedText, lineOffset, fn.getNameIdentifier().getTextRange(), 4, 1);
+                        int mods = fn.isTopLevel() ? (1 | 2) : 1;
+                        addTokShifted(tokens, wrappedText, lineOffset, fn.getNameIdentifier().getTextRange(), 5, mods);
                     } else if (element instanceof KtProperty prop && prop.getNameIdentifier() != null) {
-                        addTokShifted(tokens, wrappedText, lineOffset, prop.getNameIdentifier().getTextRange(), 5, prop.isVar() ? 1 : 3);
+                        int mods = 1 | (prop.isVar() ? 0 : 4) | (prop.isTopLevel() ? 2 : 0);
+                        addTokShifted(tokens, wrappedText, lineOffset, prop.getNameIdentifier().getTextRange(), 6, mods);
                     } else if (element instanceof KtParameter param && param.getNameIdentifier() != null) {
-                        addTokShifted(tokens, wrappedText, lineOffset, param.getNameIdentifier().getTextRange(), 7, 1);
+                        addTokShifted(tokens, wrappedText, lineOffset, param.getNameIdentifier().getTextRange(), 8, 1);
                     } else if (element instanceof KtNameReferenceExpression ref) {
-                        DeclarationDescriptor desc = bc.get(BindingContext.REFERENCE_TARGET, ref);
-                        if (desc instanceof ClassDescriptor cd) {
-                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), cd.getKind().name().equals("INTERFACE") ? 2 : 1, 0);
-                        } else if (desc instanceof FunctionDescriptor) {
-                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 4, 0);
+                        List<DeclarationDescriptor> descs = resolveReferenceDescriptorsPublic(bc, ref);
+                        DeclarationDescriptor desc = descs.isEmpty() ? null : descs.get(0);
+                        if (desc instanceof PackageViewDescriptor || desc instanceof PackageFragmentDescriptor) {
+                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 0, 0);
+                        } else if (desc instanceof ClassDescriptor cd) {
+                            int kind = switch (cd.getKind()) {
+                                case INTERFACE -> 2;
+                                case ENUM_CLASS -> 3;
+                                case ENUM_ENTRY -> 9;
+                                case ANNOTATION_CLASS -> 10;
+                                default -> 1;
+                            };
+                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), kind, 0);
+                        } else if (desc instanceof FunctionDescriptor fn) {
+                            int mods = fn.getContainingDeclaration() instanceof PackageFragmentDescriptor ? 2 : 0;
+                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 5, mods);
                         } else if (desc instanceof PropertyDescriptor pd) {
-                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 5, pd.isVar() ? 0 : 2);
+                            int mods = (pd.isVar() ? 0 : 4)
+                                    | (pd.getContainingDeclaration() instanceof PackageFragmentDescriptor ? 2 : 0);
+                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 6, mods);
                         } else if (desc instanceof ValueParameterDescriptor) {
-                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 7, 0);
+                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 8, 0);
+                        } else if (desc instanceof VariableDescriptor vd) {
+                            addTokShifted(tokens, wrappedText, lineOffset, ref.getTextRange(), 7, vd.isVar() ? 0 : 4);
                         }
                     }
                     super.visitElement(element);
@@ -1204,20 +1338,24 @@ public class KotlinCompilerEngine {
             }
             PsiElement leaf = target.findElementAt(targetOffset);
             KtReferenceExpression ref = PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression.class, false);
-            DeclarationDescriptor targetDesc = ref != null
-                    ? session.bindingContext().get(BindingContext.REFERENCE_TARGET, ref)
-                    : null;
-            if (targetDesc == null) {
+            List<DeclarationDescriptor> targetDescs = resolveReferenceDescriptorsPublic(
+                    session.bindingContext(), ref
+            );
+            if (targetDescs.isEmpty()) {
                 KtNamedDeclaration decl = PsiTreeUtil.getParentOfType(leaf, KtNamedDeclaration.class, false);
                 if (decl != null) {
-                    targetDesc = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl);
+                    DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl);
+                    if (d != null) targetDescs = List.of(d);
                 }
             }
-            if (targetDesc == null) {
+            if (targetDescs.isEmpty()) {
                 return List.of();
             }
 
-            DeclarationDescriptor finalTarget = targetDesc.getOriginal();
+            Set<DeclarationDescriptor> finalTargets = new LinkedHashSet<>();
+            for (DeclarationDescriptor td : targetDescs) {
+                finalTargets.add(td.getOriginal());
+            }
             List<Location> locs = new ArrayList<>();
             for (KtFile file : session.ktFiles()) {
                 String fText = file.getText();
@@ -1226,13 +1364,15 @@ public class KotlinCompilerEngine {
                     @Override
                     public void visitElement(PsiElement element) {
                         if (element instanceof KtReferenceExpression r) {
-                            DeclarationDescriptor d = session.bindingContext().get(BindingContext.REFERENCE_TARGET, r);
-                            if (d != null && d.getOriginal().equals(finalTarget)) {
-                                locs.add(new Location(fUri, offsetRangeToLsp(fText, r.getTextRange())));
+                            for (DeclarationDescriptor d : resolveReferenceDescriptorsPublic(session.bindingContext(), r)) {
+                                if (finalTargets.contains(d.getOriginal())) {
+                                    locs.add(new Location(fUri, offsetRangeToLsp(fText, r.getTextRange())));
+                                    break;
+                                }
                             }
                         } else if (includeDeclaration && element instanceof KtNamedDeclaration nd && nd.getNameIdentifier() != null) {
                             DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, nd);
-                            if (d != null && d.getOriginal().equals(finalTarget)) {
+                            if (d != null && finalTargets.contains(d.getOriginal())) {
                                 locs.add(new Location(fUri, offsetRangeToLsp(fText, nd.getNameIdentifier().getTextRange())));
                             }
                         }
@@ -1257,8 +1397,9 @@ public class KotlinCompilerEngine {
             PsiElement leaf = target.findElementAt(offset);
             KtNamedDeclaration decl = PsiTreeUtil.getParentOfType(leaf, KtNamedDeclaration.class, false);
             KtReferenceExpression ref = PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression.class, false);
-            DeclarationDescriptor targetDesc = ref != null
-                    ? session.bindingContext().get(BindingContext.REFERENCE_TARGET, ref)
+            List<DeclarationDescriptor> refDescs = resolveReferenceDescriptorsPublic(session.bindingContext(), ref);
+            DeclarationDescriptor targetDesc = !refDescs.isEmpty()
+                    ? refDescs.get(0)
                     : (decl != null ? session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl) : null);
             if (targetDesc instanceof ClassDescriptor targetClass) {
                 List<Location> locs = new ArrayList<>();
@@ -1491,11 +1632,15 @@ public class KotlinCompilerEngine {
         List<Path> sourceFiles = isGradleKts
                 ? List.of(Path.of(targetUri).toAbsolutePath().normalize())
                 : collectSourceFiles(ws, targetUri);
+        List<File> javaSourceRoots = isGradleKts
+                ? List.of()
+                : collectJavaSourceRoots(ws, targetUri);
 
         KotlinCoreEnvironment env = createEnvironment(
                 disposable,
                 classpath,
                 sourceFiles.stream().map(Path::toString).toList(),
+                javaSourceRoots,
                 ws != null ? ws.getTargetJavaVersion() : null,
                 scriptDef
         );
@@ -1557,9 +1702,20 @@ public class KotlinCompilerEngine {
             String targetJavaVersion,
             ScriptDefinition scriptDef
     ) {
+        return createEnvironment(disposable, classpath, sourceRoots, List.of(), targetJavaVersion, scriptDef);
+    }
+
+    private static KotlinCoreEnvironment createEnvironment(
+            Disposable disposable,
+            List<File> classpath,
+            List<String> sourceRoots,
+            List<File> javaSourceRoots,
+            String targetJavaVersion,
+            ScriptDefinition scriptDef
+    ) {
         CompilerConfiguration config = new CompilerConfiguration();
         config.put(CommonConfigurationKeys.MESSAGE_COLLECTOR_KEY, MessageCollector.Companion.getNONE());
-        config.put(CLIConfigurationKeys.MESSAGE_COLLECTOR_KEY, MessageCollector.Companion.getNONE());
+        CLIConfigurationKeysKt.setDiagnosticsCollector(config, new DiagnosticsCollectorImpl());
         FrontendConfigurationKeysKt.setExtensionsStorage(
                 config, new CompilerPluginRegistrar.ExtensionStorage()
         );
@@ -1577,6 +1733,9 @@ public class KotlinCompilerEngine {
         }
         if (!sourceRoots.isEmpty()) {
             ContentRootsKt.addKotlinSourceRoots(config, sourceRoots);
+        }
+        if (javaSourceRoots != null && !javaSourceRoots.isEmpty()) {
+            JvmContentRootsKt.addJavaSourceRoots(config, javaSourceRoots);
         }
         GradleKtsScriptManager.configureEnvironment(config, scriptDef);
         KotlinCoreEnvironment env = KotlinCoreEnvironment.createForProduction(
@@ -2042,7 +2201,42 @@ public class KotlinCompilerEngine {
         return byCoordinates.get(dependency.getGroupId() + ":" + dependency.getArtifactId());
     }
 
+    private List<File> collectJavaSourceRoots(WorkspaceContext ws, URI targetUri) {
+        Set<File> roots = new LinkedHashSet<>();
+        if (ws != null) {
+            ModuleInfo module = findModuleForFile(ws, Path.of(targetUri)).orElse(null);
+            if (module != null) {
+                addJavaRootsForModule(module, isTestFile(module, Path.of(targetUri)), roots);
+                for (ModuleInfo dependency : projectDependencies(ws, module)) {
+                    addJavaRootsForModule(dependency, false, roots);
+                }
+            }
+        }
+        return new ArrayList<>(roots);
+    }
+
+    private static void addJavaRootsForModule(ModuleInfo module, boolean test, Set<File> out) {
+        List<String> raw = new ArrayList<>(module.getSourceRoots());
+        raw.addAll(module.getGeneratedSourceRoots());
+        if (test) {
+            raw.addAll(module.getTestSourceRoots());
+            raw.addAll(module.getTestGeneratedSourceRoots());
+        }
+        for (String r : raw) {
+            File f = new File(r);
+            if (f.isDirectory()) {
+                out.add(f);
+            }
+        }
+    }
+
     private String readCurrentContent(URI normalized) {
+        if (sharedDocumentStore != null) {
+            var shared = sharedDocumentStore.getOpenContent(normalized);
+            if (shared.isPresent()) {
+                return shared.get();
+            }
+        }
         String inMem = openDocuments.get(normalized);
         if (inMem != null) {
             return inMem;
@@ -2288,6 +2482,141 @@ public class KotlinCompilerEngine {
             }
         }
         return items;
+    }
+
+    private List<CompletionItem> completeImportLine(
+            URI normalized,
+            String before,
+            String prefix,
+            String lowerPrefix,
+            String sourceText,
+            String currentPkg,
+            Set<String> existingImports
+    ) {
+        String trimmed = before.stripLeading();
+        String afterImport = trimmed.length() > "import ".length()
+                ? trimmed.substring("import ".length()).stripLeading()
+                : "";
+        int lastDot = afterImport.lastIndexOf('.');
+        List<CompletionItem> items = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+
+        if (lastDot > 0) {
+            String qualifier = afterImport.substring(0, lastDot);
+            String memberPrefix = afterImport.substring(lastDot + 1);
+            String lowerMember = memberPrefix.toLowerCase(Locale.ROOT);
+            try (Session session = analyze(normalized)) {
+                ModuleDescriptor module = session.moduleDescriptor();
+                if (module != null) {
+                    FqName qualFq = new FqName(qualifier);
+                    // 1. Subpackages of qualifier
+                    for (FqName subPkg : module.getSubPackagesOf(qualFq, n -> true)) {
+                        String shortName = subPkg.shortName().asString();
+                        if (!shortName.startsWith("<") && matches(shortName, lowerMember) && seen.add("PKG:" + shortName)) {
+                            CompletionItem ci = new CompletionItem(shortName);
+                            ci.setKind(CompletionItemKind.Module);
+                            ci.setDetail(subPkg.asString());
+                            items.add(ci);
+                        }
+                    }
+                    // 2. Package-level classes, top-level functions (e.g. kotlin.math.min/max), and properties
+                    PackageViewDescriptor pkgView = module.getPackage(qualFq);
+                    if (!pkgView.isEmpty()) {
+                        addImportScopeDescriptors(pkgView.getMemberScope(), qualifier, lowerMember, seen, items);
+                    }
+                    // 3. Class / Object / Companion static & nested members (e.g. java.lang.Math.min)
+                    ClassDescriptor cd = FindClassInModuleKt.findClassAcrossModuleDependencies(
+                            module, ClassId.topLevel(qualFq)
+                    );
+                    if (cd != null) {
+                        addImportScopeDescriptors(cd.getStaticScope(), qualifier, lowerMember, seen, items);
+                        addImportScopeDescriptors(cd.getUnsubstitutedInnerClassesScope(), qualifier, lowerMember, seen, items);
+                        if (cd.getKind() == ClassKind.OBJECT || cd.getKind() == ClassKind.ENUM_CLASS) {
+                            addImportScopeDescriptors(cd.getUnsubstitutedMemberScope(), qualifier, lowerMember, seen, items);
+                        }
+                        ClassDescriptor companion = cd.getCompanionObjectDescriptor();
+                        if (companion != null) {
+                            addImportScopeDescriptors(companion.getUnsubstitutedMemberScope(), qualifier, lowerMember, seen, items);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                System.err.println("[kb-kotlin-server] import completion failed: " + e.getMessage());
+            }
+            // Supplement from global top-level index if needed
+            for (KotlinGlobalIndex.ClassEntry e : globalIndex.searchTopLevelByPrefix(memberPrefix, currentPkg, 40)) {
+                if (qualifier.equals(e.packageName()) && seen.add("SYM:" + e.simpleName())) {
+                    CompletionItem ci = new CompletionItem(e.simpleName());
+                    ci.setKind(CompletionItemKind.Function);
+                    ci.setDetail(e.fqn());
+                    items.add(ci);
+                }
+            }
+            if (!items.isEmpty()) {
+                return items;
+            }
+        }
+
+        // Fallback / unqualified import completion
+        for (CompletionItem ci : completeGlobalTypes(prefix, sourceText, currentPkg, existingImports, false)) {
+            if (seen.add("G:" + ci.getDetail())) {
+                if (ci.getDetail() != null && !ci.getDetail().isEmpty()) {
+                    ci.setInsertText(ci.getDetail());
+                }
+                items.add(ci);
+            }
+        }
+        for (KotlinGlobalIndex.ClassEntry e : globalIndex.searchTopLevelByPrefix(prefix, currentPkg, 20)) {
+            if (seen.add("TF:" + e.fqn())) {
+                CompletionItem ci = new CompletionItem(e.simpleName());
+                ci.setKind(CompletionItemKind.Function);
+                ci.setDetail(e.fqn());
+                ci.setInsertText(e.fqn());
+                items.add(ci);
+            }
+        }
+        return items;
+    }
+
+    private static void addImportScopeDescriptors(
+            MemberScope scope,
+            String qualifier,
+            String lowerPrefix,
+            Set<String> seen,
+            List<CompletionItem> items
+    ) {
+        if (scope == null) return;
+        Collection<DeclarationDescriptor> descriptors = scope.getContributedDescriptors(
+                org.jetbrains.kotlin.resolve.scopes.DescriptorKindFilter.ALL, n -> true
+        );
+        for (DeclarationDescriptor d : descriptors) {
+            String name = d.getName().asString();
+            if (name.startsWith("<") || !matches(name, lowerPrefix)) {
+                continue;
+            }
+            if (d instanceof ClassDescriptor cd) {
+                if (!seen.add("SYM:" + name)) continue;
+                CompletionItem ci = new CompletionItem(name);
+                ci.setKind(cd.getKind() == ClassKind.INTERFACE
+                        ? CompletionItemKind.Interface
+                        : (cd.getKind() == ClassKind.ENUM_CLASS ? CompletionItemKind.Enum
+                        : (cd.getKind() == ClassKind.ENUM_ENTRY ? CompletionItemKind.EnumMember : CompletionItemKind.Class)));
+                ci.setDetail(qualifier + "." + name);
+                items.add(ci);
+            } else if (d instanceof FunctionDescriptor) {
+                if (!seen.add("SYM:" + name)) continue;
+                CompletionItem ci = new CompletionItem(name);
+                ci.setKind(CompletionItemKind.Function);
+                ci.setDetail(qualifier + "." + name);
+                items.add(ci);
+            } else if (d instanceof PropertyDescriptor) {
+                if (!seen.add("SYM:" + name)) continue;
+                CompletionItem ci = new CompletionItem(name);
+                ci.setKind(CompletionItemKind.Property);
+                ci.setDetail(qualifier + "." + name);
+                items.add(ci);
+            }
+        }
     }
 
     private List<CompletionItem> completeGlobalTypes(

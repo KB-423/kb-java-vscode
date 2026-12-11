@@ -116,6 +116,16 @@ export interface WorkspaceSubscribeOptions {
   replay?: boolean;
 }
 
+export interface LanguagePluginRegistration {
+  pluginId: string;
+  pluginDir: string;
+  mainClass?: string;
+  languages: string[];
+  extensions: string[];
+  uriSchemes?: string[];
+  lazy?: boolean;
+}
+
 export interface KbWorkspaceBusApi {
   readonly apiVersion: number;
   publishWorkspace(context: WorkspaceContext): void;
@@ -126,4 +136,9 @@ export interface KbWorkspaceBusApi {
     listener: (context: WorkspaceContext) => void,
     options?: WorkspaceSubscribeOptions
   ): vscode.Disposable;
+  registerLanguagePlugin?(registration: LanguagePluginRegistration): vscode.Disposable;
+  getRegisteredLanguagePlugins?(): LanguagePluginRegistration[];
+  isUnifiedJvmServerEnabled?(): boolean;
+  sendJvmRequest?<R>(method: string, params?: unknown): Promise<R | undefined>;
+  sendJvmNotification?(method: string, params?: unknown): void;
 }

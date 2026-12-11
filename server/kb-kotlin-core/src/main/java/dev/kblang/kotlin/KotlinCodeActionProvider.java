@@ -10,8 +10,8 @@ import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.TextEdit;
 import org.eclipse.lsp4j.WorkspaceEdit;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
-import org.jetbrains.kotlin.com.intellij.psi.PsiElement;
-import org.jetbrains.kotlin.com.intellij.psi.PsiRecursiveElementWalkingVisitor;
+import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiRecursiveElementWalkingVisitor;
 import org.jetbrains.kotlin.descriptors.CallableMemberDescriptor;
 import org.jetbrains.kotlin.descriptors.ClassDescriptor;
 import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
@@ -95,8 +95,13 @@ public final class KotlinCodeActionProvider {
             if (symbol != null && !symbol.isBlank()) {
                 String currentPkg = KotlinCompilerEngine.extractPackageName(sourceText);
                 Set<String> existing = KotlinCompilerEngine.extractExistingImports(sourceText);
+                List<KotlinGlobalIndex.ClassEntry> candidates = new ArrayList<>();
+                candidates.addAll(engine.getGlobalIndex().findExactBySimpleName(symbol));
+                candidates.addAll(engine.getGlobalIndex().findTopLevelExact(symbol));
+                Set<String> seenFqns = new HashSet<>();
                 int count = 0;
-                for (KotlinGlobalIndex.ClassEntry entry : engine.getGlobalIndex().findExactBySimpleName(symbol)) {
+                for (KotlinGlobalIndex.ClassEntry entry : candidates) {
+                    if (!seenFqns.add(entry.fqn())) continue;
                     if (KotlinCompilerEngine.needsImport(entry.packageName(), entry.fqn(), currentPkg, existing)) {
                         TextEdit edit = KotlinCompilerEngine.createImportEdit(sourceText, entry.fqn());
                         if (edit != null) {

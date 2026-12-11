@@ -21,6 +21,7 @@ import org.eclipse.lsp4j.ImplementationParams;
 import org.eclipse.lsp4j.Location;
 import org.eclipse.lsp4j.LocationLink;
 import org.eclipse.lsp4j.Position;
+import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.ReferenceContext;
 import org.eclipse.lsp4j.ReferenceParams;
 import org.eclipse.lsp4j.SymbolInformation;
@@ -253,6 +254,128 @@ class GroupENavigationSpecTest {
         ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
         assertTrue(subs.stream().anyMatch(t -> t.getName().contains("AppService")),
                 "Expected cross-module AppService in GreeterContract subtypes, got: " + subs);
+    }
+
+    @Test
+    @DisplayName("Ctrl+Hover: consecutive String/variable declarations have distinct ranges and annotated class/constructor never underline whole body")
+    void ctrlHoverConsecutiveSymbolsAndAnnotatedClassDeclarationBounds(@TempDir Path tempDir) throws Exception {
+        Path srcDir = Files.createDirectories(tempDir.resolve("src/main/java/demo"));
+        Path file = srcDir.resolve("AnnotatedOrderService.java");
+        String src = """
+                package demo;
+
+                @SuppressWarnings({
+                    "AnnotatedOrderService",
+                    "unused-long-padding-annotation-value-0123456789012345678901234567890123456789",
+                    "unused-long-padding-annotation-value-abcdefabcdefabcdefabcdefabcdefabcdefabcdef",
+                    "unused-long-padding-annotation-value-9876543210987654321098765432109876543210"
+                })
+                public class AnnotatedOrderService {
+                    public AnnotatedOrderService() {
+                    }
+
+                    void sample() {
+                        String a = "A";
+                        String b = "B";
+                        String c = "C";
+                    }
+                }
+                """;
+        Files.writeString(file, src);
+
+        ModuleInfo mod = new ModuleInfo("demo", tempDir.toString());
+        mod.setSourceRoots(List.of(tempDir.resolve("src/main/java").toString()));
+        mod.setLanguages(List.of("java"));
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "maven");
+        ctx.setTargetJavaVersion("21");
+        ctx.setModules(List.of(mod));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        this.activeServer = server;
+        server.updateWorkspace(ctx);
+        String uri = file.toUri().toString();
+        server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(uri, "java", 1, src)
+        ));
+
+        // 1. Consecutive String declarations must each return their own exact 6-char originSelectionRange
+        Position strA = findPos(src, "String a = \"A\";", "String");
+        Position strB = findPos(src, "String b = \"B\";", "String");
+        Position strC = findPos(src, "String c = \"C\";", "String");
+
+        List<? extends LocationLink> linksA = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), strA))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+        List<? extends LocationLink> linksB = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), strB))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+        List<? extends LocationLink> linksC = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), strC))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+
+        assertEquals(1, linksA.size());
+        assertEquals(1, linksB.size());
+        assertEquals(1, linksC.size());
+        assertEquals(strA.getLine(), linksA.get(0).getOriginSelectionRange().getStart().getLine());
+        assertEquals(strB.getLine(), linksB.get(0).getOriginSelectionRange().getStart().getLine());
+        assertEquals(strC.getLine(), linksC.get(0).getOriginSelectionRange().getStart().getLine());
+        assertEquals(6, linksB.get(0).getOriginSelectionRange().getEnd().getCharacter()
+                - linksB.get(0).getOriginSelectionRange().getStart().getCharacter());
+
+        // Variable names a/b/c each return exact 1-char originSelectionRange
+        Position varB = findPos(src, "String b = \"B\";", " b ");
+        Position varBExact = new Position(varB.getLine(), varB.getCharacter() + 1);
+        List<? extends LocationLink> linksVarB = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), varBExact))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+        assertEquals(1, linksVarB.size());
+        Range varBRange = linksVarB.get(0).getOriginSelectionRange();
+        assertEquals(varBExact.getLine(), varBRange.getStart().getLine());
+        assertEquals(varBExact.getLine(), varBRange.getEnd().getLine());
+        assertEquals(1, varBRange.getEnd().getCharacter() - varBRange.getStart().getCharacter());
+
+        // 2. Heavily annotated (>200 chars) class declaration: hovering class name underlines ONLY class name
+        Position clsNamePos = findPos(src, "public class AnnotatedOrderService", "AnnotatedOrderService");
+        List<? extends LocationLink> clsLinks = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), clsNamePos))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+        assertEquals(1, clsLinks.size());
+        Range clsOrigin = clsLinks.get(0).getOriginSelectionRange();
+        assertEquals(clsNamePos.getLine(), clsOrigin.getStart().getLine());
+        assertEquals(clsNamePos.getLine(), clsOrigin.getEnd().getLine(),
+                "Class declaration Ctrl+Hover underline must NOT span multiple lines: " + clsOrigin);
+        assertEquals("AnnotatedOrderService".length(),
+                clsOrigin.getEnd().getCharacter() - clsOrigin.getStart().getCharacter());
+
+        // 3. Constructor declaration (<init>) underlines ONLY constructor name
+        Position ctorNamePos = findPos(src, "public AnnotatedOrderService()", "AnnotatedOrderService");
+        List<? extends LocationLink> ctorLinks = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), ctorNamePos))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+        assertEquals(1, ctorLinks.size());
+        Range ctorOrigin = ctorLinks.get(0).getOriginSelectionRange();
+        assertEquals(ctorNamePos.getLine(), ctorOrigin.getStart().getLine());
+        assertEquals(ctorNamePos.getLine(), ctorOrigin.getEnd().getLine(),
+                "Constructor Ctrl+Hover underline must NOT span multiple lines: " + ctorOrigin);
+        assertEquals("AnnotatedOrderService".length(),
+                ctorOrigin.getEnd().getCharacter() - ctorOrigin.getStart().getCharacter());
+
+        // 4. Hovering `class` keyword or blank line inside class body returns NO definition link and NO hover
+        Position classKeywordPos = findPos(src, "public class AnnotatedOrderService", "class");
+        List<? extends LocationLink> kwLinks = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), classKeywordPos))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+        assertTrue(kwLinks.isEmpty(), "Hovering 'class' keyword must not underline class declaration: " + kwLinks);
+
+        Position blankLinePos = new Position(ctorNamePos.getLine() + 2, 0);
+        List<? extends LocationLink> blankLinks = server.getTextDocumentService()
+                .definition(new DefinitionParams(new TextDocumentIdentifier(uri), blankLinePos))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS).getRight();
+        assertTrue(blankLinks.isEmpty(), "Hovering blank line in class body must not produce sticky link: " + blankLinks);
+        Hover blankHover = server.getTextDocumentService()
+                .hover(new HoverParams(new TextDocumentIdentifier(uri), blankLinePos))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertNull(blankHover, "Hovering blank line in class body must return null hover");
     }
 
     // =========================================================================

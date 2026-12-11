@@ -15,10 +15,10 @@ import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.SelectionRange;
 import org.eclipse.lsp4j.SymbolKind;
 import org.eclipse.lsp4j.TypeHierarchyItem;
-import org.jetbrains.kotlin.com.intellij.openapi.util.TextRange;
-import org.jetbrains.kotlin.com.intellij.psi.PsiElement;
-import org.jetbrains.kotlin.com.intellij.psi.PsiRecursiveElementWalkingVisitor;
-import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil;
+import com.intellij.openapi.util.TextRange;
+import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiRecursiveElementWalkingVisitor;
+import com.intellij.psi.util.PsiTreeUtil;
 import org.jetbrains.kotlin.descriptors.CallableDescriptor;
 import org.jetbrains.kotlin.descriptors.ClassDescriptor;
 import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
@@ -73,12 +73,19 @@ public final class KotlinIdeaFeatures {
             PsiElement leaf = target.findElementAt(offset);
             KtReferenceExpression ref = PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression.class, false);
             KtNamedDeclaration decl = PsiTreeUtil.getParentOfType(leaf, KtNamedDeclaration.class, false);
-            DeclarationDescriptor targetDesc = ref != null
-                    ? session.bindingContext().get(BindingContext.REFERENCE_TARGET, ref)
-                    : (decl != null ? session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl) : null);
-            if (targetDesc == null) return List.of();
+            List<DeclarationDescriptor> targetDescs = ref != null
+                    ? KotlinCompilerEngine.resolveReferenceDescriptorsPublic(session.bindingContext(), ref)
+                    : List.of();
+            if (targetDescs.isEmpty() && decl != null) {
+                DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, decl);
+                if (d != null) targetDescs = List.of(d);
+            }
+            if (targetDescs.isEmpty()) return List.of();
 
-            DeclarationDescriptor finalTarget = targetDesc.getOriginal();
+            java.util.Set<DeclarationDescriptor> targetOriginals = new java.util.LinkedHashSet<>();
+            for (DeclarationDescriptor td : targetDescs) {
+                targetOriginals.add(td.getOriginal());
+            }
             int lineOffset = session.lineOffset();
             List<DocumentHighlight> highlights = new ArrayList<>();
 
@@ -86,14 +93,16 @@ public final class KotlinIdeaFeatures {
                 @Override
                 public void visitElement(PsiElement element) {
                     if (element instanceof KtReferenceExpression r) {
-                        DeclarationDescriptor d = session.bindingContext().get(BindingContext.REFERENCE_TARGET, r);
-                        if (d != null && d.getOriginal().equals(finalTarget)) {
-                            Range rng = shiftRange(wrappedText, r.getTextRange(), lineOffset);
-                            if (rng != null) highlights.add(new DocumentHighlight(rng, DocumentHighlightKind.Read));
+                        for (DeclarationDescriptor d : KotlinCompilerEngine.resolveReferenceDescriptorsPublic(session.bindingContext(), r)) {
+                            if (targetOriginals.contains(d.getOriginal())) {
+                                Range rng = shiftRange(wrappedText, r.getTextRange(), lineOffset);
+                                if (rng != null) highlights.add(new DocumentHighlight(rng, DocumentHighlightKind.Read));
+                                break;
+                            }
                         }
                     } else if (element instanceof KtNamedDeclaration nd && nd.getNameIdentifier() != null) {
                         DeclarationDescriptor d = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, nd);
-                        if (d != null && d.getOriginal().equals(finalTarget)) {
+                        if (d != null && targetOriginals.contains(d.getOriginal())) {
                             Range rng = shiftRange(wrappedText, nd.getNameIdentifier().getTextRange(), lineOffset);
                             if (rng != null) highlights.add(new DocumentHighlight(rng, DocumentHighlightKind.Write));
                         }

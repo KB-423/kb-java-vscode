@@ -5,7 +5,6 @@
     "kb-java",
     "kb-gradle",
     "kb-maven",
-    "kb-workspace",
     "packages/*"
   ],
   "scripts": {
@@ -14,7 +13,8 @@
     "stage:backends": "node ./scripts/package-vsix.mjs --stage-only",
     "package:vsix": "node ./scripts/package-vsix.mjs",
     "test:launch-plan": "node ./scripts/test-launch-plan.mjs",
-    "test:workspace-bus": "node ./scripts/test-workspace-bus.mjs"
+    "test:workspace-bus": "node ./scripts/test-workspace-bus.mjs",
+    "test:e2e": "node ./scripts/test-vscode-e2e.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

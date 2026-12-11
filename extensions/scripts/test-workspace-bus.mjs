@@ -54,7 +54,7 @@ function workspace(projectRoot, buildTool, revision) {
 
 try {
   await build({
-    entryPoints: [path.join(extensionsRoot, 'kb-workspace', 'src', 'extension.ts')],
+    entryPoints: [path.join(extensionsRoot, 'kb-java', 'src', 'workspaceBus.ts')],
     outfile: bundleFile,
     bundle: true,
     format: 'cjs',
@@ -70,17 +70,17 @@ try {
     return originalLoad.call(this, request, parent, isMain);
   };
 
-  const { activate } = nodeRequire(bundleFile);
-  for (const extension of ['kb-java', 'kb-gradle', 'kb-maven']) {
+  const { createWorkspaceBus } = nodeRequire(bundleFile);
+  for (const extension of ['kb-gradle', 'kb-maven']) {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(extensionsRoot, extension, 'package.json'), 'utf8')
     );
-    if (!manifest.extensionDependencies?.includes('kb-lang.kb-workspace')) {
-      throw new Error(`${extension} does not depend on kb-lang.kb-workspace`);
+    if (!manifest.extensionDependencies?.includes('kb-lang.kb-java')) {
+      throw new Error(`${extension} does not depend on kb-lang.kb-java`);
     }
   }
   const context = { subscriptions: [] };
-  const bus = activate(context);
+  const bus = createWorkspaceBus(context);
   const gradle = workspace('/project/gradle', 'gradle', 1);
   const maven = workspace('/project/maven', 'maven', 2);
   bus.publishWorkspace(gradle);

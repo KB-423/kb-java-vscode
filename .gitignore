@@ -14,3 +14,5 @@ extensions/**/*.vsix
 .vscode/
 *.iml
 .DS_Store
+
+.mcp-trash

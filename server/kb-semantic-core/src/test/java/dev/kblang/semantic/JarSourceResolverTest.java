@@ -45,4 +45,42 @@ class JarSourceResolverTest {
         assertFalse(result.isDecompiled());
         assertTrue(result.getContent().contains("class Foo"));
     }
+
+    @Test
+    void decompilesClassBytesInMemoryWithInnerClassesAndDiskCache(@TempDir Path tempDir) throws Exception {
+        // Package a real compiled class + inner class from the test classpath into a JAR without sources
+        Path jar = tempDir.resolve("bytecode-only.jar");
+        String outerPath = SampleOuter.class.getName().replace('.', '/') + ".class";
+        String innerPath = SampleOuter.Inner.class.getName().replace('.', '/') + ".class";
+        byte[] outerBytes = SampleOuter.class.getClassLoader().getResourceAsStream(outerPath).readAllBytes();
+        byte[] innerBytes = SampleOuter.Inner.class.getClassLoader().getResourceAsStream(innerPath).readAllBytes();
+        try (OutputStream output = Files.newOutputStream(jar);
+             JarOutputStream jarOutput = new JarOutputStream(output)) {
+            jarOutput.putNextEntry(new JarEntry(outerPath));
+            jarOutput.write(outerBytes);
+            jarOutput.closeEntry();
+            jarOutput.putNextEntry(new JarEntry(innerPath));
+            jarOutput.write(innerBytes);
+            jarOutput.closeEntry();
+        }
+
+        String uri = JarSourceResolver.toJarUri(jar, outerPath);
+        ResolveJarEntryResult first = new JarSourceResolver(new WorkspaceIndex()).resolve(uri);
+        assertTrue(first.isDecompiled());
+        assertEquals("vineflower", first.getSourceOrigin());
+        assertTrue(first.getContent().contains("SampleOuter"), first.getContent());
+        assertTrue(first.getContent().contains("class Inner"), "Inner class must be decompiled: " + first.getContent());
+
+        // Second fresh resolver instance should hit the disk cache and return identical output
+        ResolveJarEntryResult second = new JarSourceResolver(new WorkspaceIndex()).resolve(uri);
+        assertEquals(first.getContent(), second.getContent());
+    }
+
+    public static class SampleOuter {
+        public static class Inner {
+            public String greet() {
+                return "hi";
+            }
+        }
+    }
 }

@@ -1,0 +1,204 @@
+package dev.kblang.jvm;
+
+import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.plugin.HostServices;
+import dev.kblang.api.plugin.LanguagePlugin;
+import dev.kblang.api.plugin.VirtualJavaStub;
+import dev.kblang.api.rpc.RegisterLanguagePluginParams;
+import org.eclipse.lsp4j.DidChangeTextDocumentParams;
+import org.eclipse.lsp4j.DidOpenTextDocumentParams;
+import org.eclipse.lsp4j.InitializeParams;
+import org.eclipse.lsp4j.InitializeResult;
+import org.eclipse.lsp4j.SemanticTokensLegend;
+import org.eclipse.lsp4j.TextDocumentContentChangeEvent;
+import org.eclipse.lsp4j.TextDocumentItem;
+import org.eclipse.lsp4j.VersionedTextDocumentIdentifier;
+import org.eclipse.lsp4j.services.LanguageServer;
+import org.eclipse.lsp4j.services.TextDocumentService;
+import org.eclipse.lsp4j.services.WorkspaceService;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.net.URI;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class KbJvmLanguageServerTest {
+
+    @Test
+    @DisplayName("kb-jvm-server: lazy Kotlin plugin stays unloaded on pure Java activity, shares open documents, and bridges stubs")
+    void lazyRegistrationAndSharedDocumentStore(@TempDir Path tempDir) throws Exception {
+        KbJvmLanguageServer server = new KbJvmLanguageServer(false);
+        InitializeResult init = server.initialize(new InitializeParams()).get(5, TimeUnit.SECONDS);
+        assertNotNull(init.getCapabilities());
+
+        RegisterLanguagePluginParams lazyKt = new RegisterLanguagePluginParams();
+        lazyKt.setPluginId("kotlin-lazy");
+        lazyKt.setPluginDir(tempDir.resolve("not-loaded-yet").toString());
+        lazyKt.setLanguages(List.of("kotlin"));
+        lazyKt.setExtensions(List.of(".kt", ".kts"));
+        lazyKt.setLazy(true);
+        assertTrue(server.registerLanguagePlugin(lazyKt).get(5, TimeUnit.SECONDS));
+        assertFalse(server.getRegistry().isPluginLoaded("kotlin-lazy"));
+
+        AtomicBoolean javaOpened = new AtomicBoolean(false);
+        LanguagePlugin fakeJava = new DummyPlugin("java", Set.of("java"), Set.of(".java"), javaOpened, List.of());
+        server.getRegistry().registerInProcess(fakeJava);
+
+        URI javaUri = tempDir.resolve("Main.java").toUri();
+        server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(javaUri.toString(), "java", 1, "class Main {}")
+        ));
+        assertTrue(javaOpened.get());
+        assertFalse(server.getRegistry().isPluginLoaded("kotlin-lazy"));
+        assertEquals("class Main {}", server.getDocumentStore().getOpenContent(javaUri).orElse(null));
+
+        server.getTextDocumentService().didChange(new DidChangeTextDocumentParams(
+                new VersionedTextDocumentIdentifier(javaUri.toString(), 2),
+                List.of(new TextDocumentContentChangeEvent("class Main { int x = 1; }"))
+        ));
+        assertEquals("class Main { int x = 1; }", server.getDocumentStore().getOpenContent(javaUri).orElse(null));
+
+        VirtualJavaStub stub = new VirtualJavaStub(
+                "demo.MathUtilsKt", "demo",
+                "package demo;\npublic final class MathUtilsKt { public static int min(int a, int b) { throw new RuntimeException(); } }\n",
+                tempDir.resolve("MathUtils.kt").toUri(),
+                Map.of("min", 1),
+                "hash1"
+        );
+        LanguagePlugin fakeKotlin = new DummyPlugin("kotlin", Set.of("kotlin"), Set.of(".kt"), new AtomicBoolean(), List.of(stub));
+        server.getRegistry().registerInProcess(fakeKotlin);
+
+        List<VirtualJavaStub> bridged = server.getRegistry().getKotlinJavaStubs("ws1", "app");
+        assertEquals(1, bridged.size());
+        assertEquals("demo.MathUtilsKt", bridged.get(0).fqn());
+
+        server.shutdown().get(5, TimeUnit.SECONDS);
+    }
+
+    private static final class DummyPlugin implements LanguagePlugin {
+        private final String id;
+        private final Set<String> langs;
+        private final Set<String> exts;
+        private final List<VirtualJavaStub> stubs;
+        private final LanguageServer server;
+
+        DummyPlugin(String id, Set<String> langs, Set<String> exts, AtomicBoolean opened, List<VirtualJavaStub> stubs) {
+            this.id = id;
+            this.langs = langs;
+            this.exts = exts;
+            this.stubs = stubs;
+            TextDocumentService tds = new TextDocumentService() {
+                @Override
+                public void didOpen(DidOpenTextDocumentParams params) {
+                    opened.set(true);
+                }
+
+                @Override
+                public void didChange(DidChangeTextDocumentParams params) {
+                }
+
+                @Override
+                public void didClose(org.eclipse.lsp4j.DidCloseTextDocumentParams params) {
+                }
+
+                @Override
+                public void didSave(org.eclipse.lsp4j.DidSaveTextDocumentParams params) {
+                }
+            };
+            WorkspaceService ws = new WorkspaceService() {
+                @Override
+                public void didChangeConfiguration(org.eclipse.lsp4j.DidChangeConfigurationParams params) {
+                }
+
+                @Override
+                public void didChangeWatchedFiles(org.eclipse.lsp4j.DidChangeWatchedFilesParams params) {
+                }
+            };
+            this.server = new LanguageServer() {
+                @Override
+                public CompletableFuture<InitializeResult> initialize(InitializeParams params) {
+                    return CompletableFuture.completedFuture(new InitializeResult());
+                }
+
+                @Override
+                public CompletableFuture<Object> shutdown() {
+                    return CompletableFuture.completedFuture(null);
+                }
+
+                @Override
+                public void exit() {
+                }
+
+                @Override
+                public TextDocumentService getTextDocumentService() {
+                    return tds;
+                }
+
+                @Override
+                public WorkspaceService getWorkspaceService() {
+                    return ws;
+                }
+            };
+        }
+
+        @Override
+        public String id() {
+            return id;
+        }
+
+        @Override
+        public Set<String> supportedLanguageIds() {
+            return langs;
+        }
+
+        @Override
+        public Set<String> supportedExtensions() {
+            return exts;
+        }
+
+        @Override
+        public Set<String> supportedUriSchemes() {
+            return Set.of();
+        }
+
+        @Override
+        public void initialize(HostServices host) {
+        }
+
+        @Override
+        public LanguageServer languageServer() {
+            return server;
+        }
+
+        @Override
+        public SemanticTokensLegend semanticTokensLegend() {
+            return KbJvmLanguageServer.UNIFIED_LEGEND;
+        }
+
+        @Override
+        public void onWorkspaceUpdated(WorkspaceContext context) {
+        }
+
+        @Override
+        public void onWorkspaceRemoved(String workspaceId) {
+        }
+
+        @Override
+        public void onSyncStatusChanged(boolean syncing) {
+        }
+
+        @Override
+        public List<VirtualJavaStub> provideJavaStubs(String workspaceId, String moduleName) {
+            return stubs;
+        }
+    }
+}

@@ -200,9 +200,9 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isSupportedUri(rawUri)) {
-                return Either.forLeft(List.of());
+                return Either.forRight(List.of());
             }
-            return Either.forLeft(compilerEngine.goToDefinition(URI.create(rawUri), params.getPosition()));
+            return Either.forRight(compilerEngine.goToDefinitionLinks(URI.create(rawUri), params.getPosition()));
         });
     }
 

@@ -1,0 +1,263 @@
+package dev.kblang.kotlin.k2;
+
+import dev.kblang.api.DependencyInfo;
+import dev.kblang.api.ModuleInfo;
+import dev.kblang.api.WorkspaceContext;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Pure-Java test verifying {@link K2AnalysisFacade} without any Kotlin boilerplate at call sites.
+ */
+class K2AnalysisFacadeJavaTest {
+
+    private static Path stdlibJar() throws Exception {
+        return Path.of(kotlin.Pair.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    }
+
+    private static Path jdkHome() {
+        return Path.of(System.getProperty("java.home"));
+    }
+
+    @Test
+    void pureJavaCallerExercisesDiagnosticsResolutionHoverAndScopeCompletion(@TempDir Path tempDir) throws Exception {
+        Path coreJava = tempDir.resolve("mod-core/src/main/java");
+        Path mixedJava = tempDir.resolve("mod-mixed/src/main/java");
+        Path mixedKt = tempDir.resolve("mod-mixed/src/main/kotlin");
+        Files.createDirectories(coreJava.resolve("demo/core"));
+        Files.createDirectories(mixedJava.resolve("demo/mixed"));
+        Files.createDirectories(mixedKt.resolve("demo/mixed"));
+
+        Path coreUtilFile = coreJava.resolve("demo/core/CoreUtil.java");
+        Files.writeString(coreUtilFile, """
+                package demo.core;
+                public final class CoreUtil {
+                    public static String formatBadge(String label) { return "[" + label + "]"; }
+                }
+                """);
+
+        Path mathHelperFile = mixedJava.resolve("demo/mixed/JavaMathHelper.java");
+        Files.writeString(mathHelperFile, """
+                package demo.mixed;
+                public final class JavaMathHelper {
+                    public static int clamp(int v, int lo, int hi) { return Math.max(lo, Math.min(hi, v)); }
+                    public static double clamp(double v, double lo, double hi) { return Math.max(lo, Math.min(hi, v)); }
+                }
+                """);
+
+        Path validKtFile = mixedKt.resolve("demo/mixed/KotlinMathExt.kt");
+        String validKtSource = """
+                package demo.mixed
+
+                import demo.core.CoreUtil
+                import demo.mixed.JavaMathHelper.clamp
+                import kotlin.math.max
+                import kotlin.math.min
+
+                fun clampScore(raw: Int, title: String): String {
+                    val bounded = clamp(raw, 0, 100)
+                    val lo = min(bounded, 100)
+                    val hi = max(lo, 0)
+                    val badge: String = CoreUtil.formatBadge(title)
+                    return "$badge:$hi"
+                }
+                """;
+        Files.writeString(validKtFile, validKtSource);
+
+        Path brokenKtFile = mixedKt.resolve("demo/mixed/Broken.kt");
+        Files.writeString(brokenKtFile, """
+                package demo.mixed
+
+                fun bad(): Int {
+                    val x: MissingType = TODO()
+                    return "not-an-int"
+                }
+                """);
+
+        K2WorkspaceSpec spec = new K2WorkspaceSpec(
+                jdkHome(),
+                List.of(
+                        new K2ModuleSpec("mod-core", List.of(coreJava), List.of(), List.of()),
+                        new K2ModuleSpec("mod-mixed", List.of(mixedJava, mixedKt), List.of(stdlibJar()), List.of("mod-core"))
+                ),
+                List.of()
+        );
+
+        try (K2AnalysisFacade facade = K2AnalysisFacade.create(spec)) {
+            // 1. Diagnostics: valid file has 0 errors, broken file reports errors with readable messages
+            List<K2Diagnostic> validErrors = facade.collectDiagnostics(validKtFile).stream()
+                    .filter(d -> "ERROR".equals(d.severity()))
+                    .toList();
+            assertEquals(List.of(), validErrors, "Expected 0 errors in valid mixed Kotlin file");
+
+            List<K2Diagnostic> brokenErrors = facade.collectDiagnostics(brokenKtFile).stream()
+                    .filter(d -> "ERROR".equals(d.severity()))
+                    .toList();
+            assertFalse(brokenErrors.isEmpty(), "Expected errors in Broken.kt");
+            assertTrue(brokenErrors.stream().anyMatch(d -> d.message().contains("MissingType")),
+                    "Expected human-readable diagnostic mentioning MissingType, got: " + brokenErrors);
+
+            // 2. Multi-target resolution on `import kotlin.math.min`
+            int minImportOffset = validKtSource.indexOf("import kotlin.math.min") + "import kotlin.math.".length() + 1;
+            List<K2ResolvedSymbol> minSymbols = facade.resolveSymbolsAt(validKtFile, minImportOffset);
+            assertTrue(minSymbols.size() >= 4, "Expected >=4 overloaded min symbols, got: " + minSymbols);
+            assertTrue(minSymbols.stream().allMatch(s -> "min".equals(s.name())));
+
+            // 3. Uncompiled Java call `clamp(raw, 0, 100)` resolves to JavaMathHelper.java
+            int clampOffset = validKtSource.indexOf("clamp(raw") + 1;
+            List<K2ResolvedSymbol> clampSymbols = facade.resolveSymbolsAt(validKtFile, clampOffset);
+            assertEquals(1, clampSymbols.size());
+            assertTrue(clampSymbols.get(0).javaSource());
+            assertEquals(mathHelperFile.toAbsolutePath().normalize(), clampSymbols.get(0).targetFile());
+
+            // 4. Cross-module Java call `CoreUtil.formatBadge(title)` resolves to CoreUtil.java
+            int badgeOffset = validKtSource.indexOf("formatBadge(title)") + 1;
+            List<K2ResolvedSymbol> badgeSymbols = facade.resolveSymbolsAt(validKtFile, badgeOffset);
+            assertEquals(1, badgeSymbols.size());
+            assertTrue(badgeSymbols.get(0).javaSource());
+            assertEquals(coreUtilFile.toAbsolutePath().normalize(), badgeSymbols.get(0).targetFile());
+
+            // 5. Hover on overloaded `min` import & distinct ranges for two `String` occurrences
+            Optional<K2HoverInfo> minHover = facade.hoverAt(validKtFile, minImportOffset);
+            assertTrue(minHover.isPresent());
+            assertTrue(minHover.get().signatures().size() >= 4);
+
+            int firstString = validKtSource.indexOf("String");
+            int secondString = validKtSource.indexOf("String", firstString + 6);
+            K2HoverInfo h1 = facade.hoverAt(validKtFile, firstString + 1).orElseThrow();
+            K2HoverInfo h2 = facade.hoverAt(validKtFile, secondString + 1).orElseThrow();
+            assertNotEquals(h1.startOffset(), h2.startOffset(), "Two String hovers must have distinct ranges");
+
+            // 6. Scope-based completion candidates inside `clampScore`
+            int bodyOffset = validKtSource.indexOf("val hi = max") + 10;
+            List<K2ScopeCandidate> candidates = facade.collectScopeCandidates(validKtFile, bodyOffset, "");
+            assertTrue(candidates.stream().anyMatch(c -> "bounded".equals(c.name())),
+                    "Expected local variable 'bounded' in scope, got: " + candidates);
+            assertTrue(candidates.stream().anyMatch(c -> "raw".equals(c.name())),
+                    "Expected parameter 'raw' in scope");
+            assertTrue(candidates.stream().anyMatch(c -> "min".equals(c.name())),
+                    "Expected imported 'min' in scope");
+
+            // 7. Unsaved in-memory edits (analyzeCopy) reflect immediately without touching disk
+            String unsavedBroken = validKtSource.replace("val lo = min(bounded, 100)", "val lo: String = 12345");
+            List<K2Diagnostic> unsavedErrors = facade.collectDiagnostics(validKtFile, unsavedBroken).stream()
+                    .filter(d -> "ERROR".equals(d.severity()))
+                    .toList();
+            assertFalse(unsavedErrors.isEmpty(), "Expected K2 error on unsaved type mismatch");
+
+            // 8. Dummy-identifier `.` member completion on Kotlin instance (`title.`) and Java static class (`CoreUtil.`)
+            String unsavedDotInstance = validKtSource.replace(
+                    "return \"$badge:$hi\"",
+                    "val n = title.\n    return \"$badge:$hi\""
+            );
+            int instanceDotOffset = unsavedDotInstance.indexOf("title.") + "title.".length();
+            List<K2ScopeCandidate> strMembers = facade.collectMemberCandidates(validKtFile, unsavedDotInstance, instanceDotOffset, "len");
+            assertTrue(strMembers.stream().anyMatch(c -> "length".equals(c.name())),
+                    "Expected String.length in K2 member completion, got: " + strMembers);
+
+            String unsavedDotJavaStatic = validKtSource.replace(
+                    "CoreUtil.formatBadge(title)",
+                    "CoreUtil."
+            );
+            int javaDotOffset = unsavedDotJavaStatic.indexOf("CoreUtil.") + "CoreUtil.".length();
+            List<K2ScopeCandidate> javaStaticMembers = facade.collectMemberCandidates(validKtFile, unsavedDotJavaStatic, javaDotOffset, "for");
+            assertTrue(javaStaticMembers.stream().anyMatch(c -> "formatBadge".equals(c.name())),
+                    "Expected Java CoreUtil.formatBadge in K2 static member completion, got: " + javaStaticMembers);
+        }
+    }
+
+    @Test
+    void workspaceContextBuilderEnforcesModuleAndScopeIsolation(@TempDir Path tempDir) throws Exception {
+        Path coreKt = tempDir.resolve("mod-core/src/main/kotlin");
+        Path appMainKt = tempDir.resolve("mod-app/src/main/kotlin");
+        Path appTestKt = tempDir.resolve("mod-app/src/test/kotlin");
+        Path isolatedKt = tempDir.resolve("mod-isolated/src/main/kotlin");
+        Files.createDirectories(coreKt.resolve("demo/core"));
+        Files.createDirectories(appMainKt.resolve("demo/app"));
+        Files.createDirectories(appTestKt.resolve("demo/app"));
+        Files.createDirectories(isolatedKt.resolve("demo/isolated"));
+
+        Files.writeString(coreKt.resolve("demo/core/CoreApi.kt"), "package demo.core\nfun corePing(): String = \"ok\"\n");
+        Files.writeString(isolatedKt.resolve("demo/isolated/Secret.kt"), "package demo.isolated\nfun secret(): String = \"nope\"\n");
+        Path testHelper = appTestKt.resolve("demo/app/TestOnly.kt");
+        Files.writeString(testHelper, "package demo.app\nimport demo.core.corePing\nfun testOnly(): String = corePing()\n");
+        Path appMain = appMainKt.resolve("demo/app/AppMain.kt");
+        String mainTryingIllegalRefs = """
+                package demo.app
+                import demo.core.corePing
+                import demo.isolated.secret
+                fun runApp(): String = corePing() + secret() + testOnly()
+                """;
+        Files.writeString(appMain, mainTryingIllegalRefs);
+
+        ModuleInfo modCore = new ModuleInfo("mod-core", tempDir.resolve("mod-core").toString());
+        modCore.setSourceRoots(List.of(coreKt.toString()));
+        modCore.setLanguages(List.of("kotlin"));
+
+        ModuleInfo modApp = new ModuleInfo("mod-app", tempDir.resolve("mod-app").toString());
+        modApp.setSourceRoots(List.of(appMainKt.toString()));
+        modApp.setTestSourceRoots(List.of(appTestKt.toString()));
+        modApp.setLanguages(List.of("kotlin"));
+        modApp.getDependencies().add(new DependencyInfo("project", "mod-core", "1.0.0", "compile", null, null));
+
+        ModuleInfo modIsolated = new ModuleInfo("mod-isolated", tempDir.resolve("mod-isolated").toString());
+        modIsolated.setSourceRoots(List.of(isolatedKt.toString()));
+        modIsolated.setLanguages(List.of("kotlin"));
+
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+        ctx.setModules(List.of(modCore, modApp, modIsolated));
+
+        K2WorkspaceSpec spec = K2WorkspaceSpecBuilder.fromWorkspaceContext(ctx, jdkHome(), List.of(stdlibJar()));
+        try (K2AnalysisFacade facade = K2AnalysisFacade.create(spec)) {
+            // Test module sees main + mod-core -> 0 errors
+            List<K2Diagnostic> testErrors = facade.collectDiagnostics(testHelper).stream()
+                    .filter(d -> "ERROR".equals(d.severity()))
+                    .toList();
+            assertEquals(List.of(), testErrors, "Test source must resolve mod-core cleanly: " + testErrors);
+
+            // Main module MUST reject unrelated sibling `secret` (A3) and `testOnly` from test scope (A2)
+            List<K2Diagnostic> mainErrors = facade.collectDiagnostics(appMain).stream()
+                    .filter(d -> "ERROR".equals(d.severity()))
+                    .toList();
+            assertTrue(mainErrors.stream().anyMatch(d -> d.message().contains("isolated") || d.message().contains("secret")),
+                    "A3: main must NOT see unrelated sibling mod-isolated, got: " + mainErrors);
+            assertTrue(mainErrors.stream().anyMatch(d -> d.message().contains("testOnly")),
+                    "A2: main must NOT see test scope symbol testOnly, got: " + mainErrors);
+        }
+    }
+
+    @Test
+    void pureJavaCallerAnalyzesGradleKtsScript(@TempDir Path tempDir) throws Exception {
+        Path script = tempDir.resolve("build.gradle.kts");
+        String src = """
+                import kotlin.math.max
+
+                val release = max(17, 21)
+                """;
+        Files.writeString(script, src);
+
+        K2WorkspaceSpec spec = new K2WorkspaceSpec(
+                jdkHome(),
+                List.of(),
+                List.of(new K2ScriptSpec(script, List.of(stdlibJar())))
+        );
+
+        try (K2AnalysisFacade facade = K2AnalysisFacade.create(spec)) {
+            List<K2Diagnostic> errors = facade.collectDiagnostics(script).stream()
+                    .filter(d -> "ERROR".equals(d.severity()))
+                    .toList();
+            assertEquals(List.of(), errors, "Expected 0 errors in build.gradle.kts");
+
+            int maxOffset = src.indexOf("import kotlin.math.max") + "import kotlin.math.".length() + 1;
+            List<K2ResolvedSymbol> maxSymbols = facade.resolveSymbolsAt(script, maxOffset);
+            assertTrue(maxSymbols.size() >= 4, "Expected overloaded max symbols in .gradle.kts, got: " + maxSymbols);
+        }
+    }
+}

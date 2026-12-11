@@ -272,23 +272,12 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<SemanticTokens> semanticTokensFull(SemanticTokensParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return new SemanticTokens(List.of());
             }
-            URI uri = URI.create(rawUri);
-            if (!engine.hasCachedAnalysis(uri)) {
-                CompletableFuture.runAsync(() -> {
-                    engine.warmAnalysis(uri);
-                    LanguageClient currentClient = this.client;
-                    if (currentClient != null) {
-                        currentClient.refreshSemanticTokens().exceptionally(error -> null);
-                    }
-                });
-                return new SemanticTokens(List.of());
-            }
-            return engine.semanticTokensFull(uri);
+            return engine.semanticTokensFull(URI.create(rawUri));
         });
     }
 

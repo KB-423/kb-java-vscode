@@ -1,0 +1,8 @@
+plugins {
+    id 'java'
+}
+
+dependencies {
+    implementation 'demo.included:included-lib:1.0.0'
+    testImplementation libs.junit.jupiter
+}

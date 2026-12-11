@@ -383,8 +383,12 @@ class SemanticTokensAndPerformanceTest {
 
         var defEither = docService.definition(new DefinitionParams(
                 new TextDocumentIdentifier(jarUri), new Position(stringLine, stringCol))).get();
-        assertFalse(defEither.getLeft().isEmpty(), "Expected go-to-definition from kb-jar:// to JDK String");
-        assertEquals("kb-jar://jrt/java.base/java/lang/String.class", defEither.getLeft().get(0).getUri());
+        assertTrue(defEither.isRight() && !defEither.getRight().isEmpty(),
+                "Expected go-to-definition LocationLink from kb-jar:// to JDK String");
+        assertEquals("kb-jar://jrt/java.base/java/lang/String.class", defEither.getRight().get(0).getTargetUri());
+        assertNotNull(defEither.getRight().get(0).getOriginSelectionRange(),
+                "Expected originSelectionRange on LocationLink");
+        assertNotNull(hover.getRange(), "Expected exact token range on Hover");
 
         server.shutdown();
     }

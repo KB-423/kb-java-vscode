@@ -1,38 +1,35 @@
 # kb-lang-platform 架构与通信契约
 
-> 版本：v1.0.0（MVP 契约基线）  
-> 目标：打造一套「**1 个纯 Java 语义核心 + N 个独立构建工具插件（Gradle / Maven）**」的分布式语言平台。后端遵循 `clangd` 模式独立分发（默认 `--stdio`，调试/复用支持 `--socket <port>`），VS Code 扩展层保持极薄，仅负责进程桥接、虚拟文档视图与扩展间总线通信。
+> 版本：v2.0.0（前端 3 插件 + 单 JVM 统一语言后端基线）  
+> 目标：打造一套「**1 个统一 Java/Kotlin LSP 插件（后端按模块拆分、单 JVM 一体化发行）+ 2 个独立构建工具插件（Gradle / Maven）**」的分布式语言平台。后端遵循 `clangd` 模式独立分发（默认 `--stdio`，调试/复用支持 `--socket <port>`），VS Code 扩展层最终只保留 **3 个扩展**：`kb-java`（Java/Kotlin 统一 LSP）、`kb-gradle`、`kb-maven`。
 
 ---
 
 ## 1. 总体架构与数据流
 
 ```text
-VS Code Extension Host
-┌────────────────────┐
-│ kb-workspace       │  内存唯一实例：粘性缓存 + 来源过滤广播
-│ KbWorkspaceBusApi  │
-└───────┬──────┬─────┘
-        │      │
- publish│      │subscribe
-        │      │
-┌───────▼──────┴──────┐       LSP       ┌──────────────────┐
-│ kb-gradle / kb-maven│ ──────────────► │ kb-java (TS)     │
-│ ProjectImporter RPC │                 │ Java LSP Client  │
-└─────────┬───────────┘                 └────────┬─────────┘
-          │ stdio                                  │ stdio
-┌─────────▼───────────┐                 ┌────────▼─────────┐
-│ Gradle / Maven 后端 │                 │ kb-java-server   │
-└─────────────────────┘                 └──────────────────┘
-
-                         subscribe(sources=['gradle']) + languages=['kotlin']
-kb-gradle（内嵌 Kotlin 客户端） ─────────────────────────────► kb-kotlin-server
+VS Code Extension Host（共 3 个扩展）
+┌───────────────────────────┐        publishWorkspace()        ┌──────────────────────────────┐
+│ kb-gradle / kb-maven (TS) │ ───────────────────────────────► │ kb-java (TS)                 │
+│ 构建面板 + ProjectImporter │                                  │ Java/Kotlin 统一 LSP 插件     │
+└─────────────┬─────────────┘                                  │  ├─ 内置粘性 Workspace 总线   │
+              │ stdio / socket                                 │  ├─ 虚拟文档 kb-jar / kb-kt-jar│
+┌─────────────▼─────────────┐                                  │  └─ Java DAP 调试客户端     │
+│ kb-gradle-server          │                                  └──────────────┬───────────────┘
+│ kb-maven-server (+worker) │                                                 │ stdio / socket
+└───────────────────────────┘                                  ┌──────────────▼───────────────┐
+                                                               │ kb-jvm-server (单 JVM 统一后端)│
+                                                               │  ├─ kb-semantic-core (Java)  │
+                                                               │  └─ kb-kotlin-core (Kotlin,  │
+                                                               │                      惰性初始化)│
+                                                               └──────────────────────────────┘
 ```
 
 ### 核心设计原则
-1. **语义与构建彻底解耦**：`kb-java-server` 不包含任何 Gradle/Maven 依赖与解析逻辑，彻底消除多构建工具之间的 ClassLoader 污染与版本冲突。
-2. **粘性总线解耦**：`kb-gradle` 与 `kb-maven` 只向 `kb-workspace` 发布 `WorkspaceContext`。消费者通过 `subscribeWorkspace` 过滤来源并在激活时回放最新快照，不再互相直接调用 Extension API。
-3. **独立分发（clangd 模式）**：后端通过 Gradle `application` 插件打包为标准发行包（`bin/` 启动脚本 + `lib/*.jar`），避开 Fat JAR 的 `META-INF/services` 与 Multi-Release 冲突。
+1. **语义与构建彻底解耦**：`kb-jvm-server` 不包含任何 Gradle/Maven 依赖与解析逻辑，彻底消除多构建工具之间的 ClassLoader 污染与版本冲突。
+2. **后端分模块、前端 3 插件一体化**：后端继续按 `kb-workspace-api`、`kb-jvm-server`、`kb-semantic-core`、`kb-kotlin-core`、`kb-plugin-gradle`、`kb-plugin-maven` 模块化开发；前端取消独立 `kb-workspace`、`kb-kotlin` 分包与动态外挂 JAR 加载模式，收敛为 **`kb-java`（Java/Kotlin 统一 LSP）+ `kb-gradle` + `kb-maven`** 三个扩展。
+3. **进程内惰性初始化**：`kb-jvm-server` 静态聚合 Java 与 Kotlin 模块随 `kb-java` 一体化打包，但在纯 Java 工程下保持 Kotlin 分析引擎未初始化，保证零额外内存与 CPU 开销。
+4. **独立分发（clangd 模式）**：后端通过 Gradle `application` 插件打包为标准发行包（`bin/` 启动脚本 + `lib/*.jar`），避开 Fat JAR 的 `META-INF/services` 与 Multi-Release 冲突。
 
 ---
 
@@ -56,17 +53,22 @@ kb-gradle（内嵌 Kotlin 客户端） ─────────────�
 ```text
 kb-java-vscode/
 ├── docs/
-│   └── architecture.md          # 本架构与契约文档
+│   ├── architecture.md          # 本架构与契约文档
+│   ├── module-capabilities.md   # 各模块详细功能规格
+│   ├── e2e-test-matrix.md       # 全场景 E2E 测试目标树与夹具说明
+│   └── unified-lsp-host-plan.md # 单 JVM 后端与 Kotlin K2 升级方案
 ├── server/                      # Gradle 多模块（Kotlin DSL + Gradle Wrapper）
-│   ├── kb-workspace-api/        # 共享数据契约、JSON-RPC 传输基类、SPI 接口
-│   ├── kb-semantic-core/        # kb-java-server（LSP4J + Javac/AST + Vineflower）
+│   ├── kb-workspace-api/        # 共享数据契约、JSON-RPC 传输基类、内部 SPI 接口
+│   ├── kb-jvm-server/           # 单 JVM 统一语言后端（聚合 Java & Kotlin 模块）
+│   ├── kb-semantic-core/        # Java 语义引擎（Javac/AST + Vineflower + DAP）
+│   ├── kb-kotlin-core/          # Kotlin / KTS 语义引擎（惰性初始化 + Stub 互通）
 │   ├── kb-plugin-gradle/        # kb-gradle-server（Gradle Tooling API + JSON-RPC）
-│   └── kb-plugin-maven/         # kb-maven-server（Maven Resolver + JSON-RPC）
-└── extensions/                  # 前端 workspace
+│   ├── kb-plugin-maven/         # kb-maven-server（Maven Resolver + JSON-RPC）
+│   └── kb-maven-worker/         # Maven 隔离解析工作进程
+└── extensions/                  # 前端 workspace（最终分发 3 个 VS Code 扩展）
     ├── packages/workspace-protocol/ # 共享 TS 协议，仅类型、无运行时代码
-    ├── kb-workspace/            # 粘性 WorkspaceContext 总线单例
-    ├── kb-java/                 # Java LSP Client + kb-jar:// 视图
-    ├── kb-gradle/               # Gradle/Kotlin 客户端与 Gradle 面板
+    ├── kb-java/                 # Java/Kotlin 统一 LSP 插件 + 内置工作区总线 + 虚拟文档 + DAP
+    ├── kb-gradle/               # Gradle 面板、Task 执行器与 Groovy DSL 支持
     └── kb-maven/                # Maven 面板与构建客户端
 ```
 
@@ -82,7 +84,7 @@ kb-java-vscode/
   "workspaceId": "string (通常为 projectRoot 的规范化绝对路径)",
   "projectRoot": "string (项目根目录绝对路径)",
   "buildTool": "gradle | maven",
-  "revision": "number (由 kb-workspace 发布时分配)",
+  "revision": "number (由内置工作区总线发布时分配)",
   "targetJavaVersion": "string (例如 '17', '21', '25'，可空)",
   "modules": [
     {
@@ -169,7 +171,7 @@ kb-java-vscode/
 诊断会失效。
 
 ### 4.2 后端命令行与传输契约
-所有三个后端可执行文件（`kb-java-server`、`kb-gradle-server`、`kb-maven-server`）统一支持以下启动参数：
+所有三个后端可执行文件（`kb-jvm-server`、`kb-gradle-server`、`kb-maven-server`）统一支持以下启动参数：
 - `--stdio`（默认）：通过标准输入输出（`System.in` / `System.out`）进行 JSON-RPC 2.0 通信；**所有日志必须输出到 `System.err`**，严禁污染 `System.out`。
 - `--socket <port>`：监听指定本地 TCP 端口（`127.0.0.1:<port>`）接受 JSON-RPC 2.0 连接，用于开发调试或外部编辑器接入。
 
@@ -177,8 +179,8 @@ kb-java-vscode/
 
 ## 5. 跨端通信协议契约
 
-### 5.1 VS Code 粘性总线（`kb-workspace`）
-共享协议由 `@kb-lang/workspace-protocol` 唯一声明。`kb-workspace` 在 Extension Host 内持有唯一状态缓存：
+### 5.1 VS Code 工作区总线（内置于 `kb-java`）
+共享协议由 `@kb-lang/workspace-protocol` 唯一声明。`kb-java` 在 Extension Host 内直接维护粘性状态缓存并导出总线 API，不再需要单独安装 `kb-workspace` 扩展：
 
 ```ts
 export interface KbWorkspaceBusApi {
@@ -194,11 +196,10 @@ export interface KbWorkspaceBusApi {
 }
 ```
 
-- `kb-gradle` 发布 `buildTool: 'gradle'`。
-- `kb-maven` 发布 `buildTool: 'maven'`。
-- `kb-java` 订阅 `['gradle', 'maven']` 并转发到 `kb-java-server`。
-- `kb-gradle` 内置的 Kotlin 客户端只订阅 `['gradle']`，且只向包含 `languages: ['kotlin']` 模块的快照启动 Kotlin server。
-- `subscribeWorkspace(..., { replay: true })` 保证晚激活的语言扩展立即收到最新快照。
+- `kb-gradle` 发布 `buildTool: 'gradle'` 至 `kb-java` 导出的总线 API。
+- `kb-maven` 发布 `buildTool: 'maven'` 至 `kb-java` 导出的总线 API。
+- `kb-java` 接收 `['gradle', 'maven']` 快照并转发给内置的 `kb-jvm-server`；仅当打开 `.kt`/`.kts` 或存在混合模块时在后端内部惰性初始化 Kotlin 引擎。
+- `subscribeWorkspace(..., { replay: true })` 保证后激活模块立即收到最新快照。
 
 ### 5.2 构建分析器 RPC 协议（`kb-gradle-server` / `kb-maven-server`）
 基于 JSON-RPC 2.0：
@@ -209,22 +210,22 @@ export interface KbWorkspaceBusApi {
   - 参数：`{}`
   - 返回：`{ "status": "ok", "server": "kb-gradle-server | kb-maven-server", "version": "0.1.0" }`
 
-### 5.3 Java 语言服务器协议（`kb-java-server`）
-在标准 LSP 3.17（`initialize`、`textDocument/didOpen`、`didChange`、`didSave`、`didClose`、`textDocument/definition`、`textDocument/publishDiagnostics`）基础上，扩展以下自定义消息：
+### 5.3 统一 Java/Kotlin 语言服务器协议（`kb-jvm-server`）
+在标准 LSP 3.17（`initialize`、`textDocument/didOpen`、`didChange`、`didSave`、`didClose`、`textDocument/definition`、`textDocument/publishDiagnostics` 等）基础上，扩展以下自定义消息：
 
 1. **Notification `kb/updateWorkspace`**
-   - 方向：`kb-java` -> `kb-java-server`
+   - 方向：`kb-java` -> `kb-jvm-server`
    - 参数：`WorkspaceContext`
    - 语义：热更新指定 `workspaceId` 的源码根目录、Classpath 与 Sources JAR 索引，并触发已打开文档的重新诊断。
 2. **Notification `kb/removeWorkspace`**
-   - 方向：`kb-java` -> `kb-java-server`
+   - 方向：`kb-java` -> `kb-jvm-server`
    - 参数：`{ "workspaceId": "string" }`
 3. **Request `kb/resolveJarEntry`**
-   - 方向：`kb-java` -> `kb-java-server`（由 `kb-jar://` `TextDocumentContentProvider` 触发）
-   - 参数：`{ "uri": "kb-jar://..." }`
-   - 返回：`{ "content": "string", "decompiled": boolean, "sourceOrigin": "sources-jar | src-zip | vineflower" }`
+   - 方向：`kb-java` -> `kb-jvm-server`（由 `kb-jar://` / `kb-class://` / `kb-kt-jar://` `TextDocumentContentProvider` 触发）
+   - 参数：`{ "uri": "kb-jar://... | kb-kt-jar://..." }`
+   - 返回：`{ "content": "string", "decompiled": boolean, "sourceOrigin": "sources-jar | src-zip | vineflower | kotlin-metadata" }`
 4. **Request `kb/startDebugSession`**
-   - 方向：`kb-java` -> `kb-java-server`
+   - 方向：`kb-java` -> `kb-jvm-server`
    - 返回：`number`（每次调试会话独占的 `127.0.0.1` 临时端口）
    - 后续：VS Code 通过 `DebugAdapterServer` 连接该端口，使用标准 DAP 完成 `launch`、`setBreakpoints`、`configurationDone` 与 `stopped` 事件；调试器类型同时支持 `java` 与 `kb-java`
 
@@ -254,4 +255,4 @@ export interface KbWorkspaceBusApi {
    - 支持项目内跨文件类/方法/字段跳转；
    - 支持跨第三方 JAR 类/方法跳转，并通过 `kb/resolveJarEntry` 返回源码或 Vineflower 反编译源码；
    - 支持 JDK 标准库类（如 `java.lang.String`）跳转。
-5. `extensions/` 下四个 VS Code 扩展（`kb-workspace`、`kb-java`、`kb-gradle`、`kb-maven`）均可无报错通过 TypeScript 编译与打包检查。
+5. `extensions/` 下三个 VS Code 扩展（`kb-java`、`kb-gradle`、`kb-maven`）均可无报错通过 TypeScript 编译与打包检查。

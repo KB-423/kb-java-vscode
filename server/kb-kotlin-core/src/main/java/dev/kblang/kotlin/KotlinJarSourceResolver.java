@@ -3,10 +3,15 @@ package dev.kblang.kotlin;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
-import org.jetbrains.java.decompiler.main.decompiler.ConsoleDecompiler;
+import org.jetbrains.java.decompiler.main.Fernflower;
+import org.jetbrains.java.decompiler.main.extern.IContextSource;
 import org.jetbrains.java.decompiler.main.extern.IFernflowerLogger;
 import org.jetbrains.java.decompiler.main.extern.IFernflowerPreferences;
+import org.jetbrains.java.decompiler.main.extern.IResultSaver;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -15,13 +20,19 @@ import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -39,6 +50,7 @@ final class KotlinJarSourceResolver {
     private static final String JRT_PREFIX = PREFIX + "jrt/";
 
     private final Map<String, ResolveJarEntryResult> sourceCache = new ConcurrentHashMap<>();
+    private final Map<Path, Map<String, String>> sourcesJarIndexCache = new ConcurrentHashMap<>();
 
     static String toKotlinJarUri(String rawUri) {
         if (rawUri == null || rawUri.isBlank()) {
@@ -110,7 +122,15 @@ final class KotlinJarSourceResolver {
     }
 
     private ResolveJarEntryResult resolveJarFile(String uri) throws IOException {
-        String withoutScheme = uri.substring(PREFIX.length());
+        boolean forceJavaView = false;
+        String baseUri = uri;
+        int qIdx = uri.indexOf('?');
+        if (qIdx >= 0) {
+            String query = uri.substring(qIdx + 1);
+            forceJavaView = query.contains("view=java");
+            baseUri = uri.substring(0, qIdx);
+        }
+        String withoutScheme = baseUri.substring(PREFIX.length());
         int bang = withoutScheme.indexOf("!/");
         if (bang <= 0) {
             throw new IllegalArgumentException("Invalid Kotlin JAR URI: " + uri);
@@ -119,28 +139,74 @@ final class KotlinJarSourceResolver {
         String entryPath = withoutScheme.substring(bang + 2);
         String javaPath = toTopLevelJavaPath(entryPath);
 
-        Optional<String> source = Optional.empty();
-        Optional<Path> siblingSources = siblingSourcesJar(jarPath);
-        if (siblingSources.isPresent()) {
-            source = readEntryFromJar(siblingSources.get(), javaPath);
-        }
-        if (source.isEmpty()) {
-            source = readEntryFromJar(jarPath, javaPath);
-        }
-        if (source.isPresent()) {
-            return new ResolveJarEntryResult(source.get(), false, "sources-jar");
-        }
-
         String classPath = entryPath.endsWith(".java")
                 ? entryPath.substring(0, entryPath.length() - 5) + ".class"
+                : entryPath.endsWith(".kt")
+                ? entryPath.substring(0, entryPath.length() - 3) + ".class"
                 : entryPath;
-        byte[] bytes = readBytesFromJar(jarPath, classPath)
-                .orElseThrow(() -> new IOException(
-                        "Entry not found in " + jarPath + ": " + classPath
-                ));
+        Optional<byte[]> classBytesOpt = readBytesFromJar(jarPath, classPath);
+        String sourceFileAttr = classBytesOpt.map(KotlinJarSourceResolver::readSourceFileAttribute).orElse(null);
+
+        if (!forceJavaView) {
+            List<String> candidateSourceFiles = new ArrayList<>();
+            if (sourceFileAttr != null && !sourceFileAttr.isBlank()) {
+                candidateSourceFiles.add(sourceFileAttr);
+            }
+            if (classBytesOpt.isPresent()) {
+                for (String partInternal : KotlinMetadataStubRenderer.extractMultiFilePartNames(classBytesOpt.get())) {
+                    String partPath = partInternal.endsWith(".class") ? partInternal : partInternal + ".class";
+                    readBytesFromJar(jarPath, partPath)
+                            .map(KotlinJarSourceResolver::readSourceFileAttribute)
+                            .filter(s -> s != null && !s.isBlank())
+                            .ifPresent(candidateSourceFiles::add);
+                }
+            }
+
+            Optional<String> source = Optional.empty();
+            Optional<Path> siblingSources = siblingSourcesJar(jarPath);
+            if (siblingSources.isPresent()) {
+                for (String sf : candidateSourceFiles) {
+                    source = findSourceInJar(siblingSources.get(), entryPath, javaPath, sf);
+                    if (source.isPresent()) break;
+                }
+                if (source.isEmpty()) {
+                    source = findSourceInJar(siblingSources.get(), entryPath, javaPath, null);
+                }
+            }
+            if (source.isEmpty()) {
+                source = findSourceInJar(jarPath, entryPath, javaPath, sourceFileAttr);
+            }
+            if (source.isPresent()) {
+                return new ResolveJarEntryResult(source.get(), false, "sources-jar");
+            }
+        }
+
+        byte[] bytes = classBytesOpt.orElseThrow(() -> new IOException(
+                "Entry not found in " + jarPath + ": " + classPath
+        ));
+
+        // Dual-path decompilation: Kotlin .class defaults to fast @kotlin.Metadata declaration stub
+        if (!forceJavaView) {
+            Optional<String> ktStub = KotlinMetadataStubRenderer.render(
+                    classPath,
+                    bytes,
+                    entry -> {
+                        try {
+                            return readBytesFromJar(jarPath, entry);
+                        } catch (IOException ignored) {
+                            return Optional.empty();
+                        }
+                    }
+            );
+            if (ktStub.isPresent()) {
+                return new ResolveJarEntryResult(ktStub.get(), true, "kotlin-metadata");
+            }
+        }
+
+        Map<String, byte[]> innerClasses = readInnerClassBytesFromJar(jarPath, classPath);
         try {
             return new ResolveJarEntryResult(
-                    decompileClassBytes(classPath, bytes), true, "vineflower"
+                    decompileClassBytes(classPath, bytes, innerClasses), true, "vineflower"
             );
         } catch (IOException decompileError) {
             String outline = readJavapOutline(jarPath, classPath);
@@ -184,7 +250,7 @@ final class KotlinJarSourceResolver {
         }
         try {
             return new ResolveJarEntryResult(
-                    decompileClassBytes(classPath, Files.readAllBytes(classFile)),
+                    decompileClassBytes(classPath, Files.readAllBytes(classFile), Map.of()),
                     true,
                     "vineflower"
             );
@@ -313,48 +379,327 @@ final class KotlinJarSourceResolver {
         }
     }
 
-    private static String decompileClassBytes(String internalClassPath, byte[] classBytes)
-            throws IOException {
-        Path root = Files.createTempDirectory("kb-kotlin-vineflower-");
-        try {
-            Path input = root.resolve("in");
-            Path output = root.resolve("out");
-            Path classFile = input.resolve(internalClassPath);
-            Files.createDirectories(classFile.getParent());
-            Files.createDirectories(output);
-            Files.write(classFile, classBytes);
-
-            Map<String, Object> options = Map.of(
-                    IFernflowerPreferences.DECOMPILE_GENERIC_SIGNATURES, "1",
-                    IFernflowerPreferences.REMOVE_SYNTHETIC, "1",
-                    IFernflowerPreferences.INDENT_STRING, "    "
-            );
-            ConsoleDecompiler decompiler = new ConsoleDecompiler(
-                    output.toFile(), options, IFernflowerLogger.NO_OP
-            ) {
-            };
-            decompiler.addSource(classFile.toFile());
-            decompiler.decompileContext();
-
-            try (Stream<Path> files = Files.walk(output)) {
-                Path javaFile = files
-                        .filter(path -> path.toString().endsWith(".java"))
-                        .findFirst()
-                        .orElseThrow(() -> new IOException(
-                                "Vineflower produced no output for " + internalClassPath
-                        ));
-                return "// Decompiled by Vineflower\n"
-                        + Files.readString(javaFile, StandardCharsets.UTF_8);
+    private Optional<String> findSourceInJar(
+            Path jarPath,
+            String entryPath,
+            String javaPath,
+            String sourceFileAttr
+    ) throws IOException {
+        String pkgDir = "";
+        int lastSlash = entryPath.lastIndexOf('/');
+        if (lastSlash > 0) {
+            pkgDir = entryPath.substring(0, lastSlash + 1);
+        }
+        // 1. Exact SourceFile attribute match (e.g. kotlin/math/MathJVM.kt)
+        if (sourceFileAttr != null && !sourceFileAttr.isBlank()) {
+            String exact = pkgDir + sourceFileAttr;
+            Optional<String> hit = readEntryFromJar(jarPath, exact);
+            if (hit.isPresent()) return hit;
+            String mapped = resolveMultiplatformSourceEntry(jarPath, pkgDir, sourceFileAttr);
+            if (mapped != null) {
+                hit = readEntryFromJar(jarPath, mapped);
+                if (hit.isPresent()) return hit;
             }
-        } finally {
-            try (Stream<Path> files = Files.walk(root)) {
-                files.sorted(Comparator.reverseOrder()).forEach(path -> {
-                    try {
-                        Files.deleteIfExists(path);
+        }
+        // 2. Direct .kt / .java top-level path match
+        String ktPath = javaPath.endsWith(".java")
+                ? javaPath.substring(0, javaPath.length() - 5) + ".kt"
+                : javaPath;
+        Optional<String> ktHit = readEntryFromJar(jarPath, ktPath);
+        if (ktHit.isPresent()) return ktHit;
+        Optional<String> javaHit = readEntryFromJar(jarPath, javaPath);
+        if (javaHit.isPresent()) return javaHit;
+
+        String ktMapped = resolveMultiplatformSourceEntry(jarPath, pkgDir,
+                ktPath.substring(ktPath.lastIndexOf('/') + 1));
+        if (ktMapped != null) {
+            return readEntryFromJar(jarPath, ktMapped);
+        }
+        return Optional.empty();
+    }
+
+    private String resolveMultiplatformSourceEntry(Path jarPath, String pkgDir, String fileName) {
+        Map<String, String> idx = sourcesJarIndexCache.computeIfAbsent(jarPath, p -> {
+            Map<String, String> map = new LinkedHashMap<>();
+            if (!Files.isRegularFile(p)) return map;
+            try (JarFile jar = new JarFile(p.toFile())) {
+                Enumeration<JarEntry> en = jar.entries();
+                while (en.hasMoreElements()) {
+                    JarEntry je = en.nextElement();
+                    if (je.isDirectory()) continue;
+                    String name = je.getName();
+                    if (name.endsWith(".kt") || name.endsWith(".java")) {
+                        map.putIfAbsent(name, name);
+                        int slash = name.lastIndexOf('/');
+                        String base = slash >= 0 ? name.substring(slash + 1) : name;
+                        map.putIfAbsent("FILE:" + base, name);
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+            return map;
+        });
+        String suffix = "/" + pkgDir + fileName;
+        for (String full : idx.values()) {
+            if (full.endsWith(suffix) || full.equals(pkgDir + fileName)) {
+                return full;
+            }
+        }
+        return idx.get("FILE:" + fileName);
+    }
+
+    private static Map<String, byte[]> readInnerClassBytesFromJar(Path jarPath, String classPath) {
+        Map<String, byte[]> out = new LinkedHashMap<>();
+        if (!Files.isRegularFile(jarPath) || !classPath.endsWith(".class")) {
+            return out;
+        }
+        String prefix = classPath.substring(0, classPath.length() - 6) + "$";
+        try (JarFile jar = new JarFile(jarPath.toFile())) {
+            Enumeration<JarEntry> en = jar.entries();
+            while (en.hasMoreElements()) {
+                JarEntry je = en.nextElement();
+                String name = je.getName();
+                if (!je.isDirectory() && name.startsWith(prefix) && name.endsWith(".class")) {
+                    try (InputStream is = jar.getInputStream(je)) {
+                        out.put(name, is.readAllBytes());
                     } catch (IOException ignored) {
                     }
-                });
+                }
             }
+        } catch (IOException ignored) {
+        }
+        return out;
+    }
+
+    private static String readSourceFileAttribute(byte[] classBytes) {
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new ByteArrayInputStream(classBytes)))) {
+            if (in.readInt() != 0xCAFEBABE) return null;
+            in.readUnsignedShort(); // minor
+            in.readUnsignedShort(); // major
+            int cpCount = in.readUnsignedShort();
+            String[] utf8 = new String[cpCount];
+            for (int i = 1; i < cpCount; i++) {
+                int tag = in.readUnsignedByte();
+                switch (tag) {
+                    case 1 -> utf8[i] = in.readUTF();
+                    case 3, 4, 9, 10, 11, 12, 17, 18 -> in.skipBytes(4);
+                    case 5, 6 -> {
+                        in.skipBytes(8);
+                        i++;
+                    }
+                    case 7, 8, 16, 19, 20 -> in.skipBytes(2);
+                    case 15 -> in.skipBytes(3);
+                    default -> {
+                        return null;
+                    }
+                }
+            }
+            in.skipBytes(6); // access, this, super
+            int ifaces = in.readUnsignedShort();
+            in.skipBytes(ifaces * 2);
+            skipMembers(in); // fields
+            skipMembers(in); // methods
+            int attrCount = in.readUnsignedShort();
+            for (int i = 0; i < attrCount; i++) {
+                int nameIdx = in.readUnsignedShort();
+                int len = in.readInt();
+                if (nameIdx > 0 && nameIdx < utf8.length && "SourceFile".equals(utf8[nameIdx]) && len == 2) {
+                    int sfIdx = in.readUnsignedShort();
+                    return (sfIdx > 0 && sfIdx < utf8.length) ? utf8[sfIdx] : null;
+                }
+                in.skipBytes(len);
+            }
+        } catch (IOException ignored) {
+        }
+        return null;
+    }
+
+    private static void skipMembers(DataInputStream in) throws IOException {
+        int count = in.readUnsignedShort();
+        for (int i = 0; i < count; i++) {
+            in.skipBytes(6);
+            int attrs = in.readUnsignedShort();
+            for (int j = 0; j < attrs; j++) {
+                in.skipBytes(2);
+                int len = in.readInt();
+                in.skipBytes(len);
+            }
+        }
+    }
+
+    private static final String DECOMPILER_CACHE_VERSION = "vf-1.11.1-mem-v1";
+    private static final Path DISK_CACHE_DIR = Path.of(
+            System.getProperty("user.home", "."), ".cache", "kb-lang", "decompile"
+    );
+
+    private static String decompileClassBytes(
+            String internalClassPath,
+            byte[] classBytes,
+            Map<String, byte[]> innerClasses
+    ) throws IOException {
+        String cacheKey = computeDecompileCacheKey(internalClassPath, classBytes, innerClasses);
+        Optional<String> diskHit = readDiskCache(cacheKey);
+        if (diskHit.isPresent()) {
+            return diskHit.get();
+        }
+
+        Map<String, byte[]> entries = new LinkedHashMap<>();
+        String normalizedMain = normalizeClassPath(internalClassPath);
+        entries.put(normalizedMain, classBytes);
+        if (innerClasses != null) {
+            for (Map.Entry<String, byte[]> inner : innerClasses.entrySet()) {
+                entries.put(normalizeClassPath(inner.getKey()), inner.getValue());
+            }
+        }
+
+        Map<String, Object> options = Map.of(
+                IFernflowerPreferences.DECOMPILE_GENERIC_SIGNATURES, "1",
+                IFernflowerPreferences.REMOVE_SYNTHETIC, "1",
+                IFernflowerPreferences.BYTECODE_SOURCE_MAPPING, "1",
+                IFernflowerPreferences.INDENT_STRING, "    "
+        );
+
+        AtomicReference<String> captured = new AtomicReference<>();
+        String mainQualified = normalizedMain.endsWith(".class")
+                ? normalizedMain.substring(0, normalizedMain.length() - 6)
+                : normalizedMain;
+
+        IContextSource memorySource = new IContextSource() {
+            @Override
+            public String getName() {
+                return "kb-kotlin-memory";
+            }
+
+            @Override
+            public Entries getEntries() {
+                List<Entry> classes = new ArrayList<>(entries.size());
+                for (String key : entries.keySet()) {
+                    String base = key.endsWith(".class") ? key.substring(0, key.length() - 6) : key;
+                    classes.add(Entry.atBase(base));
+                }
+                return new Entries(classes, List.of(), List.of());
+            }
+
+            @Override
+            public InputStream getInputStream(String resource) {
+                String norm = normalizeClassPath(resource);
+                byte[] data = entries.get(norm);
+                if (data == null && !norm.endsWith(".class")) {
+                    data = entries.get(norm + ".class");
+                }
+                return data != null ? new ByteArrayInputStream(data) : null;
+            }
+
+            @Override
+            public IOutputSink createOutputSink(IResultSaver saver) {
+                return new IOutputSink() {
+                    @Override public void begin() {}
+                    @Override
+                    public void acceptClass(String qualifiedName, String fileName, String content, int[] mapping) {
+                        if (content == null) return;
+                        if (qualifiedName != null && qualifiedName.equals(mainQualified)) {
+                            captured.set(content);
+                        } else {
+                            captured.compareAndSet(null, content);
+                        }
+                    }
+                    @Override public void acceptDirectory(String directory) {}
+                    @Override public void acceptOther(String path) {}
+                    @Override public void close() {}
+                };
+            }
+        };
+
+        IResultSaver noopSaver = new IResultSaver() {
+            @Override public void saveFolder(String path) {}
+            @Override public void copyFile(String source, String path, String entryName) {}
+            @Override public void saveClassFile(String path, String qualifiedName, String entryName, String content, int[] mapping) {
+                if (content != null) captured.compareAndSet(null, content);
+            }
+            @Override public void createArchive(String path, String archiveName, Manifest manifest) {}
+            @Override public void saveDirEntry(String path, String archiveName, String entryName) {}
+            @Override public void copyEntry(String source, String path, String archiveName, String entryName) {}
+            @Override public void saveClassEntry(String path, String archiveName, String qualifiedName, String entryName, String content) {
+                if (content != null) captured.compareAndSet(null, content);
+            }
+            @Override public void closeArchive(String path, String archiveName) {}
+        };
+
+        Fernflower fernflower = new Fernflower(noopSaver, options, IFernflowerLogger.NO_OP);
+        try {
+            fernflower.addSource(memorySource);
+            fernflower.decompileContext();
+        } finally {
+            fernflower.clearContext();
+        }
+
+        String raw = captured.get();
+        if (raw == null || raw.isBlank()) {
+            throw new IOException("Vineflower produced no output for " + internalClassPath);
+        }
+        String result = "// Decompiled by Vineflower\n" + raw;
+        writeDiskCache(cacheKey, result);
+        return result;
+    }
+
+    private static String normalizeClassPath(String p) {
+        String s = p.replace('\\', '/');
+        while (s.startsWith("/")) {
+            s = s.substring(1);
+        }
+        return s;
+    }
+
+    private static String computeDecompileCacheKey(
+            String internalClassPath,
+            byte[] classBytes,
+            Map<String, byte[]> innerClasses
+    ) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(DECOMPILER_CACHE_VERSION.getBytes(StandardCharsets.UTF_8));
+            md.update((byte) 0);
+            md.update(internalClassPath.getBytes(StandardCharsets.UTF_8));
+            md.update((byte) 0);
+            md.update(classBytes);
+            if (innerClasses != null && !innerClasses.isEmpty()) {
+                for (Map.Entry<String, byte[]> e : innerClasses.entrySet()) {
+                    md.update((byte) 0);
+                    md.update(e.getKey().getBytes(StandardCharsets.UTF_8));
+                    md.update(e.getValue());
+                }
+            }
+            byte[] digest = md.digest();
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static Optional<String> readDiskCache(String cacheKey) {
+        if (cacheKey == null) return Optional.empty();
+        try {
+            Path file = DISK_CACHE_DIR.resolve(cacheKey.substring(0, 2)).resolve(cacheKey + ".java");
+            if (Files.isRegularFile(file)) {
+                return Optional.of(Files.readString(file, StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
+        return Optional.empty();
+    }
+
+    private static void writeDiskCache(String cacheKey, String content) {
+        if (cacheKey == null || content == null) return;
+        try {
+            Path dir = DISK_CACHE_DIR.resolve(cacheKey.substring(0, 2));
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve(cacheKey + ".java"), content, StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
         }
     }
 

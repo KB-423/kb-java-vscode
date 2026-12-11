@@ -42,6 +42,10 @@ public class KbKotlinLanguageServer implements LanguageServer, LanguageClientAwa
         this.workspaceService = new KbKotlinWorkspaceService(engine, textDocumentService);
     }
 
+    public KotlinCompilerEngine getEngine() {
+        return engine;
+    }
+
     @Override
     public CompletableFuture<InitializeResult> initialize(InitializeParams params) {
         ServerCapabilities capabilities = new ServerCapabilities();

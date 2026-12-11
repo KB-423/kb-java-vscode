@@ -1,8 +1,8 @@
 {
   "name": "kb-gradle",
   "displayName": "KB Gradle Support",
-  "description": "Gradle project analyzer client, built-in Kotlin/KTS language support, and IDEA-style Gradle tool window for kb-java",
-  "version": "0.1.0",
+  "description": "Gradle project analyzer client, Groovy DSL support, and IDEA-style Gradle tool window for KB Java & Kotlin",
+  "version": "0.2.0",
   "publisher": "kb-lang",
   "license": "Apache-2.0",
   "engines": {
@@ -13,7 +13,6 @@
     "Other"
   ],
   "activationEvents": [
-    "onLanguage:kotlin",
     "onLanguage:gradle-groovy",
     "workspaceContains:**/build.gradle",
     "workspaceContains:**/build.gradle.kts",
@@ -21,17 +20,11 @@
     "workspaceContains:**/settings.gradle.kts"
   ],
   "extensionDependencies": [
-    "kb-lang.kb-workspace"
+    "kb-lang.kb-java"
   ],
   "main": "./dist/extension.js",
   "contributes": {
     "languages": [
-      {
-        "id": "kotlin",
-        "aliases": ["Kotlin", "kotlin", "Gradle Kotlin DSL"],
-        "extensions": [".kt", ".kts", ".gradle.kts"],
-        "configuration": "./language-configuration.json"
-      },
       {
         "id": "gradle-groovy",
         "aliases": ["Gradle Groovy DSL", "Gradle"],
@@ -41,11 +34,6 @@
       }
     ],
     "grammars": [
-      {
-        "language": "kotlin",
-        "scopeName": "source.kotlin",
-        "path": "./syntaxes/kotlin.tmLanguage.json"
-      },
       {
         "language": "gradle-groovy",
         "scopeName": "source.gradle.groovy",
@@ -209,11 +197,6 @@
           "type": "number",
           "default": 0,
           "description": "Optional TCP port to connect to a running kb-gradle-server --socket instance (0 uses stdio)."
-        },
-        "kb.gradle.kotlinServerPath": {
-          "type": "string",
-          "default": "kb-kotlin-server",
-          "description": "Optional external kb-kotlin-server executable override. The backend bundled inside the extension is used by default."
         }
       }
     },
@@ -230,9 +213,8 @@
     "vscode:prepublish": "npm run build"
   },
   "dependencies": {
-    "@kb-lang/workspace-protocol": "0.1.0",
-    "vscode-jsonrpc": "^8.2.0",
-    "vscode-languageclient": "^9.0.1"
+    "@kb-lang/workspace-protocol": "0.2.0",
+    "vscode-jsonrpc": "^8.2.0"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
