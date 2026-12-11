@@ -1,5 +1,5 @@
 # Gradle
-server/.gradle/
+.gradle/
 server/**/build/
 
 # Node / VS Code extensions
