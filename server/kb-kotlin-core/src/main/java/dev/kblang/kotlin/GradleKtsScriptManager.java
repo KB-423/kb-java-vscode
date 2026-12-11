@@ -23,17 +23,40 @@ import org.jetbrains.kotlin.config.CompilerConfiguration;
 import org.jetbrains.kotlin.container.DslKt;
 import org.jetbrains.kotlin.container.StorageComponentContainer;
 import org.jetbrains.kotlin.descriptors.ClassDescriptor;
+import org.jetbrains.kotlin.descriptors.ClassifierDescriptor;
 import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
 import org.jetbrains.kotlin.descriptors.FunctionDescriptor;
 import org.jetbrains.kotlin.descriptors.ModuleDescriptor;
+import org.jetbrains.kotlin.descriptors.PropertyDescriptor;
+import org.jetbrains.kotlin.descriptors.VariableDescriptor;
 import org.jetbrains.kotlin.extensions.CompilerConfigurationExtension;
 import org.jetbrains.kotlin.extensions.StorageComponentContainerContributor;
 import org.jetbrains.kotlin.cli.FrontendConfigurationKeysKt;
 import org.jetbrains.kotlin.name.FqName;
 import org.jetbrains.kotlin.platform.TargetPlatform;
+import org.jetbrains.kotlin.psi.Call;
+import org.jetbrains.kotlin.psi.KtBinaryExpression;
+import org.jetbrains.kotlin.psi.KtExpression;
+import org.jetbrains.kotlin.psi.KtModifierListOwner;
+import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression;
+import org.jetbrains.kotlin.resolve.BindingContext;
+import org.jetbrains.kotlin.resolve.BindingContextUtils;
+import org.jetbrains.kotlin.resolve.calls.context.TemporaryTraceAndCache;
+import org.jetbrains.kotlin.resolve.calls.results.OverloadResolutionResults;
+import org.jetbrains.kotlin.resolve.calls.results.OverloadResolutionResultsUtil;
+import org.jetbrains.kotlin.resolve.calls.util.CallMaker;
+import org.jetbrains.kotlin.resolve.extensions.AssignResolutionAltererExtension;
 import org.jetbrains.kotlin.resolve.extensions.ExtraImportsProviderExtension;
 import org.jetbrains.kotlin.resolve.extensions.SyntheticResolveExtension;
 import org.jetbrains.kotlin.resolve.sam.SamWithReceiverResolver;
+import org.jetbrains.kotlin.resolve.scopes.LexicalWritableScope;
+import org.jetbrains.kotlin.resolve.scopes.receivers.ExpressionReceiver;
+import org.jetbrains.kotlin.types.TypeUtils;
+import org.jetbrains.kotlin.types.expressions.ExpressionTypingComponents;
+import org.jetbrains.kotlin.types.expressions.ExpressionTypingContext;
+import org.jetbrains.kotlin.types.expressions.KotlinTypeInfo;
+import org.jetbrains.kotlin.types.expressions.OperatorConventions;
+import org.jetbrains.kotlin.types.typeUtil.TypeUtilsKt;
 import org.jetbrains.kotlin.scripting.compiler.plugin.ScriptingCompilerConfigurationExtension;
 import org.jetbrains.kotlin.scripting.compiler.plugin.definitions.CliScriptDefinitionProvider;
 import org.jetbrains.kotlin.scripting.configuration.ScriptingConfigurationKeys;
@@ -342,6 +365,10 @@ final class GradleKtsScriptManager {
                     StorageComponentContainerContributor.Companion,
                     createSamWithReceiverContributor(scriptDef)
             );
+            storage.registerExtension(
+                    AssignResolutionAltererExtension.Companion,
+                    createGradleAssignResolutionAlterer()
+            );
         }
     }
 
@@ -358,6 +385,14 @@ final class GradleKtsScriptManager {
         StorageComponentContainerContributor.Companion.registerExtension(
                 env.getProject(),
                 createSamWithReceiverContributor(scriptDef)
+        );
+        if (!env.getProject().getExtensionArea().hasExtensionPoint(
+                AssignResolutionAltererExtension.Companion.getExtensionPointName().getName())) {
+            AssignResolutionAltererExtension.Companion.registerExtensionPoint(env.getProject());
+        }
+        AssignResolutionAltererExtension.Companion.registerExtension(
+                env.getProject(),
+                createGradleAssignResolutionAlterer()
         );
         if (env.getProject() instanceof MockProject mockProject) {
             if (ScriptDefinitionProvider.Companion.getServiceIfCreated(mockProject) == null) {
@@ -416,6 +451,106 @@ final class GradleKtsScriptManager {
             }
         }
         return null;
+    }
+
+    private static final FqName GRADLE_ASSIGNMENT_ANNOTATION =
+            new FqName("org.gradle.api.SupportsKotlinAssignmentOverloading");
+
+    private static AssignResolutionAltererExtension createGradleAssignResolutionAlterer() {
+        List<String> annotations = List.of(GRADLE_ASSIGNMENT_ANNOTATION.asString());
+        return new AssignResolutionAltererExtension() {
+            @Override
+            public List<String> getAnnotationFqNames(KtModifierListOwner modifierListOwner) {
+                return annotations;
+            }
+
+            @Override
+            public boolean needOverloadAssign(
+                    KtBinaryExpression expression,
+                    org.jetbrains.kotlin.types.KotlinType leftType,
+                    BindingContext bindingContext
+            ) {
+                if (expression == null || leftType == null || bindingContext == null) {
+                    return false;
+                }
+                VariableDescriptor varDesc = BindingContextUtils.extractVariableFromResolvedCall(
+                        bindingContext, expression.getLeft()
+                );
+                if (!(varDesc instanceof PropertyDescriptor prop) || prop.isVar()) {
+                    return false;
+                }
+                return supportsGradleAssignment(leftType);
+            }
+
+            @Override
+            public KotlinTypeInfo resolveAssign(
+                    BindingContext bindingContext,
+                    KtBinaryExpression expression,
+                    KtExpression leftOperand,
+                    KtExpression left,
+                    KotlinTypeInfo leftInfo,
+                    ExpressionTypingContext context,
+                    ExpressionTypingComponents components,
+                    LexicalWritableScope scope
+            ) {
+                org.jetbrains.kotlin.types.KotlinType leftType = leftInfo != null ? leftInfo.getType() : null;
+                if (leftType == null) {
+                    return null;
+                }
+                if (leftOperand instanceof KtSafeQualifiedExpression) {
+                    leftType = TypeUtilsKt.makeNotNullable(leftType);
+                }
+                ExpressionReceiver receiver = ExpressionReceiver.Companion.create(
+                        left, leftType, context.trace.getBindingContext()
+                );
+                TemporaryTraceAndCache tempTrace = TemporaryTraceAndCache.create(
+                        context, "trace to check assignment operation like '=' for", expression
+                );
+                ExpressionTypingContext newContext = (ExpressionTypingContext)
+                        ((ExpressionTypingContext) context.replaceTraceAndCache(tempTrace)).replaceScope(scope);
+                Call call = CallMaker.makeCallWithExpressions(
+                        expression,
+                        receiver,
+                        null,
+                        expression.getOperationReference(),
+                        java.util.Collections.singletonList(expression.getRight())
+                );
+                OverloadResolutionResults<FunctionDescriptor> results =
+                        components.callResolver.resolveCallWithGivenName(
+                                newContext,
+                                call,
+                                expression.getOperationReference(),
+                                OperatorConventions.ASSIGN_METHOD
+                        );
+                org.jetbrains.kotlin.types.KotlinType resultType = OverloadResolutionResultsUtil.getResultingType(results, context);
+                if (results.isSuccess() && resultType != null) {
+                    tempTrace.commit();
+                    if (TypeUtilsKt.isUnit(resultType)) {
+                        return leftInfo.replaceType(resultType);
+                    }
+                }
+                return null;
+            }
+        };
+    }
+
+    private static boolean supportsGradleAssignment(org.jetbrains.kotlin.types.KotlinType type) {
+        if (hasGradleAssignmentAnnotation(type)) {
+            return true;
+        }
+        for (org.jetbrains.kotlin.types.KotlinType superType : TypeUtils.getAllSupertypes(type)) {
+            if (hasGradleAssignmentAnnotation(superType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasGradleAssignmentAnnotation(org.jetbrains.kotlin.types.KotlinType type) {
+        if (type == null) return false;
+        ClassifierDescriptor decl = type.getConstructor().getDeclarationDescriptor();
+        if (decl == null) return false;
+        return decl.getAnnotations().hasAnnotation(GRADLE_ASSIGNMENT_ANNOTATION);
     }
 
     private static StorageComponentContainerContributor createSamWithReceiverContributor(ScriptDefinition scriptDef) {

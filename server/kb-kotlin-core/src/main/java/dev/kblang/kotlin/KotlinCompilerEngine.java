@@ -14,6 +14,14 @@ import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.plugin.SharedDocumentStore;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
+import dev.kblang.kotlin.k2.K2AnalysisFacade;
+import dev.kblang.kotlin.k2.K2DefinitionResult;
+import dev.kblang.kotlin.k2.K2Diagnostic;
+import dev.kblang.kotlin.k2.K2HoverInfo;
+import dev.kblang.kotlin.k2.K2ResolvedSymbol;
+import dev.kblang.kotlin.k2.K2ScopeCandidate;
+import dev.kblang.kotlin.k2.K2WorkspaceSpec;
+import dev.kblang.kotlin.k2.K2WorkspaceSpecBuilder;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionItemKind;
 import org.eclipse.lsp4j.Diagnostic;
@@ -246,6 +254,8 @@ public class KotlinCompilerEngine {
     private volatile boolean syncInProgress = false;
     private final Object compileLock = new Object();
     private final Object syntaxEnvironmentLock = new Object();
+    private final Object k2FacadeLock = new Object();
+    private final Map<String, K2AnalysisFacade> k2Facades = new ConcurrentHashMap<>();
     private final Map<URI, CachedKotlinSnapshot> snapshotCache = new ConcurrentHashMap<>();
     private final Map<String, String> gradleDslOwnerUriCache = new ConcurrentHashMap<>();
     private final Map<Integer, URLClassLoader> semanticClassLoaders = new ConcurrentHashMap<>();
@@ -271,6 +281,7 @@ public class KotlinCompilerEngine {
 
     public void trimMemory() {
         clearSnapshotCache();
+        clearK2Facades();
         clearSemanticClasspathCaches();
     }
 
@@ -315,6 +326,7 @@ public class KotlinCompilerEngine {
             workspaces.put(context.getWorkspaceId(), context);
             stateRevision.incrementAndGet();
             clearSnapshotCache();
+            clearK2Facades();
             gradleDslOwnerUriCache.clear();
             clearSemanticClasspathCaches();
             globalIndex.reindexWorkspaceSourcesSync(workspaces.values());
@@ -327,6 +339,7 @@ public class KotlinCompilerEngine {
             workspaces.remove(workspaceId);
             stateRevision.incrementAndGet();
             clearSnapshotCache();
+            clearK2Facades();
             gradleDslOwnerUriCache.clear();
             clearSemanticClasspathCaches();
             globalIndex.reindexWorkspaceSourcesSync(workspaces.values());
@@ -454,6 +467,39 @@ public class KotlinCompilerEngine {
             return List.of();
         }
         boolean isKts = normalized.toString().endsWith(".kts");
+        boolean workspaceReady = !syncInProgress && !workspaces.isEmpty();
+
+        // K2 Analysis API primary path for workspace .kt files
+        if (!isKts && workspaceReady) {
+            K2AnalysisFacade k2 = getOrCreateK2Facade(normalized);
+            if (k2 != null) {
+                try {
+                    Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+                    List<Diagnostic> k2Result = new ArrayList<>(diagnoseSyntax(normalized));
+                    String unsaved = unsavedContentIfOpen(normalized, text);
+                    for (K2Diagnostic diag : k2.collectDiagnostics(filePath, unsaved)) {
+                        DiagnosticSeverity sev = switch (diag.severity()) {
+                            case "ERROR" -> DiagnosticSeverity.Error;
+                            case "WARNING" -> DiagnosticSeverity.Warning;
+                            default -> DiagnosticSeverity.Information;
+                        };
+                        int start = Math.max(0, Math.min(diag.startOffset(), text.length()));
+                        int end = Math.max(start, Math.min(diag.endOffset(), text.length()));
+                        Range r = offsetRangeToLsp(text, new TextRange(start, end));
+                        String msg = (diag.message() != null && !diag.message().isBlank())
+                                ? diag.message()
+                                : diag.factoryName();
+                        Diagnostic lspDiag = new Diagnostic(r, msg, sev, "kotlinc");
+                        lspDiag.setCode(diag.factoryName());
+                        k2Result.add(lspDiag);
+                    }
+                    return k2Result;
+                } catch (Exception e) {
+                    System.err.println("[kb-kotlin-server] K2 diagnose fallback: " + e.getMessage());
+                }
+            }
+        }
+
         List<Diagnostic> result = new ArrayList<>();
 
         try (Session session = analyze(normalized)) {
@@ -474,7 +520,6 @@ public class KotlinCompilerEngine {
 
             // 2. Include compiler semantic diagnostics only when workspace sync is ready and (for .gradle.kts)
             //    a real Gradle ScriptDefinition template was loaded (not the ScriptTemplateWithArgs fallback).
-            boolean workspaceReady = !syncInProgress && !workspaces.isEmpty();
             boolean enableSemantic = workspaceReady && (!isKts
                     || (GradleKtsScriptManager.isGradleKts(normalized)
                             && target.isScript()
@@ -548,6 +593,11 @@ public class KotlinCompilerEngine {
             );
             if (gradleDsl.isPresent()) {
                 return gradleDsl;
+            }
+        } else {
+            Optional<DefinitionTarget> k2Def = resolveDefinitionWithK2(normalized, text, position, offset);
+            if (k2Def.isPresent()) {
+                return k2Def;
             }
         }
 
@@ -901,6 +951,13 @@ public class KotlinCompilerEngine {
             return null;
         }
 
+        if (!normalized.toString().endsWith(".kts")) {
+            Hover k2Hover = hoverWithK2(normalized, text, position, offset);
+            if (k2Hover != null) {
+                return k2Hover;
+            }
+        }
+
         try (Session session = analyze(normalized)) {
             KtFile target = session.targetFile();
             if (target == null) {
@@ -1007,6 +1064,37 @@ public class KotlinCompilerEngine {
 
         List<CompletionItem> items = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
+
+        // K2 Analysis API primary path for workspace .kt dot-member and scope completion
+        if (!normalized.toString().endsWith(".kts")) {
+            K2AnalysisFacade k2 = getOrCreateK2Facade(normalized);
+            if (k2 != null) {
+                try {
+                    Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+                    int rawOffset = positionToOffset(text, position);
+                    int dotIdx = before.lastIndexOf('.');
+                    if (dotIdx > 0 && rawOffset >= 0) {
+                        for (K2ScopeCandidate c : k2.collectMemberCandidates(filePath, text, rawOffset, prefix)) {
+                            if (seen.add("K2M:" + c.name())) {
+                                items.add(toCompletionItem(c));
+                            }
+                        }
+                        items.addAll(KotlinPostfixProvider.provide(line, position.getLine(), dotIdx, prefix));
+                        if (!items.isEmpty()) {
+                            return items;
+                        }
+                    } else if (rawOffset >= 0) {
+                        for (K2ScopeCandidate c : k2.collectScopeCandidates(filePath, text, rawOffset, prefix)) {
+                            if (seen.add("L:" + c.name())) {
+                                items.add(toCompletionItem(c));
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    System.err.println("[kb-kotlin-server] K2 complete fallback: " + e.getMessage());
+                }
+            }
+        }
 
         try (Session session = analyze(normalized)) {
             KtFile target = session.targetFile();
@@ -1563,6 +1651,187 @@ public class KotlinCompilerEngine {
             }
             return fresh;
         }
+    }
+
+    private void clearK2Facades() {
+        synchronized (k2FacadeLock) {
+            for (K2AnalysisFacade facade : k2Facades.values()) {
+                try {
+                    facade.close();
+                } catch (Exception ignored) {
+                }
+            }
+            k2Facades.clear();
+        }
+    }
+
+    private K2AnalysisFacade getOrCreateK2Facade(URI normalizedUri) {
+        if (normalizedUri == null || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return null;
+        }
+        String raw = normalizedUri.toString();
+        if (!raw.endsWith(".kt")) {
+            return null;
+        }
+        Path filePath;
+        try {
+            filePath = Path.of(normalizedUri).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return null;
+        }
+        WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
+        if (ws == null || ws.getWorkspaceId() == null) {
+            return null;
+        }
+        K2AnalysisFacade facade = k2Facades.get(ws.getWorkspaceId());
+        if (facade == null) {
+            synchronized (k2FacadeLock) {
+                facade = k2Facades.get(ws.getWorkspaceId());
+                if (facade == null) {
+                    try {
+                        Path jdkHome = Path.of(System.getProperty("java.home"));
+                        File stdlib = locateBundledKotlinStdlib();
+                        List<Path> extraStdlib = (stdlib != null && stdlib.exists())
+                                ? List.of(stdlib.toPath())
+                                : List.of();
+                        K2WorkspaceSpec spec = K2WorkspaceSpecBuilder.fromWorkspaceContext(
+                                ws, jdkHome, extraStdlib, false
+                        );
+                        if (spec.modules().isEmpty()) {
+                            return null;
+                        }
+                        facade = K2AnalysisFacade.create(spec);
+                        k2Facades.put(ws.getWorkspaceId(), facade);
+                    } catch (Exception e) {
+                        System.err.println("[kb-kotlin-server] K2AnalysisFacade init failed: " + e.getMessage());
+                        return null;
+                    }
+                }
+            }
+        }
+        return facade.getIndexedKotlinFiles().contains(filePath) ? facade : null;
+    }
+
+    private String unsavedContentIfOpen(URI normalized, String currentText) {
+        if (sharedDocumentStore != null && sharedDocumentStore.getOpenContent(normalized).isPresent()) {
+            return currentText;
+        }
+        return openDocuments.containsKey(normalized) ? currentText : null;
+    }
+
+    private Optional<DefinitionTarget> resolveDefinitionWithK2(
+            URI normalized,
+            String text,
+            Position position,
+            int offset
+    ) {
+        K2AnalysisFacade k2 = getOrCreateK2Facade(normalized);
+        if (k2 == null) {
+            return Optional.empty();
+        }
+        try {
+            Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+            Optional<K2DefinitionResult> defOpt = k2.resolveDefinitionAt(
+                    filePath, unsavedContentIfOpen(normalized, text), offset
+            );
+            if (defOpt.isEmpty() || defOpt.get().symbols().isEmpty()) {
+                return Optional.empty();
+            }
+            K2DefinitionResult def = defOpt.get();
+            int originStart = Math.max(0, Math.min(def.originStartOffset(), text.length()));
+            int originEnd = Math.max(originStart, Math.min(def.originEndOffset(), text.length()));
+            Range lspOriginRange = offsetRangeToLsp(text, new TextRange(originStart, originEnd));
+            if (!isSingleLineRange(lspOriginRange) || !containsPosition(lspOriginRange, position)) {
+                return Optional.empty();
+            }
+
+            K2ResolvedSymbol chosen = def.symbols().stream()
+                    .filter(s -> s.targetFile() != null && Files.isRegularFile(s.targetFile()))
+                    .findFirst()
+                    .orElse(def.symbols().get(0));
+
+            if (chosen.targetFile() != null && Files.isRegularFile(chosen.targetFile())) {
+                URI targetUri = normalizeUri(chosen.targetFile().toUri());
+                String targetText = readCurrentContent(targetUri);
+                if (targetText != null) {
+                    int tStart = Math.max(0, Math.min(chosen.targetOffset(), targetText.length()));
+                    int tEnd = Math.max(tStart, Math.min(chosen.targetEndOffset(), targetText.length()));
+                    Range selRange = offsetRangeToLsp(targetText, new TextRange(tStart, tEnd));
+                    return Optional.of(new DefinitionTarget(
+                            chosen.targetFile().toUri().toString(),
+                            selRange,
+                            selRange,
+                            lspOriginRange
+                    ));
+                }
+            }
+            if (chosen.jarEntryUri() != null && !chosen.jarEntryUri().isBlank()) {
+                Range zero = new Range(new Position(0, 0), new Position(0, 0));
+                return Optional.of(new DefinitionTarget(
+                        chosen.jarEntryUri(),
+                        zero,
+                        zero,
+                        lspOriginRange
+                ));
+            }
+        } catch (Exception e) {
+            System.err.println("[kb-kotlin-server] K2 definition fallback: " + e.getMessage());
+        }
+        return Optional.empty();
+    }
+
+    private Hover hoverWithK2(URI normalized, String text, Position position, int offset) {
+        K2AnalysisFacade k2 = getOrCreateK2Facade(normalized);
+        if (k2 == null) {
+            return null;
+        }
+        try {
+            Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+            Optional<K2HoverInfo> infoOpt = k2.hoverAt(
+                    filePath, unsavedContentIfOpen(normalized, text), offset
+            );
+            if (infoOpt.isEmpty() || infoOpt.get().signatures().isEmpty()) {
+                return null;
+            }
+            K2HoverInfo info = infoOpt.get();
+            int start = Math.max(0, Math.min(info.startOffset(), text.length()));
+            int end = Math.max(start, Math.min(info.endOffset(), text.length()));
+            Range hoverRange = offsetRangeToLsp(text, new TextRange(start, end));
+            if (!isSingleLineRange(hoverRange) || !containsPosition(hoverRange, position)) {
+                return null;
+            }
+            List<String> sigs = info.signatures();
+            StringBuilder rendered = new StringBuilder();
+            int limit = Math.min(sigs.size(), 6);
+            for (int i = 0; i < limit; i++) {
+                if (i > 0) rendered.append("\n");
+                rendered.append(sigs.get(i));
+            }
+            if (sigs.size() > limit) {
+                rendered.append("\n// ... and ").append(sigs.size() - limit).append(" more overloads");
+            }
+            return new Hover(new MarkupContent(MarkupKind.MARKDOWN, "```kotlin\n" + rendered + "\n```"), hoverRange);
+        } catch (Exception e) {
+            System.err.println("[kb-kotlin-server] K2 hover fallback: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static CompletionItem toCompletionItem(K2ScopeCandidate c) {
+        CompletionItem item = new CompletionItem(c.name());
+        item.setKind(switch (c.kind()) {
+            case "FUNCTION" -> CompletionItemKind.Function;
+            case "CONSTRUCTOR" -> CompletionItemKind.Constructor;
+            case "PROPERTY" -> CompletionItemKind.Property;
+            case "VARIABLE" -> CompletionItemKind.Variable;
+            case "CLASS", "TYPEALIAS" -> CompletionItemKind.Class;
+            case "PACKAGE" -> CompletionItemKind.Module;
+            default -> CompletionItemKind.Text;
+        });
+        if (c.detail() != null && !c.detail().isBlank()) {
+            item.setDetail(c.detail());
+        }
+        return item;
     }
 
     private void clearSnapshotCache() {

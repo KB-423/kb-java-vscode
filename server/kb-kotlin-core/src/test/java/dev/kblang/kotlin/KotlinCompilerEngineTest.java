@@ -456,6 +456,8 @@ class KotlinCompilerEngineTest {
                         println(project.name)
                     }
                 }
+                val targetProp = objects.property(String::class.java)
+                targetProp = "JVM_17"
                 """;
         Files.writeString(buildKts, buildText);
 

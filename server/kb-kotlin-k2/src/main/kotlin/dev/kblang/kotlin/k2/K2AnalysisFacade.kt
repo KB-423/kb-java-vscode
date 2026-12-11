@@ -7,6 +7,7 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiMethod
+import com.intellij.psi.PsiNameIdentifierOwner
 import com.intellij.psi.util.PsiTreeUtil
 import org.jetbrains.kotlin.analysis.api.KaExperimentalApi
 import org.jetbrains.kotlin.analysis.api.KaSession
@@ -53,14 +54,19 @@ import java.nio.file.Path
 import java.util.Optional
 
 /**
- * Thin Kotlin facade wrapping Kotlin K2 Analysis API Standalone (2.5.0) and exposing
- * clean, pure-Java DTOs for {@code kb-kotlin-core}.
- */
+* Thin Kotlin facade wrapping Kotlin K2 Analysis API Standalone (2.5.0) and exposing
+* clean, pure-Java DTOs for {@code kb-kotlin-core}.
+*/
 class K2AnalysisFacade private constructor(
     private val disposable: Disposable,
     private val session: StandaloneAnalysisAPISession,
     private val filesByPath: Map<Path, KtFile>
 ) : AutoCloseable {
+
+    private val sessionLock = Any()
+
+    @Volatile
+    private var closed = false
 
     companion object {
         @JvmStatic
@@ -74,8 +80,8 @@ class K2AnalysisFacade private constructor(
                 val session = buildStandaloneAnalysisAPISession(projectDisposable = disposable) {
                     if (spec.scripts.isNotEmpty()) {
                         registerProjectService(
-                            ScriptDefinitionProvider::class.java,
-                            CliScriptDefinitionProvider()
+                        ScriptDefinitionProvider::class.java,
+                        CliScriptDefinitionProvider()
                         )
                     }
                     buildKtModuleProvider {
@@ -139,7 +145,7 @@ class K2AnalysisFacade private constructor(
                             val normScript = scriptSpec.scriptFile.toAbsolutePath().normalize()
                             if (!Files.isRegularFile(normScript)) continue
                             val vf = coreApplicationEnvironment.localFileSystem
-                                .findFileByNioFile(normScript) ?: continue
+                            .findFileByNioFile(normScript) ?: continue
                             val ktFile = PsiManager.getInstance(project).findFile(vf) as? KtFile ?: continue
                             scriptKtFiles[normScript] = ktFile
                             addModule(buildKtScriptModule {
@@ -180,25 +186,25 @@ class K2AnalysisFacade private constructor(
     fun getIndexedKotlinFiles(): Set<Path> = filesByPath.keys
 
     fun collectDiagnostics(filePath: Path): List<K2Diagnostic> =
-        collectDiagnostics(filePath, null)
+    collectDiagnostics(filePath, null)
 
     fun collectDiagnostics(filePath: Path, unsavedContent: String?): List<K2Diagnostic> {
         return withAnalyzedFile(filePath, unsavedContent, emptyList()) { ktFile ->
             ktFile.collectDiagnostics(KaDiagnosticCheckerFilter.ONLY_COMMON_CHECKERS).map { diag ->
                 val range = diag.psi.textRange
                 K2Diagnostic(
-                    range?.startOffset ?: 0,
-                    range?.endOffset ?: 0,
-                    diag.severity.name,
-                    diag.factoryName,
-                    diag.defaultMessage
+                range?.startOffset ?: 0,
+                range?.endOffset ?: 0,
+                diag.severity.name,
+                diag.factoryName,
+                diag.defaultMessage
                 )
             }
         }
     }
 
     fun resolveSymbolsAt(filePath: Path, offset: Int): List<K2ResolvedSymbol> =
-        resolveSymbolsAt(filePath, null, offset)
+    resolveSymbolsAt(filePath, null, offset)
 
     fun resolveSymbolsAt(filePath: Path, unsavedContent: String?, offset: Int): List<K2ResolvedSymbol> {
         return withAnalyzedFile(filePath, unsavedContent, emptyList()) { ktFile ->
@@ -207,8 +213,24 @@ class K2AnalysisFacade private constructor(
         }
     }
 
+    fun resolveDefinitionAt(filePath: Path, unsavedContent: String?, offset: Int): Optional<K2DefinitionResult> {
+        return withAnalyzedFile(filePath, unsavedContent, Optional.empty()) { ktFile ->
+            val target = findResolvableElement(ktFile, offset) ?: return@withAnalyzedFile Optional.empty()
+            val range = when (target) {
+                is KtNamedDeclaration -> target.nameIdentifier?.textRange ?: target.textRange
+                else -> target.textRange
+            } ?: return@withAnalyzedFile Optional.empty()
+            val resolved = resolveElementSymbols(target).map { toResolvedSymbol(it) }
+            if (resolved.isEmpty()) {
+                Optional.empty()
+            } else {
+                Optional.of(K2DefinitionResult(range.startOffset, range.endOffset, resolved))
+            }
+        }
+    }
+
     fun hoverAt(filePath: Path, offset: Int): Optional<K2HoverInfo> =
-        hoverAt(filePath, null, offset)
+    hoverAt(filePath, null, offset)
 
     fun hoverAt(filePath: Path, unsavedContent: String?, offset: Int): Optional<K2HoverInfo> {
         return withAnalyzedFile(filePath, unsavedContent, Optional.empty()) { ktFile ->
@@ -219,9 +241,9 @@ class K2AnalysisFacade private constructor(
             } ?: return@withAnalyzedFile Optional.empty()
 
             val signatures = resolveElementSymbols(target)
-                .map { renderSignature(it) }
-                .filter { it.isNotBlank() }
-                .distinct()
+            .map { renderSignature(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
             if (signatures.isEmpty()) {
                 Optional.empty()
             } else {
@@ -231,14 +253,14 @@ class K2AnalysisFacade private constructor(
     }
 
     fun collectScopeCandidates(filePath: Path, offset: Int, prefix: String): List<K2ScopeCandidate> =
-        collectScopeCandidates(filePath, null, offset, prefix)
+    collectScopeCandidates(filePath, null, offset, prefix)
 
     @OptIn(KaExperimentalApi::class)
     fun collectScopeCandidates(
-        filePath: Path,
-        unsavedContent: String?,
-        offset: Int,
-        prefix: String
+    filePath: Path,
+    unsavedContent: String?,
+    offset: Int,
+    prefix: String
     ): List<K2ScopeCandidate> {
         val lowerPrefix = prefix.lowercase()
         return withAnalyzedFile(filePath, unsavedContent, emptyList()) { ktFile ->
@@ -264,15 +286,15 @@ class K2AnalysisFacade private constructor(
     }
 
     /**
-     * Completes member properties/functions after {@code .} or {@code ?.} using Dummy Identifier
-     * injection so incomplete expressions like {@code user.} or {@code CoreUtil.} parse cleanly.
-     */
+    * Completes member properties/functions after {@code .} or {@code ?.} using Dummy Identifier
+    * injection so incomplete expressions like {@code user.} or {@code CoreUtil.} parse cleanly.
+    */
     @OptIn(KaExperimentalApi::class)
     fun collectMemberCandidates(
-        filePath: Path,
-        unsavedContent: String?,
-        offset: Int,
-        prefix: String
+    filePath: Path,
+    unsavedContent: String?,
+    offset: Int,
+    prefix: String
     ): List<K2ScopeCandidate> {
         val original = findKtFile(filePath) ?: return emptyList()
         val baseText = unsavedContent ?: original.text
@@ -283,9 +305,9 @@ class K2AnalysisFacade private constructor(
         return withAnalyzedFile(filePath, dummyText, emptyList()) { ktFile ->
             val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile emptyList()
             val qualified: KtQualifiedExpression =
-                PsiTreeUtil.getParentOfType(leaf, KtDotQualifiedExpression::class.java, false)
-                    ?: PsiTreeUtil.getParentOfType(leaf, KtSafeQualifiedExpression::class.java, false)
-                    ?: return@withAnalyzedFile emptyList()
+            PsiTreeUtil.getParentOfType(leaf, KtDotQualifiedExpression::class.java, false)
+            ?: PsiTreeUtil.getParentOfType(leaf, KtSafeQualifiedExpression::class.java, false)
+            ?: return@withAnalyzedFile emptyList()
 
             val receiver = qualified.receiverExpression
             val seen = LinkedHashSet<String>()
@@ -312,9 +334,9 @@ class K2AnalysisFacade private constructor(
             // 2. Static / companion / class qualifier members (e.g. `CoreUtil.` or `JavaMathHelper.`)
             if (receiver is KtReferenceExpression) {
                 val resolvedClasses = receiver.references
-                    .filterIsInstance<KtReference>()
-                    .flatMap { it.resolveToSymbols() }
-                    .filterIsInstance<KaClassSymbol>()
+                .filterIsInstance<KtReference>()
+                .flatMap { it.resolveToSymbols() }
+                .filterIsInstance<KaClassSymbol>()
                 for (cls in resolvedClasses) {
                     collectFromSymbols(cls.staticMemberScope.declarations)
                     if (cls is KaNamedClassSymbol) {
@@ -336,28 +358,36 @@ class K2AnalysisFacade private constructor(
         defaultValue: R,
         action: KaSession.(KtFile) -> R
     ): R {
-        val original = findKtFile(filePath) ?: return defaultValue
-        if (unsavedContent == null) {
-            return analyze(original) { action(original) }
-        }
-        val factory = KtPsiFactory.contextual(original)
-        val copy = factory.createFile(original.name, unsavedContent)
-        return analyze(copy) {
-            action(copy)
+        synchronized(sessionLock) {
+            if (closed) return defaultValue
+            val original = findKtFile(filePath) ?: return defaultValue
+            if (unsavedContent == null) {
+                return analyze(original) { action(original) }
+            }
+            val factory = KtPsiFactory.contextual(original)
+            val copy = factory.createFile(original.name, unsavedContent)
+            return analyze(copy) {
+                action(copy)
+            }
         }
     }
 
     override fun close() {
-        Disposer.dispose(disposable)
+        synchronized(sessionLock) {
+            if (!closed) {
+                closed = true
+                Disposer.dispose(disposable)
+            }
+        }
     }
 
     private fun findKtFile(filePath: Path): KtFile? =
-        filesByPath[filePath.toAbsolutePath().normalize()]
+    filesByPath[filePath.toAbsolutePath().normalize()]
 
     private fun findContextKtElement(ktFile: KtFile, offset: Int): KtElement? {
         val clamped = offset.coerceIn(0, (ktFile.textLength - 1).coerceAtLeast(0))
         val leaf = ktFile.findElementAt(clamped)
-            ?: if (clamped > 0) ktFile.findElementAt(clamped - 1) else null
+        ?: if (clamped > 0) ktFile.findElementAt(clamped - 1) else null
         return PsiTreeUtil.getParentOfType(leaf, KtElement::class.java, false) ?: ktFile
     }
 
@@ -365,12 +395,12 @@ class K2AnalysisFacade private constructor(
         val textLen = ktFile.textLength
         if (textLen == 0) return null
         val candidates = listOf(offset, offset - 1)
-            .filter { it in 0 until textLen }
-            .mapNotNull { ktFile.findElementAt(it) }
+        .filter { it in 0 until textLen }
+        .mapNotNull { ktFile.findElementAt(it) }
 
         for (leaf in candidates) {
             val refExpr = PsiTreeUtil.getParentOfType(leaf, KtNameReferenceExpression::class.java, false)
-                ?: PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression::class.java, false)
+            ?: PsiTreeUtil.getParentOfType(leaf, KtReferenceExpression::class.java, false)
             if (refExpr != null) {
                 return refExpr
             }
@@ -385,8 +415,8 @@ class K2AnalysisFacade private constructor(
     private fun KaSession.resolveElementSymbols(element: KtElement): List<KaSymbol> {
         if (element is KtReferenceExpression) {
             val resolved = element.references
-                .filterIsInstance<KtReference>()
-                .flatMap { it.resolveToSymbols() }
+            .filterIsInstance<KtReference>()
+            .flatMap { it.resolveToSymbols() }
             if (resolved.isNotEmpty()) {
                 return resolved
             }
@@ -428,16 +458,22 @@ class K2AnalysisFacade private constructor(
             null
         }
         val jarEntryUri = if (isJarEntry) {
-            val normalizedJar = vPath?.replace('\\', '/')
+            val normalizedJar = vPath.replace('\\', '/')
             if (normalizedJar.startsWith("/")) "kb-kt-jar://$normalizedJar" else "kb-kt-jar:///$normalizedJar"
         } else {
             null
         }
-        val targetOffset = psi?.textOffset ?: 0
+        val nameRange = when (psi) {
+            is KtNamedDeclaration -> psi.nameIdentifier?.textRange
+            is PsiNameIdentifierOwner -> psi.nameIdentifier?.textRange
+            else -> null
+        }
+        val targetOffset = nameRange?.startOffset ?: (psi?.textOffset ?: 0)
+        val targetEndOffset = nameRange?.endOffset ?: (targetOffset + name.length)
         val isJava = psi is PsiMethod || psi is PsiClass || psi is PsiField
-                || (psi?.containingFile?.name?.endsWith(".java") == true)
+        || (psi?.containingFile?.name?.endsWith(".java") == true)
 
-        return K2ResolvedSymbol(kind, name, fqName, signature, targetPath, targetOffset, isJava, jarEntryUri)
+        return K2ResolvedSymbol(kind, name, fqName, signature, targetPath, targetOffset, targetEndOffset, isJava, jarEntryUri)
     }
 
     private fun symbolKind(symbol: KaSymbol): String = when (symbol) {

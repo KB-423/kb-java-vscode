@@ -12,6 +12,7 @@ public record K2ResolvedSymbol(
         String renderedSignature,
         Path targetFile,
         int targetOffset,
+        int targetEndOffset,
         boolean javaSource,
         String jarEntryUri
 ) {

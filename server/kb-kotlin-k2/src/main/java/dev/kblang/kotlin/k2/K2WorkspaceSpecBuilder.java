@@ -35,6 +35,15 @@ public final class K2WorkspaceSpecBuilder {
             Path jdkHome,
             List<Path> extraStdlibJars
     ) {
+        return fromWorkspaceContext(context, jdkHome, extraStdlibJars, true);
+    }
+
+    public static K2WorkspaceSpec fromWorkspaceContext(
+            WorkspaceContext context,
+            Path jdkHome,
+            List<Path> extraStdlibJars,
+            boolean includeScripts
+    ) {
         if (context == null) {
             return new K2WorkspaceSpec(jdkHome, List.of(), List.of());
         }
@@ -82,7 +91,7 @@ public final class K2WorkspaceSpecBuilder {
         }
 
         List<K2ScriptSpec> k2Scripts = new ArrayList<>();
-        Map<String, KotlinDslScriptInfo> scripts = context.getKotlinDslScripts();
+        Map<String, KotlinDslScriptInfo> scripts = includeScripts ? context.getKotlinDslScripts() : null;
         if (scripts != null) {
             for (Map.Entry<String, KotlinDslScriptInfo> entry : scripts.entrySet()) {
                 Path scriptPath = Path.of(entry.getKey()).toAbsolutePath().normalize();
@@ -163,7 +172,11 @@ public final class K2WorkspaceSpecBuilder {
     private static List<Path> collectBinaryRoots(List<String> classpath, List<Path> extras) {
         Set<Path> out = new LinkedHashSet<>();
         addExisting(out, classpath);
-        if (extras != null) {
+        boolean hasStdlib = out.stream().anyMatch(p -> {
+            Path fn = p.getFileName();
+            return fn != null && fn.toString().startsWith("kotlin-stdlib");
+        });
+        if (!hasStdlib && extras != null) {
             for (Path p : extras) {
                 if (p != null && Files.exists(p)) {
                     out.add(p.toAbsolutePath().normalize());
