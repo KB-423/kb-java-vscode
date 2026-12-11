@@ -170,6 +170,24 @@ class K2AnalysisFacadeJavaTest {
             List<K2ScopeCandidate> javaStaticMembers = facade.collectMemberCandidates(validKtFile, unsavedDotJavaStatic, javaDotOffset, "for");
             assertTrue(javaStaticMembers.stream().anyMatch(c -> "formatBadge".equals(c.name())),
                     "Expected Java CoreUtil.formatBadge in K2 static member completion, got: " + javaStaticMembers);
+
+            // 9. Semantic tokens include package/function/parameter/variable/class tokens
+            List<K2SemanticToken> semTokens = facade.collectSemanticTokens(validKtFile, null);
+            assertTrue(semTokens.size() >= 10, "Expected rich K2 semantic tokens, got: " + semTokens.size());
+            assertTrue(semTokens.stream().anyMatch(t -> t.tokenType() == 5), "Expected function semantic token");
+            assertTrue(semTokens.stream().anyMatch(t -> t.tokenType() == 8), "Expected parameter semantic token");
+
+            // 10. Signature help inside `min(bounded, 100)` reports activeParameter = 1 on second arg
+            int minSecondArgOffset = validKtSource.indexOf("min(bounded, 100)") + "min(bounded, ".length();
+            Optional<K2SignatureHelp> sigHelp = facade.signatureHelpAt(validKtFile, null, minSecondArgOffset);
+            assertTrue(sigHelp.isPresent(), "Expected K2 signature help for min(...)");
+            assertEquals(1, sigHelp.get().activeParameter());
+            assertTrue(sigHelp.get().signatures().stream().anyMatch(s -> s.label().startsWith("min(")));
+
+            // 11. Inlay hints include inferred type `: Int` for `val bounded = clamp(...)`
+            List<K2InlayHint> inlayHints = facade.collectInlayHints(validKtFile, null);
+            assertTrue(inlayHints.stream().anyMatch(h -> "TYPE".equals(h.kind()) && h.label().contains("Int")),
+                    "Expected inferred `: Int` K2 type inlay hint, got: " + inlayHints);
         }
     }
 

@@ -8,6 +8,7 @@ import com.intellij.psi.PsiField
 import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiNameIdentifierOwner
+import com.intellij.psi.PsiRecursiveElementWalkingVisitor
 import com.intellij.psi.util.PsiTreeUtil
 import org.jetbrains.kotlin.analysis.api.KaExperimentalApi
 import org.jetbrains.kotlin.analysis.api.KaSession
@@ -16,19 +17,27 @@ import org.jetbrains.kotlin.analysis.api.components.KaDiagnosticCheckerFilter
 import org.jetbrains.kotlin.analysis.api.projectStructure.KaLibraryModule
 import org.jetbrains.kotlin.analysis.api.projectStructure.KaSourceModule
 import org.jetbrains.kotlin.analysis.api.renderer.declarations.impl.KaDeclarationRendererForSource
+import org.jetbrains.kotlin.analysis.api.renderer.types.impl.KaTypeRendererForSource
 import org.jetbrains.kotlin.analysis.api.standalone.StandaloneAnalysisAPISession
 import org.jetbrains.kotlin.analysis.api.standalone.buildStandaloneAnalysisAPISession
 import org.jetbrains.kotlin.analysis.api.symbols.KaCallableSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaClassKind
 import org.jetbrains.kotlin.analysis.api.symbols.KaClassLikeSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaClassSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaConstructorSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaDeclarationSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaEnumEntrySymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaFunctionSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaLocalVariableSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaNamedClassSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaNamedFunctionSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaPackageSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaPropertySymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaSymbolLocation
 import org.jetbrains.kotlin.analysis.api.symbols.KaTypeAliasSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaTypeParameterSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaValueParameterSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaVariableSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.markers.KaNamedSymbol
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtLibraryModule
@@ -37,16 +46,25 @@ import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSdkModule
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSourceModule
 import org.jetbrains.kotlin.idea.references.KtReference
 import org.jetbrains.kotlin.platform.jvm.JvmPlatforms
+import org.jetbrains.kotlin.psi.KtAnnotationEntry
+import org.jetbrains.kotlin.psi.KtCallExpression
+import org.jetbrains.kotlin.psi.KtClass
+import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtElement
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
+import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtParameter
+import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtPsiFactory
 import org.jetbrains.kotlin.psi.KtQualifiedExpression
 import org.jetbrains.kotlin.psi.KtReferenceExpression
 import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression
+import org.jetbrains.kotlin.psi.KtTypeParameter
+import org.jetbrains.kotlin.types.Variance
 import org.jetbrains.kotlin.scripting.compiler.plugin.definitions.CliScriptDefinitionProvider
 import org.jetbrains.kotlin.scripting.definitions.ScriptDefinitionProvider
 import java.nio.file.Files
@@ -349,6 +367,210 @@ class K2AnalysisFacade private constructor(
 
             result
         }
+    }
+
+    /**
+     * Collects semantic tokens matching {@code KotlinCompilerEngine.SEMANTIC_LEGEND}.
+     */
+    fun collectSemanticTokens(filePath: Path, unsavedContent: String?): List<K2SemanticToken> {
+        return withAnalyzedFile(filePath, unsavedContent, emptyList()) { ktFile ->
+            val tokens = mutableListOf<K2SemanticToken>()
+            ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                override fun visitElement(element: PsiElement) {
+                    when (element) {
+                        is KtAnnotationEntry -> {
+                            val r = element.calleeExpression?.textRange
+                            if (r != null) tokens.add(K2SemanticToken(r.startOffset, r.endOffset, 10, 0))
+                        }
+                        is KtClassOrObject -> {
+                            val r = element.nameIdentifier?.textRange
+                            if (r != null) {
+                                val kind = when {
+                                    element is KtClass && element.isInterface() -> 2
+                                    element is KtClass && element.isEnum() -> 3
+                                    else -> 1
+                                }
+                                tokens.add(K2SemanticToken(r.startOffset, r.endOffset, kind, 1))
+                            }
+                        }
+                        is KtTypeParameter -> {
+                            val r = element.nameIdentifier?.textRange
+                            if (r != null) tokens.add(K2SemanticToken(r.startOffset, r.endOffset, 4, 1))
+                        }
+                        is KtNamedFunction -> {
+                            val r = element.nameIdentifier?.textRange
+                            if (r != null) {
+                                val mods = if (element.isTopLevel) (1 or 2) else 1
+                                tokens.add(K2SemanticToken(r.startOffset, r.endOffset, 5, mods))
+                            }
+                        }
+                        is KtProperty -> {
+                            val r = element.nameIdentifier?.textRange
+                            if (r != null) {
+                                val mods = 1 or (if (element.isVar) 0 else 4) or (if (element.isTopLevel) 2 else 0)
+                                val kind = if (element.isLocal) 7 else 6
+                                tokens.add(K2SemanticToken(r.startOffset, r.endOffset, kind, mods))
+                            }
+                        }
+                        is KtParameter -> {
+                            val r = element.nameIdentifier?.textRange
+                            if (r != null) tokens.add(K2SemanticToken(r.startOffset, r.endOffset, 8, 1))
+                        }
+                        is KtNameReferenceExpression -> {
+                            val r = element.textRange
+                            val sym = element.references
+                                .filterIsInstance<KtReference>()
+                                .flatMap { it.resolveToSymbols() }
+                                .firstOrNull()
+                            if (sym != null && r != null) {
+                                classifyReferenceToken(sym)?.let { (kind, mods) ->
+                                    tokens.add(K2SemanticToken(r.startOffset, r.endOffset, kind, mods))
+                                }
+                            }
+                        }
+                    }
+                    super.visitElement(element)
+                }
+            })
+            tokens
+        }
+    }
+
+    /**
+     * Resolves signature help for the enclosing {@link KtCallExpression} at {@code offset}.
+     */
+    @OptIn(KaExperimentalApi::class)
+    fun signatureHelpAt(filePath: Path, unsavedContent: String?, offset: Int): Optional<K2SignatureHelp> {
+        return withAnalyzedFile(filePath, unsavedContent, Optional.empty()) { ktFile ->
+            val clamped = (offset - 1).coerceIn(0, (ktFile.textLength - 1).coerceAtLeast(0))
+            val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile Optional.empty()
+            val call = PsiTreeUtil.getParentOfType(leaf, KtCallExpression::class.java, false)
+                ?: return@withAnalyzedFile Optional.empty()
+            val callee = call.calleeExpression as? KtReferenceExpression
+                ?: return@withAnalyzedFile Optional.empty()
+
+            val functions = callee.references
+                .filterIsInstance<KtReference>()
+                .flatMap { it.resolveToSymbols() }
+                .filterIsInstance<KaFunctionSymbol>()
+            if (functions.isEmpty()) {
+                return@withAnalyzedFile Optional.empty()
+            }
+
+            var activeParam = 0
+            val argList = call.valueArgumentList
+            if (argList != null) {
+                for (arg in argList.arguments) {
+                    if (arg.textRange.endOffset < offset) {
+                        activeParam++
+                    }
+                }
+            }
+
+            val signatures = functions.map { fn ->
+                val fnName = when (fn) {
+                    is KaNamedFunctionSymbol -> fn.name.asString()
+                    is KaConstructorSymbol -> fn.containingClassId?.shortClassName?.asString() ?: "<init>"
+                    else -> "invoke"
+                }
+                val params = fn.valueParameters.map { p ->
+                    val typeText = p.returnType.render(KaTypeRendererForSource.WITH_SHORT_NAMES, Variance.INVARIANT)
+                    "${p.name.asString()}: $typeText"
+                }
+                val label = "$fnName(${params.joinToString(", ")})"
+                K2SignatureHelp.Signature(label, params)
+            }.distinctBy { it.label }
+
+            val maxParams = functions.first().valueParameters.size
+            val clampedParam = activeParam.coerceIn(0, (maxParams - 1).coerceAtLeast(0))
+            Optional.of(K2SignatureHelp(signatures, clampedParam))
+        }
+    }
+
+    /**
+     * Collects parameter-name and inferred-type inlay hints for a Kotlin file using K2 Analysis API.
+     */
+    @OptIn(KaExperimentalApi::class)
+    fun collectInlayHints(filePath: Path, unsavedContent: String?): List<K2InlayHint> {
+        return withAnalyzedFile(filePath, unsavedContent, emptyList()) { ktFile ->
+            val hints = mutableListOf<K2InlayHint>()
+            ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                override fun visitElement(element: PsiElement) {
+                    if (element is KtCallExpression) {
+                        val callee = element.calleeExpression as? KtReferenceExpression
+                        val fn = callee?.references
+                            ?.filterIsInstance<KtReference>()
+                            ?.firstNotNullOfOrNull { it.resolveToSymbol() as? KaFunctionSymbol }
+                        val argList = element.valueArgumentList
+                        if (fn != null && argList != null) {
+                            val params = fn.valueParameters
+                            val args = argList.arguments
+                            val count = minOf(params.size, args.size)
+                            for (i in 0 until count) {
+                                val arg = args[i]
+                                if (arg.isNamed()) continue
+                                val pName = params[i].name.asString()
+                                if (pName.isEmpty() || (pName.startsWith("p") && pName.length <= 3)) continue
+                                val argExpr = arg.getArgumentExpression()
+                                if (argExpr is KtNameReferenceExpression && argExpr.getReferencedName() == pName) {
+                                    continue
+                                }
+                                hints.add(K2InlayHint(arg.textRange.startOffset, "$pName =", "PARAMETER"))
+                            }
+                        }
+                    } else if (element is KtProperty
+                        && element.hasInitializer()
+                        && element.typeReference == null
+                        && element.nameIdentifier != null
+                    ) {
+                        val typeStr = element.returnType.render(
+                            KaTypeRendererForSource.WITH_SHORT_NAMES,
+                            Variance.INVARIANT
+                        )
+                        if (typeStr.isNotBlank() && !typeStr.contains("ERROR") && !typeStr.contains("Error")) {
+                            hints.add(
+                                K2InlayHint(
+                                    element.nameIdentifier!!.textRange.endOffset,
+                                    ": $typeStr",
+                                    "TYPE"
+                                )
+                            )
+                        }
+                    }
+                    super.visitElement(element)
+                }
+            })
+            hints
+        }
+    }
+
+    private fun classifyReferenceToken(sym: KaSymbol): Pair<Int, Int>? = when (sym) {
+        is KaPackageSymbol -> 0 to 0
+        is KaEnumEntrySymbol -> 9 to 0
+        is KaTypeParameterSymbol -> 4 to 0
+        is KaClassSymbol -> {
+            val kind = when (sym.classKind) {
+                KaClassKind.INTERFACE -> 2
+                KaClassKind.ENUM_CLASS -> 3
+                KaClassKind.ANNOTATION_CLASS -> 10
+                else -> 1
+            }
+            kind to 0
+        }
+        is KaTypeAliasSymbol -> 1 to 0
+        is KaNamedFunctionSymbol -> {
+            val mods = if (sym.location == KaSymbolLocation.TOP_LEVEL) 2 else 0
+            5 to mods
+        }
+        is KaConstructorSymbol -> 1 to 0
+        is KaPropertySymbol -> {
+            val mods = (if (sym.isVal) 4 else 0) or (if (sym.location == KaSymbolLocation.TOP_LEVEL) 2 else 0)
+            6 to mods
+        }
+        is KaValueParameterSymbol -> 8 to 0
+        is KaLocalVariableSymbol -> 7 to (if (sym.isVal) 4 else 0)
+        is KaVariableSymbol -> 7 to (if (sym.isVal) 4 else 0)
+        else -> null
     }
 
     @Suppress("DEPRECATION")

@@ -18,8 +18,11 @@ import dev.kblang.kotlin.k2.K2AnalysisFacade;
 import dev.kblang.kotlin.k2.K2DefinitionResult;
 import dev.kblang.kotlin.k2.K2Diagnostic;
 import dev.kblang.kotlin.k2.K2HoverInfo;
+import dev.kblang.kotlin.k2.K2InlayHint;
 import dev.kblang.kotlin.k2.K2ResolvedSymbol;
 import dev.kblang.kotlin.k2.K2ScopeCandidate;
+import dev.kblang.kotlin.k2.K2SemanticToken;
+import dev.kblang.kotlin.k2.K2SignatureHelp;
 import dev.kblang.kotlin.k2.K2WorkspaceSpec;
 import dev.kblang.kotlin.k2.K2WorkspaceSpecBuilder;
 import org.eclipse.lsp4j.CompletionItem;
@@ -1204,6 +1207,33 @@ public class KotlinCompilerEngine {
             return new SignatureHelp(List.of(), 0, 0);
         }
 
+        if (!normalized.toString().endsWith(".kts")) {
+            K2AnalysisFacade k2 = getOrCreateK2Facade(normalized);
+            if (k2 != null) {
+                try {
+                    Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+                    Optional<K2SignatureHelp> k2Sig = k2.signatureHelpAt(
+                            filePath, unsavedContentIfOpen(normalized, text), offset
+                    );
+                    if (k2Sig.isPresent() && !k2Sig.get().signatures().isEmpty()) {
+                        List<SignatureInformation> sigs = new ArrayList<>();
+                        for (K2SignatureHelp.Signature s : k2Sig.get().signatures()) {
+                            SignatureInformation info = new SignatureInformation(s.label());
+                            List<ParameterInformation> pInfos = new ArrayList<>();
+                            for (String p : s.parameters()) {
+                                pInfos.add(new ParameterInformation(p));
+                            }
+                            info.setParameters(pInfos);
+                            sigs.add(info);
+                        }
+                        return new SignatureHelp(sigs, 0, k2Sig.get().activeParameter());
+                    }
+                } catch (Exception e) {
+                    System.err.println("[kb-kotlin-server] K2 signatureHelp fallback: " + e.getMessage());
+                }
+            }
+        }
+
         try (Session session = analyze(normalized)) {
             KtFile target = session.targetFile();
             if (target == null) {
@@ -1303,8 +1333,32 @@ public class KotlinCompilerEngine {
         }
 
         List<Tok> tokens = new ArrayList<>();
+        boolean handledByK2 = false;
 
-        try (Session session = analyze(normalized)) {
+        if (!normalized.toString().endsWith(".kts")) {
+            K2AnalysisFacade k2 = getOrCreateK2Facade(normalized);
+            if (k2 != null) {
+                try {
+                    Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+                    List<K2SemanticToken> k2Tokens = k2.collectSemanticTokens(
+                            filePath, unsavedContentIfOpen(normalized, text)
+                    );
+                    for (K2SemanticToken t : k2Tokens) {
+                        int s = Math.max(0, Math.min(t.startOffset(), text.length()));
+                        int e = Math.max(s, Math.min(t.endOffset(), text.length()));
+                        if (e > s) {
+                            addTokShifted(tokens, text, 0, new TextRange(s, e), t.tokenType(), t.tokenModifiers());
+                        }
+                    }
+                    handledByK2 = true;
+                } catch (Exception e) {
+                    System.err.println("[kb-kotlin-server] K2 semanticTokens fallback: " + e.getMessage());
+                    tokens.clear();
+                }
+            }
+        }
+
+        if (!handledByK2) try (Session session = analyze(normalized)) {
             KtFile target = session.targetFile();
             if (target == null) {
                 return new SemanticTokens(List.of());
@@ -1662,6 +1716,27 @@ public class KotlinCompilerEngine {
                 }
             }
             k2Facades.clear();
+        }
+    }
+
+    Optional<List<K2InlayHint>> collectK2InlayHints(URI normalizedUri) {
+        if (normalizedUri == null || normalizedUri.toString().endsWith(".kts")) {
+            return Optional.empty();
+        }
+        K2AnalysisFacade k2 = getOrCreateK2Facade(normalizedUri);
+        if (k2 == null) {
+            return Optional.empty();
+        }
+        String text = readCurrentContent(normalizedUri);
+        if (text == null) {
+            return Optional.empty();
+        }
+        try {
+            Path filePath = Path.of(normalizedUri).toAbsolutePath().normalize();
+            return Optional.of(k2.collectInlayHints(filePath, unsavedContentIfOpen(normalizedUri, text)));
+        } catch (Exception e) {
+            System.err.println("[kb-kotlin-server] K2 inlayHints fallback: " + e.getMessage());
+            return Optional.empty();
         }
     }
 
