@@ -1,5 +1,7 @@
 package dev.kblang.kotlin.k2;
 
+import org.jetbrains.kotlin.scripting.definitions.ScriptDefinition;
+
 import java.nio.file.Path;
 import java.util.List;
 
@@ -8,8 +10,13 @@ import java.util.List;
  */
 public record K2ScriptSpec(
         Path scriptFile,
-        List<Path> classpath
+        List<Path> classpath,
+        ScriptDefinition scriptDefinition
 ) {
+    public K2ScriptSpec(Path scriptFile, List<Path> classpath) {
+        this(scriptFile, classpath, null);
+    }
+
     public K2ScriptSpec {
         classpath = classpath != null ? List.copyOf(classpath) : List.of();
     }

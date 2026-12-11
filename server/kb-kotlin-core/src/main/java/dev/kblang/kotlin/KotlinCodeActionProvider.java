@@ -1,5 +1,7 @@
 package dev.kblang.kotlin;
 
+import dev.kblang.kotlin.k2.K2AbstractMembersResult;
+import dev.kblang.kotlin.k2.K2AnalysisFacade;
 import org.eclipse.lsp4j.CodeAction;
 import org.eclipse.lsp4j.CodeActionKind;
 import org.eclipse.lsp4j.CodeActionParams;
@@ -12,20 +14,9 @@ import org.eclipse.lsp4j.WorkspaceEdit;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiRecursiveElementWalkingVisitor;
-import org.jetbrains.kotlin.descriptors.CallableMemberDescriptor;
-import org.jetbrains.kotlin.descriptors.ClassDescriptor;
-import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
-import org.jetbrains.kotlin.descriptors.FunctionDescriptor;
-import org.jetbrains.kotlin.descriptors.Modality;
-import org.jetbrains.kotlin.descriptors.PropertyDescriptor;
-import org.jetbrains.kotlin.descriptors.ValueParameterDescriptor;
-import org.jetbrains.kotlin.psi.KtClassOrObject;
 import org.jetbrains.kotlin.psi.KtFile;
 import org.jetbrains.kotlin.psi.KtImportDirective;
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression;
-import org.jetbrains.kotlin.psi.KtNamedDeclaration;
-import org.jetbrains.kotlin.renderer.DescriptorRenderer;
-import org.jetbrains.kotlin.resolve.BindingContext;
 
 import java.net.URI;
 import java.nio.file.Path;
@@ -33,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -118,8 +110,12 @@ public final class KotlinCodeActionProvider {
             }
         }
 
+        String codeStr = diag.getCode() != null && diag.getCode().isLeft() ? diag.getCode().getLeft() : "";
         if (msg.contains("ABSTRACT_MEMBER_NOT_IMPLEMENTED")
-                || msg.contains("ABSTRACT_CLASS_MEMBER_NOT_IMPLEMENTED")) {
+                || msg.contains("ABSTRACT_CLASS_MEMBER_NOT_IMPLEMENTED")
+                || msg.contains("does not implement abstract")
+                || codeStr.contains("ABSTRACT_MEMBER_NOT_IMPLEMENTED")
+                || codeStr.contains("ABSTRACT_CLASS_MEMBER_NOT_IMPLEMENTED")) {
             CodeAction impl = buildImplementMembersAction(engine, rawUri, normalized, sourceText, diag);
             if (impl != null) {
                 actions.add(Either.forRight(impl));
@@ -134,86 +130,24 @@ public final class KotlinCodeActionProvider {
             String sourceText,
             Diagnostic diag
     ) {
-        try (KotlinCompilerEngine.Session session = engine.analyzeSession(normalized)) {
-            if (session.targetFile() == null) return null;
-            int offset = KotlinCompilerEngine.positionToOffsetPublic(session.targetFile().getText(),
-                    new Position(diag.getRange().getStart().getLine() + session.lineOffset(),
-                            diag.getRange().getStart().getCharacter()));
-            if (offset < 0) return null;
-
-            PsiElement leaf = session.targetFile().findElementAt(offset);
-            KtClassOrObject targetClass = null;
-            PsiElement cur = leaf;
-            while (cur != null) {
-                if (cur instanceof KtClassOrObject co) {
-                    targetClass = co;
-                    break;
-                }
-                cur = cur.getParent();
-            }
-            if (targetClass == null) return null;
-
-            DeclarationDescriptor desc = session.bindingContext().get(BindingContext.DECLARATION_TO_DESCRIPTOR, targetClass);
-            if (!(desc instanceof ClassDescriptor cd)) return null;
-
-            Set<String> implemented = new HashSet<>();
-            for (var decl : targetClass.getDeclarations()) {
-                if (decl instanceof KtNamedDeclaration nd && nd.getName() != null) {
-                    implemented.add(nd.getName());
-                }
-            }
-
-            StringBuilder stubs = new StringBuilder();
-            int count = 0;
-            for (DeclarationDescriptor member : cd.getUnsubstitutedMemberScope()
-                    .getContributedDescriptors(org.jetbrains.kotlin.resolve.scopes.DescriptorKindFilter.ALL, n -> true)) {
-                if (member instanceof CallableMemberDescriptor cmd && cmd.getModality() == Modality.ABSTRACT) {
-                    String name = cmd.getName().asString();
-                    if (implemented.contains(name)) continue;
-                    if (cmd instanceof FunctionDescriptor fn) {
-                        stubs.append("\n    override fun ").append(name).append("(");
-                        List<ValueParameterDescriptor> params = fn.getValueParameters();
-                        for (int i = 0; i < params.size(); i++) {
-                            if (i > 0) stubs.append(", ");
-                            ValueParameterDescriptor p = params.get(i);
-                            stubs.append(p.getName().asString()).append(": ")
-                                    .append(DescriptorRenderer.SHORT_NAMES_IN_TYPES.renderType(p.getType()));
-                        }
-                        stubs.append(")");
-                        if (fn.getReturnType() != null) {
-                            String ret = DescriptorRenderer.SHORT_NAMES_IN_TYPES.renderType(fn.getReturnType());
-                            if (!"Unit".equals(ret)) {
-                                stubs.append(": ").append(ret);
-                            }
-                        }
-                        stubs.append(" {\n        TODO(\"Not yet implemented\")\n    }\n");
-                        count++;
-                    } else if (cmd instanceof PropertyDescriptor pd) {
-                        String type = DescriptorRenderer.SHORT_NAMES_IN_TYPES.renderType(pd.getType());
-                        stubs.append("\n    override ")
-                                .append(pd.isVar() ? "var " : "val ")
-                                .append(name).append(": ").append(type)
-                                .append("\n        get() = TODO(\"Not yet implemented\")\n");
-                        count++;
-                    }
-                }
-            }
-            if (count == 0) return null;
-
-            int endOffset = targetClass.getTextRange().getEndOffset();
-            Position closePos = KotlinCompilerEngine.offsetToPositionPublic(sourceText,
-                    Math.max(0, endOffset - 1));
-            Position insertPos = new Position(closePos.getLine(), 0);
-            TextEdit edit = new TextEdit(new Range(insertPos, insertPos), stubs.toString());
-            CodeAction ca = new CodeAction("Implement abstract members (" + count + ")");
-            ca.setKind(CodeActionKind.QuickFix);
-            ca.setIsPreferred(true);
-            ca.setDiagnostics(List.of(diag));
-            ca.setEdit(new WorkspaceEdit(Map.of(rawUri, List.of(edit))));
-            return ca;
-        } catch (Exception e) {
+        Optional<K2AbstractMembersResult> resOpt = engine.findK2MissingAbstractMembers(
+                normalized, diag.getRange().getStart()
+        );
+        if (resOpt.isEmpty() || resOpt.get().memberCount() == 0) {
             return null;
         }
+        K2AbstractMembersResult res = resOpt.get();
+        Position closePos = KotlinCompilerEngine.offsetToPositionPublic(
+                sourceText, Math.max(0, Math.min(res.classEndOffset() - 1, sourceText.length()))
+        );
+        Position insertPos = new Position(closePos.getLine(), 0);
+        TextEdit edit = new TextEdit(new Range(insertPos, insertPos), res.stubsText());
+        CodeAction ca = new CodeAction("Implement abstract members (" + res.memberCount() + ")");
+        ca.setKind(CodeActionKind.QuickFix);
+        ca.setIsPreferred(true);
+        ca.setDiagnostics(List.of(diag));
+        ca.setEdit(new WorkspaceEdit(Map.of(rawUri, List.of(edit))));
+        return ca;
     }
 
     private static CodeAction buildOrganizeImports(
@@ -222,8 +156,9 @@ public final class KotlinCodeActionProvider {
             URI normalized,
             String sourceText
     ) {
-        try (KotlinCompilerEngine.Session session = engine.analyzeSession(normalized)) {
-            KtFile file = session.targetFile();
+        try {
+            String fileName = Path.of(normalized).getFileName().toString();
+            KtFile file = K2AnalysisFacade.parseFile(fileName, sourceText);
             if (file == null || file.getImportDirectives().isEmpty()) {
                 return null;
             }
@@ -241,15 +176,10 @@ public final class KotlinCodeActionProvider {
                 }
             });
 
-            String wrapped = file.getText();
             TreeSet<String> kept = new TreeSet<>();
             int firstOffset = Integer.MAX_VALUE;
             int lastOffset = -1;
             for (KtImportDirective imp : file.getImportDirectives()) {
-                Position p = KotlinCompilerEngine.offsetToPositionPublic(wrapped, imp.getTextRange().getStartOffset());
-                if (p.getLine() < session.lineOffset()) {
-                    continue; // Skip synthetic KTS header imports
-                }
                 firstOffset = Math.min(firstOffset, imp.getTextRange().getStartOffset());
                 lastOffset = Math.max(lastOffset, imp.getTextRange().getEndOffset());
                 if (imp.isAllUnder() || imp.getAliasName() != null) {
@@ -264,10 +194,10 @@ public final class KotlinCodeActionProvider {
             if (firstOffset == Integer.MAX_VALUE || lastOffset < firstOffset) {
                 return null;
             }
-            Position startPos = KotlinCompilerEngine.offsetToPositionPublic(wrapped, firstOffset);
-            Position endPos = KotlinCompilerEngine.offsetToPositionPublic(wrapped, lastOffset);
-            int sLine = Math.max(0, startPos.getLine() - session.lineOffset());
-            int eLine = Math.max(sLine, endPos.getLine() - session.lineOffset());
+            Position startPos = KotlinCompilerEngine.offsetToPositionPublic(sourceText, firstOffset);
+            Position endPos = KotlinCompilerEngine.offsetToPositionPublic(sourceText, lastOffset);
+            int sLine = Math.max(0, startPos.getLine());
+            int eLine = Math.max(sLine, endPos.getLine());
             String[] origLines = sourceText.split("\n", -1);
             int nextLine = eLine + 1 < origLines.length ? eLine + 1 : eLine;
             int nextCol = eLine + 1 < origLines.length ? 0 : origLines[eLine].length();

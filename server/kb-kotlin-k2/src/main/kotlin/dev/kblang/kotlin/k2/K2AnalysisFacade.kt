@@ -5,12 +5,15 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiField
+import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiNameIdentifierOwner
 import com.intellij.psi.PsiRecursiveElementWalkingVisitor
 import com.intellij.psi.util.PsiTreeUtil
+import com.intellij.testFramework.LightVirtualFile
 import org.jetbrains.kotlin.analysis.api.KaExperimentalApi
+import org.jetbrains.kotlin.analysis.api.KaPlatformInterface
 import org.jetbrains.kotlin.analysis.api.KaSession
 import org.jetbrains.kotlin.analysis.api.analyze
 import org.jetbrains.kotlin.analysis.api.components.KaDiagnosticCheckerFilter
@@ -35,6 +38,7 @@ import org.jetbrains.kotlin.analysis.api.symbols.KaPackageSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaPropertySymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaSymbolLocation
+import org.jetbrains.kotlin.analysis.api.symbols.KaSymbolModality
 import org.jetbrains.kotlin.analysis.api.symbols.KaTypeAliasSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaTypeParameterSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaValueParameterSymbol
@@ -45,6 +49,8 @@ import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtScriptModu
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSdkModule
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSourceModule
 import org.jetbrains.kotlin.idea.references.KtReference
+import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.platform.jvm.JvmPlatforms
 import org.jetbrains.kotlin.psi.KtAnnotationEntry
 import org.jetbrains.kotlin.psi.KtCallExpression
@@ -53,6 +59,7 @@ import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtElement
+import org.jetbrains.kotlin.psi.KtExpression
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
@@ -85,8 +92,44 @@ class K2AnalysisFacade private constructor(
 
     @Volatile
     private var closed = false
+    private var activeCopyPath: Path? = null
+    private var activeCopyFile: KtFile? = null
 
     companion object {
+        private val psiLock = Any()
+        private var sharedPsiDisposable: Disposable? = null
+        private var sharedPsiFactory: KtPsiFactory? = null
+
+        private fun createPathBoundVirtualFile(path: Path, content: String): LightVirtualFile {
+            val normalizedPath = path.toAbsolutePath().normalize().toString().replace('\\', '/')
+            return object : LightVirtualFile(path.fileName?.toString() ?: "file.kt", content) {
+                override fun getPath(): String = normalizedPath
+            }
+        }
+
+        /**
+         * Parses Kotlin/KTS source text into a lightweight PSI {@link KtFile} without K1 {@code KotlinCoreEnvironment}.
+         */
+        @JvmStatic
+        fun parseFile(fileName: String, content: String): KtFile {
+            synchronized(psiLock) {
+                var factory = sharedPsiFactory
+                if (factory == null) {
+                    val disp = Disposer.newDisposable("kb-k2-light-psi")
+                    val jvmPlatform = JvmPlatforms.defaultJvmPlatform
+                    val lightSession = buildStandaloneAnalysisAPISession(projectDisposable = disp) {
+                        buildKtModuleProvider {
+                            platform = jvmPlatform
+                        }
+                    }
+                    sharedPsiDisposable = disp
+                    factory = KtPsiFactory(lightSession.project, markGenerated = false)
+                    sharedPsiFactory = factory
+                }
+                return factory.createFile(fileName, content)
+            }
+        }
+
         @JvmStatic
         @OptIn(KaExperimentalApi::class)
         fun create(spec: K2WorkspaceSpec): K2AnalysisFacade {
@@ -94,12 +137,20 @@ class K2AnalysisFacade private constructor(
             try {
                 val jvmPlatform = JvmPlatforms.defaultJvmPlatform
                 val scriptKtFiles = mutableMapOf<Path, KtFile>()
+                val customScriptDefs = spec.scripts.mapNotNull { it.scriptDefinition }.distinct()
+                val overrides: Map<Path, String> = spec.unsavedOverrides.entries.associate { (k, v) ->
+                    k.toAbsolutePath().normalize() to v
+                }
 
                 val session = buildStandaloneAnalysisAPISession(projectDisposable = disposable) {
                     if (spec.scripts.isNotEmpty()) {
+                        val scriptProvider = CliScriptDefinitionProvider()
+                        if (customScriptDefs.isNotEmpty()) {
+                            scriptProvider.setScriptDefinitions(customScriptDefs)
+                        }
                         registerProjectService(
-                        ScriptDefinitionProvider::class.java,
-                        CliScriptDefinitionProvider()
+                            ScriptDefinitionProvider::class.java,
+                            scriptProvider
                         )
                     }
                     buildKtModuleProvider {
@@ -137,8 +188,36 @@ class K2AnalysisFacade private constructor(
                                 platform = jvmPlatform
                                 moduleName = modSpec.name
                                 for (root in modSpec.sourceRoots) {
-                                    if (Files.exists(root)) {
-                                        addSourceRoot(root.toAbsolutePath().normalize())
+                                    if (!Files.exists(root)) continue
+                                    val normRoot = root.toAbsolutePath().normalize()
+                                    val hasOverrideUnderRoot = overrides.keys.any { it.startsWith(normRoot) }
+                                    if (!hasOverrideUnderRoot) {
+                                        addSourceRoot(normRoot)
+                                    } else if (Files.isRegularFile(normRoot)) {
+                                        val ov = overrides[normRoot]
+                                        if (ov != null) {
+                                            addSourceVirtualFile(createPathBoundVirtualFile(normRoot, ov))
+                                        } else {
+                                            coreApplicationEnvironment.localFileSystem
+                                                .findFileByNioFile(normRoot)
+                                                ?.let { addSourceVirtualFile(it) }
+                                        }
+                                    } else if (Files.isDirectory(normRoot)) {
+                                        Files.walk(normRoot).use { stream ->
+                                            stream.filter { Files.isRegularFile(it) }.forEach { file ->
+                                                val p = file.toAbsolutePath().normalize()
+                                                val nameStr = p.fileName?.toString() ?: ""
+                                                if (!nameStr.endsWith(".kt") && !nameStr.endsWith(".java")) return@forEach
+                                                val ov = overrides[p]
+                                                if (ov != null) {
+                                                    addSourceVirtualFile(createPathBoundVirtualFile(p, ov))
+                                                } else {
+                                                    coreApplicationEnvironment.localFileSystem
+                                                        .findFileByNioFile(p)
+                                                        ?.let { addSourceVirtualFile(it) }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 addRegularDependency(jdkModule)
@@ -573,6 +652,535 @@ class K2AnalysisFacade private constructor(
         else -> null
     }
 
+    /**
+     * Highlights all occurrences of the symbol at {@code offset} within the same Kotlin file.
+     */
+    fun documentHighlightsAt(filePath: Path, unsavedContent: String?, offset: Int): List<K2TextSpan> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, emptyList()) { ktFile ->
+            val target = findResolvableElement(ktFile, offset) ?: return@withAnalyzedFile emptyList()
+            val targetKeys = resolveElementSymbols(target)
+                .map { symbolMatchKey(it) }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            if (targetKeys.isEmpty()) return@withAnalyzedFile emptyList()
+
+            val spans = mutableListOf<K2TextSpan>()
+            collectMatchingSpansInFile(ktFile, normPath, targetKeys, true, spans)
+            spans
+        }
+    }
+
+    /**
+     * Finds all references (and optionally declarations) across all indexed Kotlin files in the workspace.
+     */
+    @Suppress("DEPRECATION")
+    fun findReferencesAt(
+        filePath: Path,
+        unsavedContent: String?,
+        offset: Int,
+        includeDeclaration: Boolean
+    ): List<K2TextSpan> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        synchronized(sessionLock) {
+            if (closed) return emptyList()
+            val targetKeys = withAnalyzedFile(normPath, unsavedContent, emptySet()) { ktFile ->
+                val target = findResolvableElement(ktFile, offset) ?: return@withAnalyzedFile emptySet()
+                resolveElementSymbols(target)
+                    .map { symbolMatchKey(it) }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+            }
+            if (targetKeys.isEmpty()) return emptyList()
+
+            val results = mutableListOf<K2TextSpan>()
+            for ((path, indexedFile) in filesByPath) {
+                if (path == normPath && unsavedContent != null) {
+                    withAnalyzedFile(normPath, unsavedContent, Unit) { copyFile ->
+                        collectMatchingSpansInFile(copyFile, path, targetKeys, includeDeclaration, results)
+                    }
+                } else {
+                    analyze(indexedFile) {
+                        collectMatchingSpansInFile(indexedFile, path, targetKeys, includeDeclaration, results)
+                    }
+                }
+            }
+            return results
+        }
+    }
+
+    /**
+     * Finds subclasses (for classes/interfaces) or overriding methods (for functions) across all indexed Kotlin files.
+     */
+    @Suppress("DEPRECATION")
+    fun findImplementationsAt(filePath: Path, unsavedContent: String?, offset: Int): List<K2TextSpan> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        synchronized(sessionLock) {
+            if (closed) return emptyList()
+            val targetInfo = withAnalyzedFile(normPath, unsavedContent, null) { ktFile ->
+                val target = findResolvableElement(ktFile, offset) ?: return@withAnalyzedFile null
+                val sym = resolveElementSymbols(target).firstOrNull() ?: return@withAnalyzedFile null
+                when (sym) {
+                    is KaClassSymbol -> Triple("CLASS", sym.classId, symbolMatchKey(sym))
+                    is KaCallableSymbol -> Triple("CALLABLE", null, symbolMatchKey(sym))
+                    else -> null
+                }
+            } ?: return emptyList()
+
+            val (kind, targetClassId, targetKey) = targetInfo
+            val results = mutableListOf<K2TextSpan>()
+
+            for ((path, indexedFile) in filesByPath) {
+                analyze(indexedFile) {
+                    if (kind == "CLASS" && targetClassId != null) {
+                        val targetCls = findClass(targetClassId) ?: return@analyze
+                        indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                            override fun visitElement(element: PsiElement) {
+                                if (element is KtClassOrObject && element.nameIdentifier != null) {
+                                    val cand = element.symbol as? KaClassSymbol
+                                    if (cand != null && cand.classId != targetClassId && cand.isSubClassOf(targetCls)) {
+                                        val r = element.nameIdentifier!!.textRange
+                                        results.add(K2TextSpan(path, r.startOffset, r.endOffset, true))
+                                    }
+                                }
+                                super.visitElement(element)
+                            }
+                        })
+                    } else if (kind == "CALLABLE") {
+                        indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                            override fun visitElement(element: PsiElement) {
+                                if (element is KtNamedFunction && element.nameIdentifier != null) {
+                                    val cand = element.symbol as? KaCallableSymbol
+                                    if (cand != null && symbolMatchKey(cand) != targetKey) {
+                                        val overrides = cand.allOverriddenSymbols.any { symbolMatchKey(it) == targetKey }
+                                        if (overrides) {
+                                            val r = element.nameIdentifier!!.textRange
+                                            results.add(K2TextSpan(path, r.startOffset, r.endOffset, true))
+                                        }
+                                    }
+                                }
+                                super.visitElement(element)
+                            }
+                        })
+                    }
+                }
+            }
+            return results
+        }
+    }
+
+    /**
+     * Resolves the type declaration of the expression or declaration at {@code offset}.
+     */
+    fun typeDefinitionAt(filePath: Path, unsavedContent: String?, offset: Int): Optional<K2ResolvedSymbol> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, Optional.empty()) { ktFile ->
+            val textLen = ktFile.textLength
+            if (textLen == 0) return@withAnalyzedFile Optional.empty()
+            val clamped = offset.coerceIn(0, textLen - 1)
+            val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile Optional.empty()
+
+            val expr = PsiTreeUtil.getParentOfType(leaf, KtExpression::class.java, false)
+            var kaType = if (expr != null && expr !is KtDeclaration) expr.expressionType else null
+            if (kaType == null) {
+                val decl = (expr as? KtDeclaration)
+                    ?: PsiTreeUtil.getParentOfType(leaf, KtDeclaration::class.java, false)
+                if (decl != null) {
+                    val sym = decl.symbol
+                    if (sym is KaCallableSymbol) {
+                        kaType = sym.returnType
+                    }
+                }
+            }
+            val classSym = kaType?.expandedSymbol ?: return@withAnalyzedFile Optional.empty()
+            Optional.of(toResolvedSymbol(classSym))
+        }
+    }
+
+    /**
+     * Returns the exact identifier span if the cursor is on a renameable reference or declaration name.
+     */
+    fun prepareRenameAt(filePath: Path, unsavedContent: String?, offset: Int): Optional<K2TextSpan> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, Optional.empty()) { ktFile ->
+            val target = findResolvableElement(ktFile, offset) ?: return@withAnalyzedFile Optional.empty()
+            val range = when (target) {
+                is KtNamedDeclaration -> target.nameIdentifier?.textRange
+                is KtReferenceExpression -> target.textRange
+                else -> null
+            } ?: return@withAnalyzedFile Optional.empty()
+            Optional.of(K2TextSpan(normPath, range.startOffset, range.endOffset, target is KtNamedDeclaration))
+        }
+    }
+
+    /**
+     * Completes subpackages, package-level declarations, and class static/companion/nested members
+     * after a qualified {@code import foo.bar.} prefix using K2 Analysis API.
+     */
+    @OptIn(KaExperimentalApi::class)
+    fun completeImportQualifier(
+        filePath: Path,
+        unsavedContent: String?,
+        qualifier: String,
+        prefix: String
+    ): List<K2ScopeCandidate> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        val lowerPrefix = prefix.lowercase()
+        val qualFq = runCatching { FqName(qualifier) }.getOrNull() ?: return emptyList()
+
+        return withAnalyzedFile(normPath, unsavedContent, emptyList()) { _ ->
+            val seen = LinkedHashSet<String>()
+            val out = mutableListOf<K2ScopeCandidate>()
+
+            fun addDecl(decl: KaDeclarationSymbol) {
+                val name = (decl as? KaNamedSymbol)?.name?.asString() ?: return
+                if (name.startsWith("<")) return
+                if (lowerPrefix.isNotEmpty() && !name.lowercase().startsWith(lowerPrefix)) return
+                if (!seen.add("SYM:$name")) return
+                out.add(K2ScopeCandidate(name, symbolKind(decl), "$qualifier.$name"))
+            }
+
+            findPackage(qualFq)?.let { pkg ->
+                val scope = pkg.packageScope
+                for (subPkg in scope.getPackageSymbols { n ->
+                    val s = n.asString()
+                    !s.startsWith("<") && (lowerPrefix.isEmpty() || s.lowercase().startsWith(lowerPrefix))
+                }) {
+                    val shortName = subPkg.fqName.shortName().asString()
+                    if (seen.add("PKG:$shortName")) {
+                        out.add(K2ScopeCandidate(shortName, "PACKAGE", subPkg.fqName.asString()))
+                    }
+                }
+                for (decl in scope.declarations) {
+                    addDecl(decl)
+                }
+            }
+
+            findClass(ClassId.topLevel(qualFq))?.let { cls ->
+                for (decl in cls.staticMemberScope.declarations) addDecl(decl)
+                if (cls.classKind == KaClassKind.OBJECT || cls.classKind == KaClassKind.ENUM_CLASS) {
+                    for (decl in cls.memberScope.declarations) addDecl(decl)
+                }
+                if (cls is KaNamedClassSymbol) {
+                    cls.companionObject?.let { comp ->
+                        for (decl in comp.memberScope.declarations) addDecl(decl)
+                    }
+                }
+            }
+
+            out
+        }
+    }
+
+    /**
+     * Finds unimplemented abstract members on the enclosing {@link KtClassOrObject} at {@code offset}.
+     */
+    @OptIn(KaExperimentalApi::class)
+    fun findMissingAbstractMembers(
+        filePath: Path,
+        unsavedContent: String?,
+        offset: Int
+    ): Optional<K2AbstractMembersResult> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, Optional.empty()) { ktFile ->
+            val textLen = ktFile.textLength
+            if (textLen == 0) return@withAnalyzedFile Optional.empty()
+            val clamped = offset.coerceIn(0, textLen - 1)
+            val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile Optional.empty()
+            val targetClass = PsiTreeUtil.getParentOfType(leaf, KtClassOrObject::class.java, false)
+                ?: return@withAnalyzedFile Optional.empty()
+            val clsSym = targetClass.symbol as? KaClassSymbol ?: return@withAnalyzedFile Optional.empty()
+
+            val implemented = targetClass.declarations
+                .filterIsInstance<KtNamedDeclaration>()
+                .mapNotNull { it.name }
+                .toSet()
+
+            val stubs = StringBuilder()
+            var count = 0
+            for (member in clsSym.memberScope.callables) {
+                if (member.modality != KaSymbolModality.ABSTRACT) continue
+                val name = (member as? KaNamedSymbol)?.name?.asString() ?: continue
+                if (name in implemented) continue
+                when (member) {
+                    is KaNamedFunctionSymbol -> {
+                        stubs.append("\n    override fun ").append(name).append("(")
+                        val params = member.valueParameters
+                        for (i in params.indices) {
+                            if (i > 0) stubs.append(", ")
+                            val p = params[i]
+                            val pType = p.returnType.render(KaTypeRendererForSource.WITH_SHORT_NAMES, Variance.INVARIANT)
+                            stubs.append(p.name.asString()).append(": ").append(pType)
+                        }
+                        stubs.append(")")
+                        val ret = member.returnType.render(KaTypeRendererForSource.WITH_SHORT_NAMES, Variance.INVARIANT)
+                        if (ret != "Unit") {
+                            stubs.append(": ").append(ret)
+                        }
+                        stubs.append(" {\n        TODO(\"Not yet implemented\")\n    }\n")
+                        count++
+                    }
+                    is KaPropertySymbol -> {
+                        val pType = member.returnType.render(KaTypeRendererForSource.WITH_SHORT_NAMES, Variance.INVARIANT)
+                        stubs.append("\n    override ")
+                            .append(if (member.isVal) "val " else "var ")
+                            .append(name).append(": ").append(pType)
+                            .append("\n        get() = TODO(\"Not yet implemented\")\n")
+                        count++
+                    }
+                }
+            }
+            if (count == 0) return@withAnalyzedFile Optional.empty()
+            Optional.of(K2AbstractMembersResult(targetClass.textRange.endOffset, count, stubs.toString()))
+        }
+    }
+
+    /**
+     * Finds incoming callers of the {@link KtNamedFunction} at {@code offset} across all indexed Kotlin files.
+     */
+    @Suppress("DEPRECATION")
+    fun findIncomingCallsAt(filePath: Path, unsavedContent: String?, offset: Int): List<K2CallHierarchyEdge> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        synchronized(sessionLock) {
+            if (closed) return emptyList()
+            val targetKey = withAnalyzedFile(normPath, unsavedContent, null) { ktFile ->
+                val clamped = offset.coerceIn(0, (ktFile.textLength - 1).coerceAtLeast(0))
+                val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile null
+                val fn = PsiTreeUtil.getParentOfType(leaf, KtNamedFunction::class.java, false)
+                    ?: return@withAnalyzedFile null
+                symbolMatchKey(fn.symbol)
+            } ?: return emptyList()
+            if (targetKey.isEmpty()) return emptyList()
+
+            val edges = mutableListOf<K2CallHierarchyEdge>()
+            for ((path, indexedFile) in filesByPath) {
+                analyze(indexedFile) {
+                    indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                        override fun visitElement(element: PsiElement) {
+                            if (element is KtCallExpression) {
+                                val callee = element.calleeExpression as? KtReferenceExpression
+                                val matchesTarget = callee?.references
+                                    ?.filterIsInstance<KtReference>()
+                                    ?.flatMap { it.resolveToSymbols() }
+                                    ?.any { symbolMatchKey(it) == targetKey } == true
+                                if (matchesTarget) {
+                                    val enclosing = PsiTreeUtil.getParentOfType(element, KtNamedFunction::class.java)
+                                    val nameId = enclosing?.nameIdentifier
+                                    if (enclosing != null && nameId != null) {
+                                        edges.add(
+                                            K2CallHierarchyEdge(
+                                                "${enclosing.name}()",
+                                                path,
+                                                enclosing.textRange.startOffset,
+                                                enclosing.textRange.endOffset,
+                                                nameId.textRange.startOffset,
+                                                nameId.textRange.endOffset,
+                                                element.textRange.startOffset,
+                                                element.textRange.endOffset
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            super.visitElement(element)
+                        }
+                    })
+                }
+            }
+            return edges
+        }
+    }
+
+    /**
+     * Finds outgoing callees invoked inside the {@link KtNamedFunction} at {@code offset}.
+     */
+    fun findOutgoingCallsAt(filePath: Path, unsavedContent: String?, offset: Int): List<K2CallHierarchyEdge> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, emptyList()) { ktFile ->
+            val clamped = offset.coerceIn(0, (ktFile.textLength - 1).coerceAtLeast(0))
+            val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile emptyList()
+            val fn = PsiTreeUtil.getParentOfType(leaf, KtNamedFunction::class.java, false)
+                ?: return@withAnalyzedFile emptyList()
+
+            val edges = mutableListOf<K2CallHierarchyEdge>()
+            fn.accept(object : PsiRecursiveElementWalkingVisitor() {
+                override fun visitElement(element: PsiElement) {
+                    if (element is KtCallExpression) {
+                        val callee = element.calleeExpression as? KtReferenceExpression
+                        val sym = callee?.references
+                            ?.filterIsInstance<KtReference>()
+                            ?.firstNotNullOfOrNull { it.resolveToSymbol() as? KaFunctionSymbol }
+                        val declPsi = sym?.psi as? KtNamedFunction
+                        val nameId = declPsi?.nameIdentifier
+                        val declVPath = declPsi?.containingFile?.virtualFile?.path
+                        if (declPsi != null && nameId != null && declVPath != null && !declVPath.contains("!/")) {
+                            val targetPath = runCatching { Path.of(declVPath).toAbsolutePath().normalize() }.getOrNull()
+                            if (targetPath != null) {
+                                edges.add(
+                                    K2CallHierarchyEdge(
+                                        "${declPsi.name}()",
+                                        targetPath,
+                                        declPsi.textRange.startOffset,
+                                        declPsi.textRange.endOffset,
+                                        nameId.textRange.startOffset,
+                                        nameId.textRange.endOffset,
+                                        element.textRange.startOffset,
+                                        element.textRange.endOffset
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    super.visitElement(element)
+                }
+            })
+            edges
+        }
+    }
+
+    /**
+     * Finds direct workspace supertypes of the {@link KtClassOrObject} at {@code offset}.
+     */
+    fun findSupertypesAt(filePath: Path, unsavedContent: String?, offset: Int): List<K2TypeHierarchyNode> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, emptyList()) { ktFile ->
+            val clamped = offset.coerceIn(0, (ktFile.textLength - 1).coerceAtLeast(0))
+            val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile emptyList()
+            val co = PsiTreeUtil.getParentOfType(leaf, KtClassOrObject::class.java, false)
+                ?: return@withAnalyzedFile emptyList()
+            val cls = co.symbol as? KaClassSymbol ?: return@withAnalyzedFile emptyList()
+
+            val parents = mutableListOf<K2TypeHierarchyNode>()
+            for (st in cls.superTypes) {
+                val parentSym = st.expandedSymbol ?: continue
+                val pCo = parentSym.psi as? KtClassOrObject ?: continue
+                val nameId = pCo.nameIdentifier ?: continue
+                val vPath = resolvePsiFilePath(pCo.containingFile) ?: continue
+                if (vPath.contains("!/")) continue
+                val pPath = runCatching { Path.of(vPath).toAbsolutePath().normalize() }.getOrNull() ?: continue
+                parents.add(
+                    K2TypeHierarchyNode(
+                        pCo.name ?: "",
+                        pCo is KtClass && pCo.isInterface(),
+                        pPath,
+                        pCo.textRange.startOffset,
+                        pCo.textRange.endOffset,
+                        nameId.textRange.startOffset,
+                        nameId.textRange.endOffset
+                    )
+                )
+            }
+            parents
+        }
+    }
+
+    /**
+     * Finds workspace subtypes of the {@link KtClassOrObject} at {@code offset} across all indexed Kotlin files.
+     */
+    @Suppress("DEPRECATION")
+    fun findSubtypesAt(filePath: Path, unsavedContent: String?, offset: Int): List<K2TypeHierarchyNode> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        synchronized(sessionLock) {
+            if (closed) return emptyList()
+            val targetClassId = withAnalyzedFile(normPath, unsavedContent, null) { ktFile ->
+                val clamped = offset.coerceIn(0, (ktFile.textLength - 1).coerceAtLeast(0))
+                val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile null
+                val co = PsiTreeUtil.getParentOfType(leaf, KtClassOrObject::class.java, false)
+                    ?: return@withAnalyzedFile null
+                (co.symbol as? KaClassSymbol)?.classId
+            } ?: return emptyList()
+
+            val subs = mutableListOf<K2TypeHierarchyNode>()
+            for ((path, indexedFile) in filesByPath) {
+                analyze(indexedFile) {
+                    val targetCls = findClass(targetClassId) ?: return@analyze
+                    indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                        override fun visitElement(element: PsiElement) {
+                            if (element is KtClassOrObject && element.nameIdentifier != null) {
+                                val cand = element.symbol as? KaClassSymbol
+                                if (cand != null && cand.classId != targetClassId && cand.isSubClassOf(targetCls)) {
+                                    val nameId = element.nameIdentifier!!
+                                    subs.add(
+                                        K2TypeHierarchyNode(
+                                            element.name ?: "",
+                                            element is KtClass && element.isInterface(),
+                                            path,
+                                            element.textRange.startOffset,
+                                            element.textRange.endOffset,
+                                            nameId.textRange.startOffset,
+                                            nameId.textRange.endOffset
+                                        )
+                                    )
+                                }
+                            }
+                            super.visitElement(element)
+                        }
+                    })
+                }
+            }
+            return subs
+        }
+    }
+
+    private fun KaSession.collectMatchingSpansInFile(
+        ktFile: KtFile,
+        path: Path,
+        targetKeys: Set<String>,
+        includeDeclaration: Boolean,
+        out: MutableList<K2TextSpan>
+    ) {
+        ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+            override fun visitElement(element: PsiElement) {
+                if (element is KtReferenceExpression) {
+                    val matched = element.references
+                        .filterIsInstance<KtReference>()
+                        .flatMap { it.resolveToSymbols() }
+                        .any { symbolMatchKey(it) in targetKeys }
+                    if (matched) {
+                        val r = element.textRange
+                        out.add(K2TextSpan(path, r.startOffset, r.endOffset, false))
+                    }
+                } else if (includeDeclaration && element is KtNamedDeclaration && element.nameIdentifier != null) {
+                    val key = symbolMatchKey(element.symbol)
+                    if (key in targetKeys) {
+                        val r = element.nameIdentifier!!.textRange
+                        out.add(K2TextSpan(path, r.startOffset, r.endOffset, true))
+                    }
+                }
+                super.visitElement(element)
+            }
+        })
+    }
+
+    private fun KaSession.symbolMatchKey(symbol: KaSymbol): String {
+        val canonical: KaSymbol = if (symbol is KaCallableSymbol) {
+            runCatching { symbol.fakeOverrideOriginal }.getOrDefault(symbol)
+        } else {
+            symbol
+        }
+        val psi = runCatching { canonical.psi }.getOrNull()
+        val vPath = runCatching { resolvePsiFilePath(psi?.containingFile) }.getOrNull()
+        if (psi != null && vPath != null && !vPath.contains("!/")) {
+            val nameOffset = runCatching {
+                when (psi) {
+                    is KtNamedDeclaration -> psi.nameIdentifier?.textOffset ?: psi.textOffset
+                    is PsiNameIdentifierOwner -> psi.nameIdentifier?.textOffset ?: psi.textOffset
+                    else -> psi.textOffset
+                }
+            }.getOrNull()
+            if (nameOffset != null) {
+                return "PSI:$vPath#$nameOffset"
+            }
+        }
+        val fq = when (canonical) {
+            is KaCallableSymbol -> canonical.callableId?.asSingleFqName()?.asString()
+            is KaClassLikeSymbol -> canonical.classId?.asFqNameString()
+            is KaPackageSymbol -> canonical.fqName.asString()
+            else -> null
+        } ?: return ""
+        return "SYM:${symbolKind(canonical)}:$fq"
+    }
+
     @Suppress("DEPRECATION")
     private fun <R> withAnalyzedFile(
         filePath: Path,
@@ -582,16 +1190,32 @@ class K2AnalysisFacade private constructor(
     ): R {
         synchronized(sessionLock) {
             if (closed) return defaultValue
-            val original = findKtFile(filePath) ?: return defaultValue
+            val normPath = filePath.toAbsolutePath().normalize()
+            val original = findKtFile(normPath) ?: return defaultValue
             if (unsavedContent == null) {
                 return analyze(original) { action(original) }
             }
             val factory = KtPsiFactory.contextual(original)
             val copy = factory.createFile(original.name, unsavedContent)
-            return analyze(copy) {
-                action(copy)
+            activeCopyPath = normPath
+            activeCopyFile = copy
+            try {
+                return analyze(copy) {
+                    action(copy)
+                }
+            } finally {
+                activeCopyPath = null
+                activeCopyFile = null
             }
         }
+    }
+
+    private fun resolvePsiFilePath(psiFile: PsiFile?): String? {
+        if (psiFile == null) return null
+        if (psiFile === activeCopyFile && activeCopyPath != null) {
+            return activeCopyPath.toString()
+        }
+        return psiFile.virtualFile?.path
     }
 
     override fun close() {
@@ -671,31 +1295,73 @@ class K2AnalysisFacade private constructor(
             else -> name
         }
         val signature = renderSignature(symbol)
-        val psi: PsiElement? = symbol.psi
-        val vPath = psi?.containingFile?.virtualFile?.path
+        val psi: PsiElement? = runCatching { symbol.psi }.getOrNull()
+        val vPath = resolvePsiFilePath(psi?.containingFile)
         val isJarEntry = vPath != null && vPath.contains("!/")
         val targetPath = if (vPath != null && !isJarEntry) {
             runCatching { Path.of(vPath).toAbsolutePath().normalize() }.getOrNull()
         } else {
             null
         }
-        val jarEntryUri = if (isJarEntry) {
-            val normalizedJar = vPath.replace('\\', '/')
-            if (normalizedJar.startsWith("/")) "kb-kt-jar://$normalizedJar" else "kb-kt-jar:///$normalizedJar"
+        val jarEntryUri = when {
+            isJarEntry -> {
+                val normalizedJar = vPath.replace('\\', '/')
+                if (normalizedJar.startsWith("/")) "kb-kt-jar://$normalizedJar" else "kb-kt-jar:///$normalizedJar"
+            }
+            targetPath == null -> resolveBinaryJarEntryUri(symbol)
+            else -> null
+        }
+        val nameRange = if (targetPath != null && psi != null) {
+            runCatching {
+                when (psi) {
+                    is KtNamedDeclaration -> psi.nameIdentifier?.textRange
+                    is PsiNameIdentifierOwner -> psi.nameIdentifier?.textRange
+                    else -> null
+                }
+            }.getOrNull()
         } else {
             null
         }
-        val nameRange = when (psi) {
-            is KtNamedDeclaration -> psi.nameIdentifier?.textRange
-            is PsiNameIdentifierOwner -> psi.nameIdentifier?.textRange
-            else -> null
-        }
-        val targetOffset = nameRange?.startOffset ?: (psi?.textOffset ?: 0)
+        val targetOffset = nameRange?.startOffset
+            ?: if (targetPath != null) runCatching { psi?.textOffset }.getOrNull() ?: 0 else 0
         val targetEndOffset = nameRange?.endOffset ?: (targetOffset + name.length)
         val isJava = psi is PsiMethod || psi is PsiClass || psi is PsiField
-        || (psi?.containingFile?.name?.endsWith(".java") == true)
+            || (runCatching { psi?.containingFile?.name?.endsWith(".java") == true }.getOrDefault(false))
 
         return K2ResolvedSymbol(kind, name, fqName, signature, targetPath, targetOffset, targetEndOffset, isJava, jarEntryUri)
+    }
+
+    @OptIn(KaExperimentalApi::class, KaPlatformInterface::class)
+    private fun KaSession.resolveBinaryJarEntryUri(symbol: KaSymbol): String? {
+        val jvmClassName: String = when (symbol) {
+            is KaCallableSymbol -> runCatching { symbol.containingJvmClassName }.getOrNull()
+                ?: symbol.callableId?.classId?.asFqNameString()
+            is KaClassLikeSymbol -> symbol.classId?.asFqNameString()
+            else -> null
+        } ?: return null
+        val internalPath = jvmClassName.replace('.', '/') + ".class"
+        val mod = runCatching { symbol.containingModule }.getOrNull() as? KaLibraryModule
+        if (mod != null) {
+            if (mod.isSdk) {
+                return "kb-kt-jar://jrt/java.base/$internalPath"
+            }
+            for (root in mod.binaryRoots) {
+                if (Files.isRegularFile(root) && root.toString().endsWith(".jar")) {
+                    val found = runCatching {
+                        java.util.jar.JarFile(root.toFile()).use { it.getJarEntry(internalPath) != null }
+                    }.getOrDefault(false)
+                    if (found) {
+                        val normJar = root.toAbsolutePath().normalize().toString().replace('\\', '/')
+                        return if (normJar.startsWith("/")) "kb-kt-jar://$normJar!/$internalPath"
+                        else "kb-kt-jar:///$normJar!/$internalPath"
+                    }
+                }
+            }
+        }
+        if (jvmClassName.startsWith("java.") || jvmClassName.startsWith("javax.")) {
+            return "kb-kt-jar://jrt/java.base/$internalPath"
+        }
+        return null
     }
 
     private fun symbolKind(symbol: KaSymbol): String = when (symbol) {

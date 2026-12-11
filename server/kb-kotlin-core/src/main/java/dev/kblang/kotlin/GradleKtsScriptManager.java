@@ -16,56 +16,7 @@ import kotlin.script.experimental.host.HostConfigurationKt;
 import kotlin.script.experimental.host.ScriptingHostConfiguration;
 import kotlin.script.experimental.jvm.JvmDependency;
 import kotlin.script.experimental.jvm.JvmScriptingHostConfigurationKt;
-import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
-import com.intellij.mock.MockProject;
-import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar;
-import org.jetbrains.kotlin.config.CompilerConfiguration;
-import org.jetbrains.kotlin.container.DslKt;
-import org.jetbrains.kotlin.container.StorageComponentContainer;
-import org.jetbrains.kotlin.descriptors.ClassDescriptor;
-import org.jetbrains.kotlin.descriptors.ClassifierDescriptor;
-import org.jetbrains.kotlin.descriptors.DeclarationDescriptor;
-import org.jetbrains.kotlin.descriptors.FunctionDescriptor;
-import org.jetbrains.kotlin.descriptors.ModuleDescriptor;
-import org.jetbrains.kotlin.descriptors.PropertyDescriptor;
-import org.jetbrains.kotlin.descriptors.VariableDescriptor;
-import org.jetbrains.kotlin.extensions.CompilerConfigurationExtension;
-import org.jetbrains.kotlin.extensions.StorageComponentContainerContributor;
-import org.jetbrains.kotlin.cli.FrontendConfigurationKeysKt;
-import org.jetbrains.kotlin.name.FqName;
-import org.jetbrains.kotlin.platform.TargetPlatform;
-import org.jetbrains.kotlin.psi.Call;
-import org.jetbrains.kotlin.psi.KtBinaryExpression;
-import org.jetbrains.kotlin.psi.KtExpression;
-import org.jetbrains.kotlin.psi.KtModifierListOwner;
-import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression;
-import org.jetbrains.kotlin.resolve.BindingContext;
-import org.jetbrains.kotlin.resolve.BindingContextUtils;
-import org.jetbrains.kotlin.resolve.calls.context.TemporaryTraceAndCache;
-import org.jetbrains.kotlin.resolve.calls.results.OverloadResolutionResults;
-import org.jetbrains.kotlin.resolve.calls.results.OverloadResolutionResultsUtil;
-import org.jetbrains.kotlin.resolve.calls.util.CallMaker;
-import org.jetbrains.kotlin.resolve.extensions.AssignResolutionAltererExtension;
-import org.jetbrains.kotlin.resolve.extensions.ExtraImportsProviderExtension;
-import org.jetbrains.kotlin.resolve.extensions.SyntheticResolveExtension;
-import org.jetbrains.kotlin.resolve.sam.SamWithReceiverResolver;
-import org.jetbrains.kotlin.resolve.scopes.LexicalWritableScope;
-import org.jetbrains.kotlin.resolve.scopes.receivers.ExpressionReceiver;
-import org.jetbrains.kotlin.types.TypeUtils;
-import org.jetbrains.kotlin.types.expressions.ExpressionTypingComponents;
-import org.jetbrains.kotlin.types.expressions.ExpressionTypingContext;
-import org.jetbrains.kotlin.types.expressions.KotlinTypeInfo;
-import org.jetbrains.kotlin.types.expressions.OperatorConventions;
-import org.jetbrains.kotlin.types.typeUtil.TypeUtilsKt;
-import org.jetbrains.kotlin.scripting.compiler.plugin.ScriptingCompilerConfigurationExtension;
-import org.jetbrains.kotlin.scripting.compiler.plugin.definitions.CliScriptDefinitionProvider;
-import org.jetbrains.kotlin.scripting.configuration.ScriptingConfigurationKeys;
-import org.jetbrains.kotlin.scripting.definitions.ScriptConfigurationsProvider;
 import org.jetbrains.kotlin.scripting.definitions.ScriptDefinition;
-import org.jetbrains.kotlin.scripting.definitions.ScriptDefinitionProvider;
-import org.jetbrains.kotlin.scripting.extensions.ScriptExtraImportsProviderExtension;
-import org.jetbrains.kotlin.scripting.extensions.ScriptingResolveExtension;
-import org.jetbrains.kotlin.scripting.resolve.ScriptCompilationConfigurationWrapper;
 
 import java.io.File;
 import java.io.IOException;
@@ -298,6 +249,36 @@ final class GradleKtsScriptManager {
                 public ClassLoader getContextClassLoader() {
                     return classLoader;
                 }
+
+                @Override
+                public List<String> getAnnotationsForSamWithReceivers() {
+                    List<String> list = new ArrayList<>();
+                    List<String> base = super.getAnnotationsForSamWithReceivers();
+                    if (base != null) {
+                        list.addAll(base);
+                    }
+                    if (!list.contains("org.gradle.api.HasImplicitReceiver")) {
+                        list.add("org.gradle.api.HasImplicitReceiver");
+                    }
+                    return list;
+                }
+
+                @Override
+                public Iterable<String> getCompilerOptions() {
+                    List<String> opts = new ArrayList<>();
+                    Iterable<String> base = super.getCompilerOptions();
+                    if (base != null) {
+                        for (String opt : base) {
+                            opts.add(opt);
+                        }
+                    }
+                    String assignOpt = "plugin:org.jetbrains.kotlin.assignment:annotation=org.gradle.api.SupportsKotlinAssignmentOverloading";
+                    if (!opts.contains(assignOpt)) {
+                        opts.add("-P");
+                        opts.add(assignOpt);
+                    }
+                    return opts;
+                }
             };
 
             cache.put(cacheKey, new CachedScriptDef(cacheKey, classLoader, def, gradleBacked));
@@ -307,121 +288,6 @@ final class GradleKtsScriptManager {
                     + targetUri + ": " + e.getMessage());
             return null;
         }
-    }
-
-    /**
-     * Registers Scripting configuration & resolve extensions on {@code env} when {@code scriptDef}
-     * is present, enabling native {@code KtScript} compilation with implicit receiver and SAM-with-receiver.
-     */
-    static void configureEnvironment(
-            CompilerConfiguration config,
-            ScriptDefinition scriptDef
-    ) {
-        if (config == null || scriptDef == null) {
-            return;
-        }
-        config.put(
-                ScriptingConfigurationKeys.INSTANCE.getDISABLE_SCRIPT_DEFINITIONS_AUTOLOADING_OPTION(),
-                true
-        );
-        config.add(ScriptingConfigurationKeys.INSTANCE.getSCRIPT_DEFINITIONS(), scriptDef);
-        CompilerPluginRegistrar.ExtensionStorage storage =
-                FrontendConfigurationKeysKt.getExtensionsStorage(config);
-        if (storage != null) {
-            CliScriptDefinitionProvider provider = new CliScriptDefinitionProvider();
-            provider.setScriptDefinitions(List.of(scriptDef));
-            storage.registerExtension(ScriptDefinitionProvider.Companion, provider);
-            storage.registerExtension(
-                    ScriptConfigurationsProvider.Companion,
-                    new ScriptConfigurationsProvider(null) {
-                        @Override
-                        public ResultWithDiagnostics<ScriptCompilationConfigurationWrapper> getScriptCompilationConfiguration(
-                                SourceCode script,
-                                ScriptCompilationConfiguration providedConfiguration
-                        ) {
-                            ScriptCompilationConfiguration cfg = providedConfiguration != null
-                                    ? providedConfiguration
-                                    : scriptDef.getCompilationConfiguration();
-                            return new ResultWithDiagnostics.Success<>(
-                                    new ScriptCompilationConfigurationWrapper(script, cfg),
-                                    List.of()
-                            );
-                        }
-                    }
-            );
-            storage.registerExtension(
-                    CompilerConfigurationExtension.Companion,
-                    new ScriptingCompilerConfigurationExtension(scriptDef.getHostConfiguration(), provider)
-            );
-            storage.registerExtension(
-                    SyntheticResolveExtension.Companion,
-                    new ScriptingResolveExtension()
-            );
-            storage.registerExtension(
-                    ExtraImportsProviderExtension.Companion,
-                    new ScriptExtraImportsProviderExtension()
-            );
-            storage.registerExtension(
-                    StorageComponentContainerContributor.Companion,
-                    createSamWithReceiverContributor(scriptDef)
-            );
-            storage.registerExtension(
-                    AssignResolutionAltererExtension.Companion,
-                    createGradleAssignResolutionAlterer()
-            );
-        }
-    }
-
-    static void registerProjectExtensions(KotlinCoreEnvironment env, ScriptDefinition scriptDef) {
-        if (env == null || scriptDef == null) {
-            return;
-        }
-        CliScriptDefinitionProvider provider = new CliScriptDefinitionProvider();
-        provider.setScriptDefinitions(List.of(scriptDef));
-        if (!env.getProject().getExtensionArea().hasExtensionPoint(
-                StorageComponentContainerContributor.Companion.getExtensionPointName().getName())) {
-            StorageComponentContainerContributor.Companion.registerExtensionPoint(env.getProject());
-        }
-        StorageComponentContainerContributor.Companion.registerExtension(
-                env.getProject(),
-                createSamWithReceiverContributor(scriptDef)
-        );
-        if (!env.getProject().getExtensionArea().hasExtensionPoint(
-                AssignResolutionAltererExtension.Companion.getExtensionPointName().getName())) {
-            AssignResolutionAltererExtension.Companion.registerExtensionPoint(env.getProject());
-        }
-        AssignResolutionAltererExtension.Companion.registerExtension(
-                env.getProject(),
-                createGradleAssignResolutionAlterer()
-        );
-        if (env.getProject() instanceof MockProject mockProject) {
-            if (ScriptDefinitionProvider.Companion.getServiceIfCreated(mockProject) == null) {
-                mockProject.registerService(ScriptDefinitionProvider.class, provider);
-            }
-            if (mockProject.getServiceIfCreated(ScriptConfigurationsProvider.class) == null) {
-                mockProject.registerService(
-                        ScriptConfigurationsProvider.class,
-                        new ScriptConfigurationsProvider(mockProject) {
-                            @Override
-                            public ResultWithDiagnostics<ScriptCompilationConfigurationWrapper> getScriptCompilationConfiguration(
-                                    SourceCode script,
-                                    ScriptCompilationConfiguration providedConfiguration
-                            ) {
-                                ScriptCompilationConfiguration cfg = providedConfiguration != null
-                                        ? providedConfiguration
-                                        : scriptDef.getCompilationConfiguration();
-                                return new ResultWithDiagnostics.Success<>(
-                                        new ScriptCompilationConfigurationWrapper(script, cfg),
-                                        List.of()
-                                );
-                            }
-                        }
-                );
-            }
-        }
-        // Apply scripting configuration immediately so implicit receivers & SAM-with-receiver are active
-        new ScriptingCompilerConfigurationExtension(scriptDef.getHostConfiguration(), provider)
-                .updateConfiguration(env.getProject(), env.getConfiguration());
     }
 
     synchronized void clear() {
@@ -451,150 +317,6 @@ final class GradleKtsScriptManager {
             }
         }
         return null;
-    }
-
-    private static final FqName GRADLE_ASSIGNMENT_ANNOTATION =
-            new FqName("org.gradle.api.SupportsKotlinAssignmentOverloading");
-
-    private static AssignResolutionAltererExtension createGradleAssignResolutionAlterer() {
-        List<String> annotations = List.of(GRADLE_ASSIGNMENT_ANNOTATION.asString());
-        return new AssignResolutionAltererExtension() {
-            @Override
-            public List<String> getAnnotationFqNames(KtModifierListOwner modifierListOwner) {
-                return annotations;
-            }
-
-            @Override
-            public boolean needOverloadAssign(
-                    KtBinaryExpression expression,
-                    org.jetbrains.kotlin.types.KotlinType leftType,
-                    BindingContext bindingContext
-            ) {
-                if (expression == null || leftType == null || bindingContext == null) {
-                    return false;
-                }
-                VariableDescriptor varDesc = BindingContextUtils.extractVariableFromResolvedCall(
-                        bindingContext, expression.getLeft()
-                );
-                if (!(varDesc instanceof PropertyDescriptor prop) || prop.isVar()) {
-                    return false;
-                }
-                return supportsGradleAssignment(leftType);
-            }
-
-            @Override
-            public KotlinTypeInfo resolveAssign(
-                    BindingContext bindingContext,
-                    KtBinaryExpression expression,
-                    KtExpression leftOperand,
-                    KtExpression left,
-                    KotlinTypeInfo leftInfo,
-                    ExpressionTypingContext context,
-                    ExpressionTypingComponents components,
-                    LexicalWritableScope scope
-            ) {
-                org.jetbrains.kotlin.types.KotlinType leftType = leftInfo != null ? leftInfo.getType() : null;
-                if (leftType == null) {
-                    return null;
-                }
-                if (leftOperand instanceof KtSafeQualifiedExpression) {
-                    leftType = TypeUtilsKt.makeNotNullable(leftType);
-                }
-                ExpressionReceiver receiver = ExpressionReceiver.Companion.create(
-                        left, leftType, context.trace.getBindingContext()
-                );
-                TemporaryTraceAndCache tempTrace = TemporaryTraceAndCache.create(
-                        context, "trace to check assignment operation like '=' for", expression
-                );
-                ExpressionTypingContext newContext = (ExpressionTypingContext)
-                        ((ExpressionTypingContext) context.replaceTraceAndCache(tempTrace)).replaceScope(scope);
-                Call call = CallMaker.makeCallWithExpressions(
-                        expression,
-                        receiver,
-                        null,
-                        expression.getOperationReference(),
-                        java.util.Collections.singletonList(expression.getRight())
-                );
-                OverloadResolutionResults<FunctionDescriptor> results =
-                        components.callResolver.resolveCallWithGivenName(
-                                newContext,
-                                call,
-                                expression.getOperationReference(),
-                                OperatorConventions.ASSIGN_METHOD
-                        );
-                org.jetbrains.kotlin.types.KotlinType resultType = OverloadResolutionResultsUtil.getResultingType(results, context);
-                if (results.isSuccess() && resultType != null) {
-                    tempTrace.commit();
-                    if (TypeUtilsKt.isUnit(resultType)) {
-                        return leftInfo.replaceType(resultType);
-                    }
-                }
-                return null;
-            }
-        };
-    }
-
-    private static boolean supportsGradleAssignment(org.jetbrains.kotlin.types.KotlinType type) {
-        if (hasGradleAssignmentAnnotation(type)) {
-            return true;
-        }
-        for (org.jetbrains.kotlin.types.KotlinType superType : TypeUtils.getAllSupertypes(type)) {
-            if (hasGradleAssignmentAnnotation(superType)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasGradleAssignmentAnnotation(org.jetbrains.kotlin.types.KotlinType type) {
-        if (type == null) return false;
-        ClassifierDescriptor decl = type.getConstructor().getDeclarationDescriptor();
-        if (decl == null) return false;
-        return decl.getAnnotations().hasAnnotation(GRADLE_ASSIGNMENT_ANNOTATION);
-    }
-
-    private static StorageComponentContainerContributor createSamWithReceiverContributor(ScriptDefinition scriptDef) {
-        List<FqName> samFqNames = new ArrayList<>();
-        if (scriptDef.getAnnotationsForSamWithReceivers() != null) {
-            for (String ann : scriptDef.getAnnotationsForSamWithReceivers()) {
-                if (ann != null && !ann.isBlank()) {
-                    samFqNames.add(new FqName(ann));
-                }
-            }
-        }
-        FqName gradleImplicit = new FqName("org.gradle.api.HasImplicitReceiver");
-        if (!samFqNames.contains(gradleImplicit)) {
-            samFqNames.add(gradleImplicit);
-        }
-        SamWithReceiverResolver resolver = functionDescriptor -> hasSamWithReceiverAnnotation(functionDescriptor, samFqNames);
-        return new StorageComponentContainerContributor() {
-            @Override
-            public void registerModuleComponents(
-                    StorageComponentContainer container,
-                    TargetPlatform platform,
-                    ModuleDescriptor moduleDescriptor
-            ) {
-                DslKt.useInstance(container, resolver);
-            }
-        };
-    }
-
-    private static boolean hasSamWithReceiverAnnotation(FunctionDescriptor fn, List<FqName> samFqNames) {
-        if (fn == null) return false;
-        DeclarationDescriptor owner = fn.getContainingDeclaration();
-        if (owner instanceof ClassDescriptor cls) {
-            for (FqName fqName : samFqNames) {
-                if (cls.getAnnotations().hasAnnotation(fqName)) {
-                    return true;
-                }
-            }
-        }
-        for (FqName fqName : samFqNames) {
-            if (fn.getAnnotations().hasAnnotation(fqName)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static String buildCacheKey(

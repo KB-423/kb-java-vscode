@@ -188,6 +188,23 @@ class K2AnalysisFacadeJavaTest {
             List<K2InlayHint> inlayHints = facade.collectInlayHints(validKtFile, null);
             assertTrue(inlayHints.stream().anyMatch(h -> "TYPE".equals(h.kind()) && h.label().contains("Int")),
                     "Expected inferred `: Int` K2 type inlay hint, got: " + inlayHints);
+
+            // 12. Document highlights, references, typeDefinition, and prepareRename on local `bounded`
+            int boundedDeclOffset = validKtSource.indexOf("val bounded") + "val ".length() + 1;
+            List<K2TextSpan> highlights = facade.documentHighlightsAt(validKtFile, null, boundedDeclOffset);
+            assertEquals(2, highlights.size(), "Expected declaration + usage highlight for 'bounded', got: " + highlights);
+            assertTrue(highlights.stream().anyMatch(K2TextSpan::writeAccess));
+
+            List<K2TextSpan> refs = facade.findReferencesAt(validKtFile, null, boundedDeclOffset, true);
+            assertEquals(2, refs.size(), "Expected 2 references (decl + read) for 'bounded', got: " + refs);
+
+            Optional<K2ResolvedSymbol> typeDef = facade.typeDefinitionAt(validKtFile, null, boundedDeclOffset);
+            assertTrue(typeDef.isPresent(), "Expected K2 typeDefinition for 'bounded'");
+            assertEquals("Int", typeDef.get().name());
+
+            Optional<K2TextSpan> prepRename = facade.prepareRenameAt(validKtFile, null, boundedDeclOffset);
+            assertTrue(prepRename.isPresent(), "Expected K2 prepareRename span for 'bounded'");
+            assertEquals("bounded".length(), prepRename.get().endOffset() - prepRename.get().startOffset());
         }
     }
 

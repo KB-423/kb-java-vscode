@@ -44,8 +44,18 @@ public final class K2WorkspaceSpecBuilder {
             List<Path> extraStdlibJars,
             boolean includeScripts
     ) {
+        return fromWorkspaceContext(context, jdkHome, extraStdlibJars, includeScripts, Map.of());
+    }
+
+    public static K2WorkspaceSpec fromWorkspaceContext(
+            WorkspaceContext context,
+            Path jdkHome,
+            List<Path> extraStdlibJars,
+            boolean includeScripts,
+            Map<Path, String> unsavedOverrides
+    ) {
         if (context == null) {
-            return new K2WorkspaceSpec(jdkHome, List.of(), List.of());
+            return new K2WorkspaceSpec(jdkHome, List.of(), List.of(), unsavedOverrides);
         }
         List<ModuleInfo> rawModules = context.getModules() != null ? context.getModules() : List.of();
         Map<String, String> byName = new HashMap<>();
@@ -105,7 +115,7 @@ public final class K2WorkspaceSpecBuilder {
             }
         }
 
-        return new K2WorkspaceSpec(jdkHome, k2Modules, k2Scripts);
+        return new K2WorkspaceSpec(jdkHome, k2Modules, k2Scripts, unsavedOverrides);
     }
 
     private static List<String> resolveWorkspaceDeps(

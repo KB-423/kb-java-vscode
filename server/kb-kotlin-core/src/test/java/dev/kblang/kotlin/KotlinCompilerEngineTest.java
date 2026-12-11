@@ -236,13 +236,13 @@ class KotlinCompilerEngineTest {
         KotlinCompilerEngine engine = new KotlinCompilerEngine();
         engine.updateWorkspace(context);
         engine.openDocument(alpha.toUri(), alphaText);
-        engine.analyzeSession(alpha.toUri()).close();
+        engine.warmAnalysis(alpha.toUri());
         engine.openDocument(beta.toUri(), betaText);
 
         assertTrue(engine.hasCachedAnalysis(beta.toUri()),
                 "Opening another file in the same module must reuse the analyzed snapshot");
         long startedAt = System.nanoTime();
-        engine.analyzeSession(beta.toUri()).close();
+        engine.warmAnalysis(beta.toUri());
         long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
         assertTrue(elapsedMs < 500, "Reused Kotlin analysis took " + elapsedMs + "ms");
     }
@@ -328,22 +328,9 @@ class KotlinCompilerEngineTest {
         String resolvedSource = engine.resolveJarEntry(sourceLinks.get(0).getTargetUri()).getContent();
         assertTrue(textAt(resolvedSource, sourceLinks.get(0).getTargetSelectionRange())
                 .contains("setSourceCompatibility"));
-        try (var session = engine.analyzeSession(file.toUri())) {
-            StringBuilder diagnostics = new StringBuilder();
-            int count = 0;
-            for (var diagnostic : session.bindingContext().getDiagnostics()) {
-                if (count++ > 0) {
-                    diagnostics.append(", ");
-                }
-                diagnostics.append(diagnostic.getFactory().getName())
-                        .append('@').append(diagnostic.getTextRanges());
-                if (count >= 30) {
-                    break;
-                }
-            }
-            assertTrue(unresolved.isEmpty(), () -> "Unresolved KTS symbols " + unresolved
-                    + " diagnostics=" + diagnostics);
-        }
+        List<org.eclipse.lsp4j.Diagnostic> diagnostics = engine.diagnose(file.toUri());
+        assertTrue(unresolved.isEmpty(), () -> "Unresolved KTS symbols " + unresolved
+                + " diagnostics=" + diagnostics);
     }
 
     @Test
@@ -497,11 +484,7 @@ class KotlinCompilerEngineTest {
                 .filter(d -> d.getSeverity() == org.eclipse.lsp4j.DiagnosticSeverity.Error)
                 .toList();
         assertTrue(settingsErrors.isEmpty(), "Expected no errors in settings.gradle.kts, got: " + settingsErrors);
-
-        try (KotlinCompilerEngine.Session session = engine.analyzeSession(buildKts.toUri())) {
-            assertNotNull(session.targetFile());
-            assertTrue(session.targetFile().isScript(), "Expected real KtScript node");
-        }
+        assertTrue(engine.hasCachedAnalysis(buildKts.toUri()), "Expected cached K2 script session for build.gradle.kts");
     }
 
     @Test
