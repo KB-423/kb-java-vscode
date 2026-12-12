@@ -3,6 +3,7 @@ package dev.kblang.kotlin;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.plugin.SharedDocumentStore;
 import dev.kblang.api.plugin.VirtualJavaStub;
+import dev.kblang.kotlin.k2.K2JavaStub;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -12,16 +13,22 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
  * Generates lightweight in-memory {@link VirtualJavaStub} sources from Kotlin files so {@code javac}
- * can resolve uncompiled Kotlin classes, objects, and top-level {@code *Kt} facade functions
- * in mixed Java/Kotlin modules.
+ * can resolve uncompiled Kotlin classes, objects, companion objects, constructors, methods, properties,
+ * and top-level {@code *Kt} facade functions in mixed Java/Kotlin modules.
+ *
+ * <p>Prefers K2 Analysis API FIR declaration export when a {@link KotlinCompilerEngine} is provided,
+ * caching per-file API signature hashes so body-only edits do not invalidate Java compiler caches.</p>
  */
 final class KotlinJavaStubGenerator {
 
@@ -33,10 +40,26 @@ final class KotlinJavaStubGenerator {
             "^(?:(?:public|internal|inline|suspend|tailrec|infix|operator)\\s+)*fun\\s+(?:<[^>]+>\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^)]*)\\)(?:\\s*:\\s*([A-Za-z0-9_?.<> ,]+))?"
     );
 
-    private KotlinJavaStubGenerator() {
+    record CachedFileStubs(List<VirtualJavaStub> stubs, String combinedApiHash) {
     }
 
-    static List<VirtualJavaStub> generateForModule(ModuleInfo module, SharedDocumentStore docs) {
+    record InvalidationResult(boolean apiChanged, Set<String> affectedFqns) {
+    }
+
+    private final Map<Path, CachedFileStubs> fileStubCache = new ConcurrentHashMap<>();
+
+    KotlinJavaStubGenerator() {
+    }
+
+    void clearCache() {
+        fileStubCache.clear();
+    }
+
+    List<VirtualJavaStub> generateForModule(
+            ModuleInfo module,
+            SharedDocumentStore docs,
+            KotlinCompilerEngine engine
+    ) {
         if (module == null || module.getSourceRoots() == null) {
             return List.of();
         }
@@ -48,17 +71,89 @@ final class KotlinJavaStubGenerator {
                 walk.filter(Files::isRegularFile)
                         .filter(p -> p.toString().endsWith(".kt"))
                         .forEach(ktFile -> {
+                            Path norm = ktFile.toAbsolutePath().normalize();
                             String content = docs != null
-                                    ? docs.readCurrentContent(ktFile.toUri())
-                                    : readQuietly(ktFile);
+                                    ? docs.readCurrentContent(norm.toUri())
+                                    : readQuietly(norm);
                             if (content != null && !content.isBlank()) {
-                                stubs.addAll(generateForFile(ktFile, content));
+                                CachedFileStubs computed = computeAndCache(norm, content, engine);
+                                stubs.addAll(computed.stubs());
                             }
                         });
             } catch (IOException ignored) {
             }
         }
         return stubs;
+    }
+
+    /**
+     * Recomputes stubs for {@code ktFile} and compares the combined public API signature hash against
+     * the previous cached entry. Returns {@code apiChanged = false} when only method bodies changed.
+     */
+    InvalidationResult refreshFileAndDetectApiChange(
+            Path ktFile,
+            String newContent,
+            KotlinCompilerEngine engine
+    ) {
+        if (ktFile == null) {
+            return new InvalidationResult(false, Set.of());
+        }
+        Path norm = ktFile.toAbsolutePath().normalize();
+        CachedFileStubs previous = fileStubCache.get(norm);
+        if (newContent == null || newContent.isBlank()) {
+            fileStubCache.remove(norm);
+            if (previous == null || previous.stubs().isEmpty()) {
+                return new InvalidationResult(false, Set.of());
+            }
+            Set<String> fqns = new LinkedHashSet<>();
+            for (VirtualJavaStub s : previous.stubs()) fqns.add(s.fqn());
+            return new InvalidationResult(true, fqns);
+        }
+
+        CachedFileStubs next = computeAndCache(norm, newContent, engine);
+        if (previous != null && previous.combinedApiHash().equals(next.combinedApiHash())) {
+            return new InvalidationResult(false, Set.of());
+        }
+        Set<String> affected = new LinkedHashSet<>();
+        if (previous != null) {
+            for (VirtualJavaStub s : previous.stubs()) affected.add(s.fqn());
+        }
+        for (VirtualJavaStub s : next.stubs()) affected.add(s.fqn());
+        return new InvalidationResult(true, affected);
+    }
+
+    private CachedFileStubs computeAndCache(Path normFile, String content, KotlinCompilerEngine engine) {
+        List<VirtualJavaStub> generated = null;
+        if (engine != null) {
+            List<K2JavaStub> k2Stubs = engine.exportK2JavaStubs(normFile.toUri(), content);
+            if (!k2Stubs.isEmpty()) {
+                generated = new ArrayList<>(k2Stubs.size());
+                for (K2JavaStub ks : k2Stubs) {
+                    generated.add(new VirtualJavaStub(
+                            ks.fqn(),
+                            ks.packageName(),
+                            ks.javaSource(),
+                            normFile.toUri(),
+                            ks.memberLines(),
+                            sha256(ks.javaSource())
+                    ));
+                }
+            }
+        }
+        if (generated == null) {
+            generated = generateForFile(normFile, content);
+        }
+        StringBuilder hashInput = new StringBuilder();
+        for (VirtualJavaStub s : generated) {
+            hashInput.append(s.fqn()).append(':').append(s.apiHash()).append('\n');
+        }
+        CachedFileStubs entry = new CachedFileStubs(List.copyOf(generated), sha256(hashInput.toString()));
+        fileStubCache.put(normFile, entry);
+        return entry;
+    }
+
+    static List<VirtualJavaStub> generateForModule(ModuleInfo module, SharedDocumentStore docs) {
+        return new KotlinJavaStubGenerator().generateForModule(module, docs, null);
     }
 
     static List<VirtualJavaStub> generateForFile(Path ktFile, String content) {

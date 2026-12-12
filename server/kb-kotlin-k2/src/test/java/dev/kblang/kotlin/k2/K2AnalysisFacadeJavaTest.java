@@ -437,4 +437,76 @@ class K2AnalysisFacadeJavaTest {
                     "Expected unsaved Java method 'liveMethod' in K2 member completion, got: " + members);
         }
     }
+
+    @Test
+    void exportJavaStubsAndResolveDotReceiverTypes(@TempDir Path tempDir) throws Exception {
+        Path ktRoot = tempDir.resolve("src/main/kotlin");
+        Files.createDirectories(ktRoot.resolve("demo/stub"));
+
+        Path ktFile = ktRoot.resolve("demo/stub/Greeter.kt");
+        String srcV1 = """
+                package demo.stub
+
+                class Greeter(val prefix: String) {
+                    fun format(name: String): String {
+                        return "$prefix:$name"
+                    }
+
+                    companion object {
+                        @JvmStatic
+                        fun defaultGreeter(): Greeter = Greeter("hi")
+                    }
+                }
+
+                object SingletonTag {
+                    fun tag(): String = "v1"
+                }
+
+                fun topHelper(x: Int): Int = x + 1
+                """;
+        Files.writeString(ktFile, srcV1);
+
+        K2WorkspaceSpec spec = new K2WorkspaceSpec(
+                jdkHome(),
+                List.of(new K2ModuleSpec("app", List.of(ktRoot), List.of(stdlibJar()), List.of())),
+                List.of()
+        );
+
+        try (K2AnalysisFacade facade = K2AnalysisFacade.create(spec)) {
+            List<K2JavaStub> stubsV1 = facade.exportJavaStubs(ktFile, null);
+            assertTrue(stubsV1.stream().anyMatch(s -> "demo.stub.Greeter".equals(s.fqn())
+                    && s.javaSource().contains("public java.lang.String format(java.lang.String name)")
+                    && s.javaSource().contains("public static demo.stub.Greeter defaultGreeter()")),
+                    "Expected K2 Java stub for Greeter + @JvmStatic companion, got: " + stubsV1);
+            assertTrue(stubsV1.stream().anyMatch(s -> "demo.stub.SingletonTag".equals(s.fqn())
+                    && s.javaSource().contains("INSTANCE")),
+                    "Expected K2 Java stub for object SingletonTag, got: " + stubsV1);
+            assertTrue(stubsV1.stream().anyMatch(s -> "demo.stub.GreeterKt".equals(s.fqn())
+                    && s.javaSource().contains("public static int topHelper(int x)")),
+                    "Expected K2 Java stub for top-level facade GreeterKt, got: " + stubsV1);
+
+            // Body-only edit must produce identical Java stub sources
+            String srcBodyOnly = srcV1.replace("return \"$prefix:$name\"", "return \"[$prefix] $name\"");
+            List<K2JavaStub> stubsBodyOnly = facade.exportJavaStubs(ktFile, srcBodyOnly);
+            assertEquals(
+                    stubsV1.stream().map(K2JavaStub::javaSource).toList(),
+                    stubsBodyOnly.stream().map(K2JavaStub::javaSource).toList(),
+                    "Body-only edit must not change exported Java stub signatures"
+            );
+
+            // Signature edit must change exported Java stub source
+            String srcSigChanged = srcV1.replace("fun topHelper(x: Int): Int = x + 1", "fun topHelper(x: Int, y: Int): Long = (x + y).toLong()");
+            List<K2JavaStub> stubsSigChanged = facade.exportJavaStubs(ktFile, srcSigChanged);
+            assertTrue(stubsSigChanged.stream().anyMatch(s -> "demo.stub.GreeterKt".equals(s.fqn())
+                    && s.javaSource().contains("public static long topHelper(int x, int y)")),
+                    "Signature edit must update exported Java stub");
+
+            // Dot receiver types on `prefix.` include kotlin.String and kotlin.CharSequence
+            String dotSrc = srcV1.replace("return \"$prefix:$name\"", "val x = prefix.\nreturn x.toString()");
+            int dotOffset = dotSrc.indexOf("prefix.") + "prefix.".length();
+            java.util.Set<String> receivers = facade.resolveDotReceiverTypes(ktFile, dotSrc, dotOffset);
+            assertTrue(receivers.contains("kotlin.String"), "Expected kotlin.String in receiver types, got: " + receivers);
+            assertTrue(receivers.contains("kotlin.CharSequence"), "Expected supertype kotlin.CharSequence in receiver types, got: " + receivers);
+        }
+    }
 }

@@ -6,6 +6,11 @@ import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.KotlinDslScriptInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.plugin.CrossLanguageBridge;
+import dev.kblang.api.plugin.DiskBackedSharedJarIndex;
+import dev.kblang.api.plugin.SharedJarIndex;
+import dev.kblang.api.plugin.VirtualJavaStub;
+import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.DefinitionParams;
 import org.eclipse.lsp4j.Diagnostic;
 import org.eclipse.lsp4j.DiagnosticSeverity;
@@ -14,6 +19,7 @@ import org.eclipse.lsp4j.Location;
 import org.eclipse.lsp4j.LocationLink;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
+import org.eclipse.lsp4j.TextDocumentContentChangeEvent;
 import org.eclipse.lsp4j.TextDocumentIdentifier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -535,6 +541,139 @@ class KotlinCompilerEngineTest {
         engine.setSyncInProgress(false);
         assertFalse(engine.diagnose(buildKts.toUri()).isEmpty(),
                 "Expected semantic error after syncInProgress returns to false");
+    }
+
+    @Test
+    void javaStubIncrementalInvalidationIgnoresBodyOnlyEditsAndNotifiesOnSignatureChange(@TempDir Path tempDir) throws Exception {
+        Path modRoot = tempDir.resolve("mod-mixed");
+        Path ktDir = modRoot.resolve("src/main/kotlin/demo");
+        Files.createDirectories(ktDir);
+
+        Path ktFile = ktDir.resolve("Service.kt");
+        String v1 = """
+                package demo
+
+                class Service {
+                    fun compute(x: Int): Int {
+                        return x + 1
+                    }
+                }
+                """;
+        Files.writeString(ktFile, v1);
+
+        ModuleInfo mod = module("mod-mixed", modRoot);
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+        ctx.setModules(List.of(mod));
+
+        List<java.util.Set<String>> invalidations = new java.util.ArrayList<>();
+        CrossLanguageBridge recordingBridge = new CrossLanguageBridge() {
+            @Override
+            public List<VirtualJavaStub> getKotlinJavaStubs(String workspaceId, String moduleName) {
+                return List.of();
+            }
+
+            @Override
+            public void notifyStubsInvalidated(String workspaceId, String moduleName, java.util.Set<String> affectedFqns) {
+                invalidations.add(affectedFqns);
+            }
+
+            @Override
+            public List<Location> findCrossLanguageReferences(String originPluginId, String symbolFqn, String memberName, boolean includeDeclaration) {
+                return List.of();
+            }
+
+            @Override
+            public List<Location> findCrossLanguageImplementations(String originPluginId, String symbolFqn, String memberName) {
+                return List.of();
+            }
+        };
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.setCrossLanguageBridge(recordingBridge);
+        engine.updateWorkspace(ctx);
+        engine.openDocument(ktFile.toUri(), v1);
+
+        // Prime cache via module stub generation
+        List<VirtualJavaStub> initialStubs = engine.generateJavaStubsForModule(mod);
+        assertTrue(initialStubs.stream().anyMatch(s -> "demo.Service".equals(s.fqn())
+                && s.javaSource().contains("public int compute(int x)")),
+                "Expected initial K2 Java stub for demo.Service");
+        assertTrue(invalidations.isEmpty());
+
+        // 1. Body-only edit -> must NOT trigger Java stub invalidation
+        String v2BodyOnly = v1.replace("return x + 1", "return x * 2 + 10");
+        engine.applyIncrementalChanges(ktFile.toUri(), List.of(new TextDocumentContentChangeEvent(v2BodyOnly)));
+        assertTrue(invalidations.isEmpty(),
+                "Body-only Kotlin edit must NOT invalidate Java stubs, but got: " + invalidations);
+
+        // 2. Public signature edit -> MUST trigger Java stub invalidation for demo.Service
+        String v3SigChange = v2BodyOnly.replace("fun compute(x: Int): Int", "fun compute(x: Int, factor: Long): Long");
+        engine.applyIncrementalChanges(ktFile.toUri(), List.of(new TextDocumentContentChangeEvent(v3SigChange)));
+        assertEquals(1, invalidations.size(), "Expected exactly 1 invalidation on signature change");
+        assertTrue(invalidations.get(0).contains("demo.Service"),
+                "Expected demo.Service in affectedFqns, got: " + invalidations.get(0));
+    }
+
+    @Test
+    void dotCompletionAutoImportsWorkspaceAndJarMetadataExtensions(@TempDir Path tempDir) throws Exception {
+        Path modRoot = tempDir.resolve("mod-ext");
+        Path extDir = modRoot.resolve("src/main/kotlin/demo/ext");
+        Path appDir = modRoot.resolve("src/main/kotlin/demo/app");
+        Files.createDirectories(extDir);
+        Files.createDirectories(appDir);
+
+        Files.writeString(extDir.resolve("StringExtras.kt"), """
+                package demo.ext
+
+                fun String.exclaimLoudly(): String = uppercase() + "!!!"
+                """);
+
+        Path caller = appDir.resolve("Caller.kt");
+        String callerSrc = """
+                package demo.app
+
+                fun run(title: String) {
+                    val x = title.exclaim
+                }
+                """;
+        Files.writeString(caller, callerSrc);
+
+        // Locate real kotlin-stdlib JAR on classpath to verify @kotlin.Metadata JAR callable extraction too
+        Path stdlibJar = Path.of(kotlin.Unit.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        DiskBackedSharedJarIndex isolatedJarIndex = new DiskBackedSharedJarIndex(tempDir.resolve("jar-cache"));
+
+        ModuleInfo mod = module("mod-ext", modRoot);
+        mod.setClasspath(List.of(stdlibJar.toString()));
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+        ctx.setModules(List.of(mod));
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.getGlobalIndex().setSharedJarIndex(isolatedJarIndex);
+        engine.updateWorkspace(ctx);
+        engine.getGlobalIndex().reindexSync(List.of(ctx));
+        engine.openDocument(caller.toUri(), callerSrc);
+
+        // 1. Verify @kotlin.Metadata extracted stdlib top-level & extension callables into SharedJarIndex
+        List<SharedJarIndex.JarCallableEntry> stdlibCallables = isolatedJarIndex.getJarKotlinCallables(stdlibJar);
+        assertFalse(stdlibCallables.isEmpty(), "Expected @kotlin.Metadata callables from kotlin-stdlib JAR");
+        assertTrue(stdlibCallables.stream().anyMatch(c -> "kotlin.math.min".equals(c.fqn())),
+                "Expected kotlin.math.min extracted from kotlin-stdlib @Metadata");
+        assertTrue(stdlibCallables.stream().anyMatch(c -> c.isExtension() && "kotlin.CharSequence".equals(c.receiverTypeFqn())),
+                "Expected CharSequence extension functions extracted from kotlin-stdlib @Metadata");
+
+        // 2. Verify dot completion on `title.exclaim` surfaces unimported `demo.ext.exclaimLoudly` with auto-import edit
+        int line = 3;
+        int col = callerSrc.lines().skip(line).findFirst().orElseThrow().indexOf("exclaim") + "exclaim".length();
+        List<CompletionItem> items = engine.complete(caller.toUri(), new Position(line, col));
+        CompletionItem extItem = items.stream()
+                .filter(ci -> "exclaimLoudly".equals(ci.getLabel()))
+                .findFirst()
+                .orElse(null);
+        assertNotNull(extItem, "Expected unimported extension 'exclaimLoudly' in dot completion, got: "
+                + items.stream().map(CompletionItem::getLabel).toList());
+        assertNotNull(extItem.getAdditionalTextEdits(), "Expected auto-import additionalTextEdits for exclaimLoudly");
+        assertTrue(extItem.getAdditionalTextEdits().stream().anyMatch(e -> e.getNewText().contains("import demo.ext.exclaimLoudly")),
+                "Expected `import demo.ext.exclaimLoudly` edit, got: " + extItem.getAdditionalTextEdits());
     }
 
     private static ModuleInfo module(String name, Path root) {

@@ -1,6 +1,7 @@
 package dev.kblang.api.plugin;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -34,10 +35,55 @@ public interface SharedJarIndex {
     }
 
     /**
+     * Indexed Kotlin top-level or extension callable extracted from {@code @kotlin.Metadata} in a JAR.
+     *
+     * @param name            callable simple name (e.g. {@code min}, {@code joinToString})
+     * @param packageName     Kotlin package name (e.g. {@code kotlin.math}, {@code kotlin.collections})
+     * @param fqn             importable FQN (e.g. {@code kotlin.math.min})
+     * @param receiverTypeFqn receiver FQN for extension functions/properties (e.g. {@code kotlin.String}),
+     *                        or empty string for non-extension top-level callables
+     * @param isProperty      {@code true} for properties, {@code false} for functions
+     */
+    record JarCallableEntry(
+            String name,
+            String packageName,
+            String fqn,
+            String receiverTypeFqn,
+            boolean isProperty
+    ) {
+        public boolean isExtension() {
+            return receiverTypeFqn != null && !receiverTypeFqn.isEmpty();
+        }
+    }
+
+    /**
+     * Pluggable extractor registered by {@code kb-kotlin-core} so {@code kb-workspace-api} stays
+     * free of Kotlin metadata dependencies while still sharding and persisting Kotlin callables on disk.
+     */
+    @FunctionalInterface
+    interface KotlinMetadataExtractor {
+        List<JarCallableEntry> extract(String internalClassPath, byte[] classBytes);
+    }
+
+    /**
      * Returns an unmodifiable FQN-keyed map of indexed class symbols for {@code jarPath}.
      * Automatically validates {@code (path, size, mtime, schemaVersion)} against memory and disk shards.
      */
     Map<String, JarSymbolEntry> getJarSymbols(Path jarPath);
+
+    /**
+     * Returns an unmodifiable list of Kotlin top-level and extension callables extracted from
+     * {@code @kotlin.Metadata} inside {@code jarPath}, backed by memory and disk shards.
+     */
+    default List<JarCallableEntry> getJarKotlinCallables(Path jarPath) {
+        return List.of();
+    }
+
+    /**
+     * Registers the {@link KotlinMetadataExtractor} used to populate Kotlin callable shards.
+     */
+    default void registerKotlinMetadataExtractor(KotlinMetadataExtractor extractor) {
+    }
 
     /**
      * Returns an unmodifiable FQN-keyed map of indexed class symbols across JDK {@code java.*} and

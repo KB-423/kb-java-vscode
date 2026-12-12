@@ -1,5 +1,6 @@
 package dev.kblang.kotlin;
 
+import dev.kblang.api.plugin.SharedJarIndex;
 import kotlin.metadata.Attributes;
 import kotlin.metadata.ClassKind;
 import kotlin.metadata.KmClass;
@@ -73,6 +74,73 @@ final class KotlinMetadataStubRenderer {
             return List.copyOf(facade.getPartClassNames());
         }
         return List.of();
+    }
+
+    /**
+     * Extracts public top-level and extension functions/properties from {@code @kotlin.Metadata}
+     * inside {@code FileFacade} / {@code MultiFileClassPart} bytecode for {@link SharedJarIndex}.
+     */
+    static List<SharedJarIndex.JarCallableEntry> extractPublicCallables(
+            String internalClassPath,
+            byte[] classBytes
+    ) {
+        Optional<KotlinClassMetadata> metaOpt = readMetadata(classBytes);
+        if (metaOpt.isEmpty()) {
+            return List.of();
+        }
+        KmPackage kmPkg = null;
+        KotlinClassMetadata meta = metaOpt.get();
+        if (meta instanceof KotlinClassMetadata.FileFacade facade) {
+            kmPkg = facade.getKmPackage();
+        } else if (meta instanceof KotlinClassMetadata.MultiFileClassPart part) {
+            kmPkg = part.getKmPackage();
+        }
+        if (kmPkg == null) {
+            return List.of();
+        }
+        String pkg = packageFromInternalPath(internalClassPath);
+        List<SharedJarIndex.JarCallableEntry> out = new ArrayList<>();
+        for (KmFunction fn : kmPkg.getFunctions()) {
+            Visibility vis = Attributes.getVisibility(fn);
+            if (vis != Visibility.PUBLIC && vis != Visibility.PROTECTED) {
+                continue;
+            }
+            String name = fn.getName();
+            if (name == null || name.isBlank() || name.startsWith("<")) {
+                continue;
+            }
+            String receiverFqn = extractReceiverTypeFqn(fn.getReceiverParameterType());
+            String fqn = pkg.isEmpty() ? name : pkg + "." + name;
+            out.add(new SharedJarIndex.JarCallableEntry(name, pkg, fqn, receiverFqn, false));
+        }
+        for (KmProperty prop : kmPkg.getProperties()) {
+            Visibility vis = Attributes.getVisibility(prop);
+            if (vis != Visibility.PUBLIC && vis != Visibility.PROTECTED) {
+                continue;
+            }
+            String name = prop.getName();
+            if (name == null || name.isBlank() || name.startsWith("<")) {
+                continue;
+            }
+            String receiverFqn = extractReceiverTypeFqn(prop.getReceiverParameterType());
+            String fqn = pkg.isEmpty() ? name : pkg + "." + name;
+            out.add(new SharedJarIndex.JarCallableEntry(name, pkg, fqn, receiverFqn, true));
+        }
+        return out;
+    }
+
+    private static String extractReceiverTypeFqn(KmType receiverType) {
+        if (receiverType == null) {
+            return "";
+        }
+        KmClassifier classifier = receiverType.getClassifier();
+        if (classifier instanceof KmClassifier.Class cls) {
+            return cls.getName().replace('/', '.');
+        }
+        if (classifier instanceof KmClassifier.TypeAlias alias) {
+            return alias.getName().replace('/', '.');
+        }
+        return "";
     }
 
     /**

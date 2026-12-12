@@ -91,6 +91,40 @@ class DiskBackedSharedJarIndexTest {
         assertTrue(jdk2.get("java.lang.Override").isAnnotation());
     }
 
+    @Test
+    void persistsKotlinMetadataCallablesToDiskAndReusesOnColdStart(@TempDir Path tempDir) throws Exception {
+        Path cacheDir = tempDir.resolve("kt-meta-index");
+        Path jar = buildJar(tempDir.resolve("lib"), "kt-ext.jar", Map.of(
+                "com/demo/StringExtKt.java", "package com.demo; public final class StringExtKt {}"
+        ));
+
+        SharedJarIndex.KotlinMetadataExtractor extractor = (internalPath, bytes) -> {
+            if ("com/demo/StringExtKt.class".equals(internalPath)) {
+                return List.of(
+                        new SharedJarIndex.JarCallableEntry("shout", "com.demo", "com.demo.shout", "kotlin.String", false),
+                        new SharedJarIndex.JarCallableEntry("compute", "com.demo", "com.demo.compute", "", false)
+                );
+            }
+            return List.of();
+        };
+
+        DiskBackedSharedJarIndex first = new DiskBackedSharedJarIndex(cacheDir);
+        first.registerKotlinMetadataExtractor(extractor);
+        List<SharedJarIndex.JarCallableEntry> callables1 = first.getJarKotlinCallables(jar);
+        assertEquals(2, callables1.size());
+        assertTrue(callables1.stream().anyMatch(c -> c.isExtension() && "com.demo.shout".equals(c.fqn()) && "kotlin.String".equals(c.receiverTypeFqn())));
+        assertTrue(callables1.stream().anyMatch(c -> !c.isExtension() && "com.demo.compute".equals(c.fqn())));
+
+        // Cold restart loads Kotlin callable shard directly from disk without re-invoking extractor
+        DiskBackedSharedJarIndex coldRestart = new DiskBackedSharedJarIndex(cacheDir);
+        coldRestart.registerKotlinMetadataExtractor((p, b) -> {
+            fail("Cold restart should read persisted Kotlin callable shard from disk");
+            return List.of();
+        });
+        List<SharedJarIndex.JarCallableEntry> callables2 = coldRestart.getJarKotlinCallables(jar);
+        assertEquals(callables1, callables2);
+    }
+
     private static Path buildJar(Path workDir, String jarName, Map<String, String> sources) throws Exception {
         Path srcDir = Files.createDirectories(workDir.resolve("src"));
         Path clsDir = Files.createDirectories(workDir.resolve("cls"));

@@ -41,23 +41,40 @@ public class KotlinGlobalIndex {
     ) {
     }
 
+    public record ExtensionEntry(
+            String name,
+            String packageName,
+            String fqn,
+            String receiverTypeFqn,
+            boolean isProperty,
+            SourceOrigin origin
+    ) {
+    }
+
     private final Map<String, ClassEntry> workspaceClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jarClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> jdkClasses = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> workspaceTopLevelSymbols = new ConcurrentHashMap<>();
+    private final Map<String, ClassEntry> jarTopLevelSymbols = new ConcurrentHashMap<>();
     private final Map<String, ClassEntry> stdlibTopLevelSymbols = new ConcurrentHashMap<>();
+    private final Map<String, List<ExtensionEntry>> workspaceExtensionsByReceiver = new ConcurrentHashMap<>();
+    private final Map<String, List<ExtensionEntry>> jarExtensionsByReceiver = new ConcurrentHashMap<>();
     private volatile SharedJarIndex sharedJarIndex = DiskBackedSharedJarIndex.defaultInstance();
     private volatile boolean jdkIndexed = false;
 
     public KotlinGlobalIndex() {
+        this.sharedJarIndex.registerKotlinMetadataExtractor(KotlinMetadataStubRenderer::extractPublicCallables);
         seedStandardTopLevelSymbols();
     }
 
     public void setSharedJarIndex(SharedJarIndex sharedJarIndex) {
-        if (sharedJarIndex != null && sharedJarIndex != this.sharedJarIndex) {
-            this.sharedJarIndex = sharedJarIndex;
-            this.jdkIndexed = false;
-            this.jdkClasses.clear();
+        if (sharedJarIndex != null) {
+            sharedJarIndex.registerKotlinMetadataExtractor(KotlinMetadataStubRenderer::extractPublicCallables);
+            if (sharedJarIndex != this.sharedJarIndex) {
+                this.sharedJarIndex = sharedJarIndex;
+                this.jdkIndexed = false;
+                this.jdkClasses.clear();
+            }
         }
     }
 
@@ -87,10 +104,11 @@ public class KotlinGlobalIndex {
     public void reindexWorkspaceSourcesSync(Collection<WorkspaceContext> workspaces) {
         Map<String, ClassEntry> newWs = new LinkedHashMap<>();
         Map<String, ClassEntry> newTopLevel = new LinkedHashMap<>();
+        Map<String, List<ExtensionEntry>> newWsExt = new LinkedHashMap<>();
         for (WorkspaceContext ctx : workspaces) {
             for (ModuleInfo mod : ctx.getModules()) {
                 for (String rootStr : mod.getSourceRoots()) {
-                    scanSourceRoot(Path.of(rootStr), newWs, newTopLevel);
+                    scanSourceRoot(Path.of(rootStr), newWs, newTopLevel, newWsExt);
                 }
             }
         }
@@ -98,30 +116,89 @@ public class KotlinGlobalIndex {
         workspaceClasses.putAll(newWs);
         workspaceTopLevelSymbols.clear();
         workspaceTopLevelSymbols.putAll(newTopLevel);
+        workspaceExtensionsByReceiver.clear();
+        workspaceExtensionsByReceiver.putAll(newWsExt);
     }
 
     public List<ClassEntry> findTopLevelExact(String simpleName) {
-        List<ClassEntry> matches = new ArrayList<>();
+        Map<String, ClassEntry> dedup = new LinkedHashMap<>();
         for (ClassEntry e : workspaceTopLevelSymbols.values()) {
-            if (e.simpleName().equals(simpleName)) matches.add(e);
+            if (e.simpleName().equals(simpleName)) dedup.putIfAbsent(e.fqn(), e);
+        }
+        for (ClassEntry e : jarTopLevelSymbols.values()) {
+            if (e.simpleName().equals(simpleName)) dedup.putIfAbsent(e.fqn(), e);
         }
         for (ClassEntry e : stdlibTopLevelSymbols.values()) {
-            if (e.simpleName().equals(simpleName)) matches.add(e);
+            if (e.simpleName().equals(simpleName)) dedup.putIfAbsent(e.fqn(), e);
         }
+        List<ClassEntry> matches = new ArrayList<>(dedup.values());
         matches.sort(Comparator.comparingInt(e -> score(e, simpleName.toLowerCase(Locale.ROOT), "")));
         return matches;
     }
 
     public List<ClassEntry> searchTopLevelByPrefix(String prefix, String currentPkg, int limit) {
         String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
-        List<ClassEntry> matches = new ArrayList<>();
-        collectMatching(workspaceTopLevelSymbols, lower, false, matches);
-        collectMatching(stdlibTopLevelSymbols, lower, false, matches);
+        Map<String, ClassEntry> dedup = new LinkedHashMap<>();
+        for (ClassEntry e : workspaceTopLevelSymbols.values()) {
+            if (lower.isEmpty() || e.simpleName().toLowerCase(Locale.ROOT).startsWith(lower)) {
+                dedup.putIfAbsent(e.fqn(), e);
+            }
+        }
+        for (ClassEntry e : jarTopLevelSymbols.values()) {
+            if (lower.isEmpty() || e.simpleName().toLowerCase(Locale.ROOT).startsWith(lower)) {
+                dedup.putIfAbsent(e.fqn(), e);
+            }
+        }
+        for (ClassEntry e : stdlibTopLevelSymbols.values()) {
+            if (lower.isEmpty() || e.simpleName().toLowerCase(Locale.ROOT).startsWith(lower)) {
+                dedup.putIfAbsent(e.fqn(), e);
+            }
+        }
+        List<ClassEntry> matches = new ArrayList<>(dedup.values());
         matches.sort(Comparator
                 .comparingInt((ClassEntry e) -> score(e, lower, currentPkg))
                 .thenComparing(ClassEntry::simpleName)
                 .thenComparing(ClassEntry::fqn));
         return matches.size() > limit ? matches.subList(0, limit) : matches;
+    }
+
+    /**
+     * Searches workspace and dependency-JAR extension functions/properties applicable to any of
+     * {@code receiverFqns} (the receiver type and its supertypes).
+     */
+    public List<ExtensionEntry> searchExtensionsForReceivers(
+            Set<String> receiverFqns,
+            String prefix,
+            int limit
+    ) {
+        if (receiverFqns == null || receiverFqns.isEmpty()) {
+            return List.of();
+        }
+        String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        Map<String, ExtensionEntry> dedup = new LinkedHashMap<>();
+        for (String rFqn : receiverFqns) {
+            collectMatchingExtensions(workspaceExtensionsByReceiver.get(rFqn), lower, dedup);
+            collectMatchingExtensions(jarExtensionsByReceiver.get(rFqn), lower, dedup);
+        }
+        List<ExtensionEntry> out = new ArrayList<>(dedup.values());
+        out.sort(Comparator
+                .comparingInt((ExtensionEntry e) -> e.origin() == SourceOrigin.WORKSPACE ? 0 : 1)
+                .thenComparing(ExtensionEntry::name)
+                .thenComparing(ExtensionEntry::fqn));
+        return out.size() > limit ? out.subList(0, limit) : out;
+    }
+
+    private static void collectMatchingExtensions(
+            List<ExtensionEntry> bucket,
+            String lowerPrefix,
+            Map<String, ExtensionEntry> out
+    ) {
+        if (bucket == null) return;
+        for (ExtensionEntry e : bucket) {
+            if (lowerPrefix.isEmpty() || e.name().toLowerCase(Locale.ROOT).startsWith(lowerPrefix)) {
+                out.putIfAbsent(e.fqn(), e);
+            }
+        }
     }
 
     public void reindexAsync(Collection<WorkspaceContext> workspaces) {
@@ -132,13 +209,15 @@ public class KotlinGlobalIndex {
         reindexWorkspaceSourcesSync(workspaces);
         ensureJdkIndexed();
         Map<String, ClassEntry> newJars = new LinkedHashMap<>();
+        Map<String, ClassEntry> newJarTopLevel = new LinkedHashMap<>();
+        Map<String, List<ExtensionEntry>> newJarExt = new LinkedHashMap<>();
 
         for (WorkspaceContext ctx : workspaces) {
             if (ctx.getScriptClasspath() != null) {
                 for (String cp : ctx.getScriptClasspath()) {
                     Path p = Path.of(cp);
                     if (Files.isRegularFile(p) && cp.endsWith(".jar")) {
-                        scanJar(p, newJars);
+                        scanJar(p, newJars, newJarTopLevel, newJarExt);
                     }
                 }
             }
@@ -146,7 +225,7 @@ public class KotlinGlobalIndex {
                 for (String cp : mod.getClasspath()) {
                     Path p = Path.of(cp);
                     if (Files.isRegularFile(p) && cp.endsWith(".jar")) {
-                        scanJar(p, newJars);
+                        scanJar(p, newJars, newJarTopLevel, newJarExt);
                     }
                 }
             }
@@ -154,6 +233,10 @@ public class KotlinGlobalIndex {
 
         jarClasses.clear();
         jarClasses.putAll(newJars);
+        jarTopLevelSymbols.clear();
+        jarTopLevelSymbols.putAll(newJarTopLevel);
+        jarExtensionsByReceiver.clear();
+        jarExtensionsByReceiver.putAll(newJarExt);
     }
 
     public List<ClassEntry> searchByPrefix(String prefix, String currentPkg, int limit) {
@@ -263,11 +346,16 @@ public class KotlinGlobalIndex {
     private static final java.util.regex.Pattern KT_TOP_TYPE_RE =
             java.util.regex.Pattern.compile("^(?:(?:public|internal|open|abstract|sealed|data|final|enum|annotation|value)\\s+)*(?:class|interface|object|typealias)\\s+([A-Za-z_][A-Za-z0-9_]*)", java.util.regex.Pattern.MULTILINE);
     private static final java.util.regex.Pattern KT_TOP_FUN_RE =
-            java.util.regex.Pattern.compile("^(?:(?:public|internal|inline|suspend|tailrec|infix|operator|external)\\s+)*fun\\s+(?:<[^>]+>\\s+)?(?:[A-Za-z0-9_.<>?]+\\.)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(", java.util.regex.Pattern.MULTILINE);
+            java.util.regex.Pattern.compile("^(?:(?:public|internal|inline|suspend|tailrec|infix|operator|external)\\s+)*fun\\s+(?:<[^>]+>\\s+)?(?:([A-Za-z0-9_.<>?]+)\\.)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(", java.util.regex.Pattern.MULTILINE);
     private static final java.util.regex.Pattern KT_TOP_PROP_RE =
-            java.util.regex.Pattern.compile("^(?:(?:public|internal|const|lateinit)\\s+)*(?:val|var)\\s+(?:<[^>]+>\\s+)?(?:[A-Za-z0-9_.<>?]+\\.)?([A-Za-z_][A-Za-z0-9_]*)\\b", java.util.regex.Pattern.MULTILINE);
+            java.util.regex.Pattern.compile("^(?:(?:public|internal|const|lateinit)\\s+)*(?:val|var)\\s+(?:<[^>]+>\\s+)?(?:([A-Za-z0-9_.<>?]+)\\.)?([A-Za-z_][A-Za-z0-9_]*)\\b", java.util.regex.Pattern.MULTILINE);
 
-    private static void scanSourceRoot(Path root, Map<String, ClassEntry> out, Map<String, ClassEntry> topLevelOut) {
+    private static void scanSourceRoot(
+            Path root,
+            Map<String, ClassEntry> out,
+            Map<String, ClassEntry> topLevelOut,
+            Map<String, List<ExtensionEntry>> extensionsOut
+    ) {
         if (!Files.isDirectory(root)) return;
         try (Stream<Path> stream = Files.walk(root)) {
             stream.filter(Files::isRegularFile)
@@ -309,19 +397,35 @@ public class KotlinGlobalIndex {
                             }
                             java.util.regex.Matcher fm = KT_TOP_FUN_RE.matcher(content);
                             while (fm.find()) {
-                                String fnName = fm.group(1);
+                                String rawReceiver = fm.group(1);
+                                String fnName = fm.group(2);
                                 String fnFqn = pkg.isEmpty() ? fnName : pkg + "." + fnName;
                                 topLevelOut.putIfAbsent(fnFqn, new ClassEntry(
                                         fnName, pkg, fnFqn, SourceOrigin.WORKSPACE, uri, false
                                 ));
+                                if (rawReceiver != null && !rawReceiver.isBlank()) {
+                                    String recFqn = normalizeSourceReceiverFqn(rawReceiver, pkg);
+                                    if (!recFqn.isEmpty()) {
+                                        extensionsOut.computeIfAbsent(recFqn, k -> new ArrayList<>())
+                                                .add(new ExtensionEntry(fnName, pkg, fnFqn, recFqn, false, SourceOrigin.WORKSPACE));
+                                    }
+                                }
                             }
                             java.util.regex.Matcher prm = KT_TOP_PROP_RE.matcher(content);
                             while (prm.find()) {
-                                String propName = prm.group(1);
+                                String rawReceiver = prm.group(1);
+                                String propName = prm.group(2);
                                 String propFqn = pkg.isEmpty() ? propName : pkg + "." + propName;
                                 topLevelOut.putIfAbsent(propFqn, new ClassEntry(
                                         propName, pkg, propFqn, SourceOrigin.WORKSPACE, uri, false
                                 ));
+                                if (rawReceiver != null && !rawReceiver.isBlank()) {
+                                    String recFqn = normalizeSourceReceiverFqn(rawReceiver, pkg);
+                                    if (!recFqn.isEmpty()) {
+                                        extensionsOut.computeIfAbsent(recFqn, k -> new ArrayList<>())
+                                                .add(new ExtensionEntry(propName, pkg, propFqn, recFqn, true, SourceOrigin.WORKSPACE));
+                                    }
+                                }
                             }
                         }
                     });
@@ -329,7 +433,27 @@ public class KotlinGlobalIndex {
         }
     }
 
-    private void scanJar(Path jarPath, Map<String, ClassEntry> out) {
+    private static String normalizeSourceReceiverFqn(String raw, String currentPkg) {
+        String clean = raw.trim();
+        int lt = clean.indexOf('<');
+        if (lt > 0) clean = clean.substring(0, lt);
+        if (clean.endsWith("?")) clean = clean.substring(0, clean.length() - 1);
+        if (clean.contains(".")) return clean;
+        return switch (clean) {
+            case "String", "CharSequence", "Int", "Long", "Double", "Float", "Boolean",
+                 "Short", "Byte", "Char", "Any", "Number", "Comparable", "Throwable", "Array" -> "kotlin." + clean;
+            case "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap",
+                 "Collection", "MutableCollection", "Iterable", "MutableIterable" -> "kotlin.collections." + clean;
+            default -> currentPkg.isEmpty() ? clean : currentPkg + "." + clean;
+        };
+    }
+
+    private void scanJar(
+            Path jarPath,
+            Map<String, ClassEntry> out,
+            Map<String, ClassEntry> topLevelOut,
+            Map<String, List<ExtensionEntry>> extensionsOut
+    ) {
         Path normalized = jarPath.toAbsolutePath().normalize();
         Map<String, SharedJarIndex.JarSymbolEntry> sharedEntries = this.sharedJarIndex.getJarSymbols(normalized);
         for (SharedJarIndex.JarSymbolEntry se : sharedEntries.values()) {
@@ -342,6 +466,27 @@ public class KotlinGlobalIndex {
                     kbUri,
                     se.isAnnotation()
             ));
+        }
+        for (SharedJarIndex.JarCallableEntry ce : this.sharedJarIndex.getJarKotlinCallables(normalized)) {
+            topLevelOut.putIfAbsent(ce.fqn(), new ClassEntry(
+                    ce.name(),
+                    ce.packageName(),
+                    ce.fqn(),
+                    SourceOrigin.DEPENDENCY_JAR,
+                    "",
+                    false
+            ));
+            if (ce.isExtension()) {
+                extensionsOut.computeIfAbsent(ce.receiverTypeFqn(), k -> new ArrayList<>())
+                        .add(new ExtensionEntry(
+                                ce.name(),
+                                ce.packageName(),
+                                ce.fqn(),
+                                ce.receiverTypeFqn(),
+                                ce.isProperty(),
+                                SourceOrigin.DEPENDENCY_JAR
+                        ));
+            }
         }
     }
 

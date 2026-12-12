@@ -8,7 +8,9 @@ import dev.kblang.api.KotlinDslScriptInfo;
 import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.plugin.CrossLanguageBridge;
 import dev.kblang.api.plugin.SharedDocumentStore;
+import dev.kblang.api.plugin.VirtualJavaStub;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
 import dev.kblang.kotlin.k2.K2AbstractMembersResult;
 import dev.kblang.kotlin.k2.K2AnalysisFacade;
@@ -17,6 +19,7 @@ import dev.kblang.kotlin.k2.K2DefinitionResult;
 import dev.kblang.kotlin.k2.K2Diagnostic;
 import dev.kblang.kotlin.k2.K2HoverInfo;
 import dev.kblang.kotlin.k2.K2InlayHint;
+import dev.kblang.kotlin.k2.K2JavaStub;
 import dev.kblang.kotlin.k2.K2ModuleSpec;
 import dev.kblang.kotlin.k2.K2OrganizeImportsResult;
 import dev.kblang.kotlin.k2.K2ResolvedSymbol;
@@ -173,8 +176,10 @@ public class KotlinCompilerEngine {
     private final Map<String, WorkspaceContext> workspaces = new ConcurrentHashMap<>();
     private final Map<URI, String> openDocuments = new ConcurrentHashMap<>();
     private volatile SharedDocumentStore sharedDocumentStore;
+    private volatile CrossLanguageBridge crossLanguageBridge;
     private final KotlinGlobalIndex globalIndex = new KotlinGlobalIndex();
     private final KotlinJarSourceResolver jarSourceResolver = new KotlinJarSourceResolver();
+    private final KotlinJavaStubGenerator javaStubGenerator = new KotlinJavaStubGenerator();
     private final GradleKtsScriptManager gradleKtsScriptManager = new GradleKtsScriptManager();
     private final AtomicLong stateRevision = new AtomicLong(1);
     private volatile boolean syncInProgress = false;
@@ -207,8 +212,34 @@ public class KotlinCompilerEngine {
         this.sharedDocumentStore = sharedDocumentStore;
     }
 
+    public void setCrossLanguageBridge(CrossLanguageBridge crossLanguageBridge) {
+        this.crossLanguageBridge = crossLanguageBridge;
+    }
+
+    List<VirtualJavaStub> generateJavaStubsForModule(ModuleInfo module) {
+        return javaStubGenerator.generateForModule(module, sharedDocumentStore, this);
+    }
+
+    List<K2JavaStub> exportK2JavaStubs(URI normalizedUri, String content) {
+        if (normalizedUri == null || !normalizedUri.toString().endsWith(".kt")) {
+            return List.of();
+        }
+        K2AnalysisFacade k2 = getOrCreateK2Facade(normalizedUri);
+        if (k2 == null) {
+            return List.of();
+        }
+        try {
+            Path filePath = Path.of(normalizedUri).toAbsolutePath().normalize();
+            return k2.exportJavaStubs(filePath, content);
+        } catch (Exception e) {
+            System.err.println("[kb-kotlin-server] K2 exportJavaStubs failed: " + e.getMessage());
+            return List.of();
+        }
+    }
+
     public void trimMemory() {
         clearK2Facades();
+        javaStubGenerator.clearCache();
         clearSemanticClasspathCaches();
     }
 
@@ -283,13 +314,45 @@ public class KotlinCompilerEngine {
             return text;
         });
         stateRevision.incrementAndGet();
+        notifyJavaStubsIfApiChanged(normalized, openDocuments.get(normalized));
     }
 
     public void closeDocument(URI uri) {
         URI normalized = normalizeUri(uri);
         String previous = openDocuments.remove(normalized);
-        if (previous != null && !previous.equals(readPersistedContent(normalized))) {
+        String persisted = readPersistedContent(normalized);
+        if (previous != null && !previous.equals(persisted)) {
             stateRevision.incrementAndGet();
+            notifyJavaStubsIfApiChanged(normalized, persisted);
+        }
+    }
+
+    private void notifyJavaStubsIfApiChanged(URI normalizedUri, String content) {
+        CrossLanguageBridge bridge = this.crossLanguageBridge;
+        if (bridge == null || normalizedUri == null || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return;
+        }
+        if (!normalizedUri.toString().endsWith(".kt")) {
+            return;
+        }
+        Path filePath;
+        try {
+            filePath = Path.of(normalizedUri).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return;
+        }
+        WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
+        if (ws == null || ws.getWorkspaceId() == null) {
+            return;
+        }
+        ModuleInfo mod = findModuleForFile(ws, filePath).orElse(null);
+        if (mod == null || mod.getName() == null) {
+            return;
+        }
+        KotlinJavaStubGenerator.InvalidationResult res =
+                javaStubGenerator.refreshFileAndDetectApiChange(filePath, content, this);
+        if (res.apiChanged() && !res.affectedFqns().isEmpty()) {
+            bridge.notifyStubsInvalidated(ws.getWorkspaceId(), mod.getName(), res.affectedFqns());
         }
     }
 
@@ -758,6 +821,25 @@ public class KotlinCompilerEngine {
                     for (K2ScopeCandidate c : k2.collectMemberCandidates(filePath, text, rawOffset, prefix)) {
                         if (seen.add("K2M:" + c.name())) {
                             items.add(toCompletionItem(c));
+                        }
+                    }
+                    // Auto-import extension functions/properties matching receiver type + supertypes
+                    Set<String> receiverTypes = k2.resolveDotReceiverTypes(filePath, text, rawOffset);
+                    if (!receiverTypes.isEmpty()) {
+                        for (KotlinGlobalIndex.ExtensionEntry ext : globalIndex.searchExtensionsForReceivers(receiverTypes, prefix, 25)) {
+                            if (seen.add("K2M:" + ext.name())) {
+                                CompletionItem ci = new CompletionItem(ext.name());
+                                ci.setKind(ext.isProperty() ? CompletionItemKind.Property : CompletionItemKind.Function);
+                                ci.setDetail("extension " + ext.fqn());
+                                ci.setFilterText(ext.name());
+                                if (needsImport(ext.packageName(), ext.fqn(), currentPkg, existingImports)) {
+                                    TextEdit edit = createImportEdit(text, ext.fqn());
+                                    if (edit != null) {
+                                        ci.setAdditionalTextEdits(List.of(edit));
+                                    }
+                                }
+                                items.add(ci);
+                            }
                         }
                     }
                     items.addAll(KotlinPostfixProvider.provide(line, position.getLine(), dotIdx, prefix));

@@ -14,9 +14,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,6 +39,7 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
 
     private static final String SCHEMA_VERSION = "v1";
     private static final String JAR_HEADER_MAGIC = "KB_JAR_INDEX";
+    private static final String KT_HEADER_MAGIC = "KB_KT_META_INDEX";
     private static final String JDK_HEADER_MAGIC = "KB_JDK_INDEX";
 
     private static final Set<String> EXCLUDED_PREFIXES = Set.of(
@@ -48,11 +52,16 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
     private record CachedJarShard(long size, long mtimeMillis, Map<String, JarSymbolEntry> entries) {
     }
 
+    private record CachedCallableShard(long size, long mtimeMillis, List<JarCallableEntry> entries) {
+    }
+
     private final Path cacheDir;
     private final ConcurrentHashMap<Path, CachedJarShard> jarShards = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Path, CachedCallableShard> callableShards = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Path, Object> jarLocks = new ConcurrentHashMap<>();
     private final Object jdkLock = new Object();
     private volatile Map<String, JarSymbolEntry> jdkSymbols;
+    private volatile KotlinMetadataExtractor kotlinMetadataExtractor;
 
     private final AtomicLong memoryHits = new AtomicLong();
     private final AtomicLong diskHits = new AtomicLong();
@@ -185,8 +194,67 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
     }
 
     @Override
+    public void registerKotlinMetadataExtractor(KotlinMetadataExtractor extractor) {
+        if (extractor != null) {
+            this.kotlinMetadataExtractor = extractor;
+        }
+    }
+
+    @Override
+    public List<JarCallableEntry> getJarKotlinCallables(Path rawJarPath) {
+        KotlinMetadataExtractor extractor = this.kotlinMetadataExtractor;
+        if (extractor == null || rawJarPath == null) {
+            return List.of();
+        }
+        Path jarPath = rawJarPath.toAbsolutePath().normalize();
+        if (!jarPath.toString().endsWith(".jar") || !Files.isRegularFile(jarPath)) {
+            return List.of();
+        }
+        long size;
+        long mtime;
+        try {
+            size = Files.size(jarPath);
+            mtime = Files.getLastModifiedTime(jarPath).toMillis();
+        } catch (IOException e) {
+            return List.of();
+        }
+
+        CachedCallableShard existing = callableShards.get(jarPath);
+        if (existing != null && existing.size() == size && existing.mtimeMillis() == mtime) {
+            memoryHits.incrementAndGet();
+            return existing.entries();
+        }
+
+        Object lock = jarLocks.computeIfAbsent(jarPath, k -> new Object());
+        synchronized (lock) {
+            existing = callableShards.get(jarPath);
+            if (existing != null && existing.size() == size && existing.mtimeMillis() == mtime) {
+                memoryHits.incrementAndGet();
+                return existing.entries();
+            }
+
+            Path shardFile = kotlinCallableShardPath(jarPath);
+            List<JarCallableEntry> loaded = readCallableShardFromDisk(shardFile, jarPath.toString(), size, mtime);
+            if (loaded != null) {
+                diskHits.incrementAndGet();
+                List<JarCallableEntry> unmodifiable = List.copyOf(loaded);
+                callableShards.put(jarPath, new CachedCallableShard(size, mtime, unmodifiable));
+                return unmodifiable;
+            }
+
+            diskMisses.incrementAndGet();
+            List<JarCallableEntry> scanned = scanJarKotlinCallables(jarPath, extractor);
+            List<JarCallableEntry> unmodifiable = List.copyOf(scanned);
+            callableShards.put(jarPath, new CachedCallableShard(size, mtime, unmodifiable));
+            writeCallableShardToDisk(shardFile, jarPath.toString(), size, mtime, unmodifiable);
+            return unmodifiable;
+        }
+    }
+
+    @Override
     public void trimMemory() {
         jarShards.clear();
+        callableShards.clear();
         jarLocks.clear();
         synchronized (jdkLock) {
             jdkSymbols = null;
@@ -195,6 +263,119 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
 
     private Path jarShardPath(Path normalizedJarPath) {
         return cacheDir.resolve("jar-" + sha256Hex(normalizedJarPath.toString()) + ".idx");
+    }
+
+    private Path kotlinCallableShardPath(Path normalizedJarPath) {
+        return cacheDir.resolve("kt-" + sha256Hex(normalizedJarPath.toString()) + ".idx");
+    }
+
+    private static List<JarCallableEntry> scanJarKotlinCallables(
+            Path jarPath,
+            KotlinMetadataExtractor extractor
+    ) {
+        Set<String> dedup = new LinkedHashSet<>();
+        List<JarCallableEntry> out = new ArrayList<>();
+        try (JarFile jar = new JarFile(jarPath.toFile())) {
+            Enumeration<JarEntry> entries = jar.entries();
+            while (entries.hasMoreElements()) {
+                JarEntry entry = entries.nextElement();
+                String name = entry.getName();
+                if (!entry.isDirectory() && name.endsWith(".class") && !name.contains("$") && !isExcludedInternalPath(name)) {
+                    try (InputStream is = jar.getInputStream(entry)) {
+                        byte[] bytes = is.readAllBytes();
+                        List<JarCallableEntry> extracted = extractor.extract(name, bytes);
+                        if (extracted != null) {
+                            for (JarCallableEntry ce : extracted) {
+                                if (ce == null) continue;
+                                String key = ce.fqn() + "|" + ce.receiverTypeFqn() + "|" + ce.isProperty();
+                                if (dedup.add(key)) {
+                                    out.add(ce);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return out;
+    }
+
+    private static List<JarCallableEntry> readCallableShardFromDisk(
+            Path shardFile,
+            String expectedJarPath,
+            long expectedSize,
+            long expectedMtime
+    ) {
+        if (!Files.isRegularFile(shardFile)) {
+            return null;
+        }
+        try (BufferedReader reader = Files.newBufferedReader(shardFile, StandardCharsets.UTF_8)) {
+            String header = reader.readLine();
+            if (header == null) return null;
+            String[] hp = header.split("\t", -1);
+            if (hp.length != 5
+                    || !KT_HEADER_MAGIC.equals(hp[0])
+                    || !SCHEMA_VERSION.equals(hp[1])
+                    || !expectedJarPath.equals(hp[2])
+                    || Long.parseLong(hp[3]) != expectedSize
+                    || Long.parseLong(hp[4]) != expectedMtime) {
+                return null;
+            }
+            List<JarCallableEntry> out = new ArrayList<>();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isEmpty()) continue;
+                String[] parts = line.split("\t", -1);
+                if (parts.length != 5) return null;
+                out.add(new JarCallableEntry(parts[0], parts[1], parts[2], parts[3], "1".equals(parts[4])));
+            }
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void writeCallableShardToDisk(
+            Path shardFile,
+            String jarPath,
+            long size,
+            long mtime,
+            List<JarCallableEntry> entries
+    ) {
+        Path tmp = null;
+        try {
+            Files.createDirectories(cacheDir);
+            tmp = Files.createTempFile(cacheDir, "kt-shard-", ".tmp");
+            try (BufferedWriter writer = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
+                writer.write(KT_HEADER_MAGIC);
+                writer.write('\t');
+                writer.write(SCHEMA_VERSION);
+                writer.write('\t');
+                writer.write(jarPath);
+                writer.write('\t');
+                writer.write(Long.toString(size));
+                writer.write('\t');
+                writer.write(Long.toString(mtime));
+                writer.newLine();
+                for (JarCallableEntry e : entries) {
+                    writer.write(e.name());
+                    writer.write('\t');
+                    writer.write(e.packageName());
+                    writer.write('\t');
+                    writer.write(e.fqn());
+                    writer.write('\t');
+                    writer.write(e.receiverTypeFqn() != null ? e.receiverTypeFqn() : "");
+                    writer.write('\t');
+                    writer.write(e.isProperty() ? '1' : '0');
+                    writer.newLine();
+                }
+            }
+            moveAtomically(tmp, shardFile);
+        } catch (IOException ignored) {
+            deleteQuietly(tmp);
+        }
     }
 
     private Path jdkShardPath(String javaHome, String javaVersion, String modulesFingerprint) {

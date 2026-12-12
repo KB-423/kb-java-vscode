@@ -39,11 +39,16 @@ import org.jetbrains.kotlin.analysis.api.symbols.KaPropertySymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaSymbolLocation
 import org.jetbrains.kotlin.analysis.api.symbols.KaSymbolModality
+import org.jetbrains.kotlin.analysis.api.symbols.KaSymbolVisibility
 import org.jetbrains.kotlin.analysis.api.symbols.KaTypeAliasSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaTypeParameterSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaValueParameterSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaVariableSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.markers.KaNamedSymbol
+import org.jetbrains.kotlin.analysis.api.types.KaClassType
+import org.jetbrains.kotlin.analysis.api.types.KaType
+import org.jetbrains.kotlin.analysis.api.types.KaTypeArgumentWithVariance
+import org.jetbrains.kotlin.analysis.api.types.KaTypeParameterType
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtLibraryModule
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtScriptModule
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSdkModule
@@ -458,6 +463,385 @@ class K2AnalysisFacade private constructor(
             }
 
             result
+        }
+    }
+
+    /**
+     * Resolves the receiver type FQN and all of its supertype FQNs at a {@code .} or {@code ?.} completion offset
+     * using Dummy Identifier injection, enabling auto-import extension function lookup.
+     */
+    @OptIn(KaExperimentalApi::class)
+    fun resolveDotReceiverTypes(
+        filePath: Path,
+        unsavedContent: String?,
+        offset: Int
+    ): Set<String> {
+        val original = findKtFile(filePath) ?: return emptySet()
+        val baseText = unsavedContent ?: original.text
+        val clamped = offset.coerceIn(0, baseText.length)
+        val dummyText = baseText.substring(0, clamped) + "kbDummyIdent" + baseText.substring(clamped)
+
+        return withAnalyzedFile(filePath, dummyText, emptySet()) { ktFile ->
+            val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile emptySet()
+            val qualified: KtQualifiedExpression =
+                PsiTreeUtil.getParentOfType(leaf, KtDotQualifiedExpression::class.java, false)
+                    ?: PsiTreeUtil.getParentOfType(leaf, KtSafeQualifiedExpression::class.java, false)
+                    ?: return@withAnalyzedFile emptySet()
+
+            val receiverType = qualified.receiverExpression.expressionType ?: return@withAnalyzedFile emptySet()
+            val fqns = LinkedHashSet<String>()
+            fun recordType(t: KaType) {
+                val cls = t.expandedSymbol ?: return
+                cls.classId?.asFqNameString()?.let { fqns.add(it) }
+            }
+            recordType(receiverType)
+            for (sup in receiverType.allSupertypes) {
+                recordType(sup)
+            }
+            fqns
+        }
+    }
+
+    /**
+     * Exports lightweight in-memory Java stubs directly from K2 FIR declarations in {@code filePath},
+     * enabling {@code javac} to resolve uncompiled Kotlin classes, objects, companion objects,
+     * constructors, methods, properties, and top-level {@code *Kt} facades.
+     */
+    @OptIn(KaExperimentalApi::class)
+    fun exportJavaStubs(filePath: Path, unsavedContent: String?): List<K2JavaStub> {
+        val normPath = filePath.toAbsolutePath().normalize()
+        return withAnalyzedFile(normPath, unsavedContent, emptyList()) { ktFile ->
+            val text = ktFile.text
+            val pkg = ktFile.packageFqName.asString()
+            val out = mutableListOf<K2JavaStub>()
+            val topLevelMembers = mutableListOf<String>()
+            val facadeLines = LinkedHashMap<String, Int>()
+
+            fun lineOf(psi: PsiElement?): Int {
+                val off = when (psi) {
+                    is KtNamedDeclaration -> psi.nameIdentifier?.textOffset ?: psi.textOffset
+                    else -> psi?.textOffset ?: 0
+                }
+                val clamped = off.coerceIn(0, text.length)
+                var line = 0
+                for (i in 0 until clamped) {
+                    if (text[i] == '\n') line++
+                }
+                return line
+            }
+
+            fun isJvmVisible(vis: KaSymbolVisibility): Boolean =
+                vis == KaSymbolVisibility.PUBLIC || vis == KaSymbolVisibility.PROTECTED || vis == KaSymbolVisibility.INTERNAL
+
+            fun hasAnnotationFqn(sym: KaDeclarationSymbol, fqn: String): Boolean =
+                sym.annotations.any { it.classId?.asFqNameString() == fqn }
+
+            fun resolveFileJvmName(): String {
+                for (entry in ktFile.fileAnnotationList?.annotationEntries.orEmpty()) {
+                    val shortName = entry.shortName?.asString()
+                    if (shortName == "JvmName") {
+                        val arg = entry.valueArgumentList?.arguments?.firstOrNull()?.getArgumentExpression()?.text
+                        if (arg != null && arg.length >= 2 && arg.startsWith("\"") && arg.endsWith("\"")) {
+                            val custom = arg.substring(1, arg.length - 1).trim()
+                            if (custom.isNotEmpty()) return custom
+                        }
+                    }
+                }
+                val fileName = normPath.fileName?.toString() ?: ktFile.name
+                val base = if (fileName.endsWith(".kt")) fileName.substring(0, fileName.length - 3) else fileName
+                val sanitized = base.replace(Regex("[^A-Za-z0-9_]"), "_")
+                val cap = if (sanitized.isEmpty()) "File" else sanitized.replaceFirstChar { it.uppercaseChar() }
+                return "${cap}Kt"
+            }
+
+            fun mapTypeToJava(type: KaType, boxed: Boolean): String {
+                val expanded = runCatching { type.fullyExpandedType }.getOrDefault(type)
+                if (expanded is KaTypeParameterType) {
+                    return expanded.name.asString()
+                }
+                if (expanded is KaClassType) {
+                    val nullable = expanded.isMarkedNullable || boxed
+                    val fqn = expanded.classId.asFqNameString()
+                    val primitiveOrMapped = when (fqn) {
+                        "kotlin.Unit" -> if (boxed) "kotlin.Unit" else "void"
+                        "kotlin.Nothing" -> if (boxed) "java.lang.Void" else "void"
+                        "kotlin.Int" -> if (nullable) "java.lang.Integer" else "int"
+                        "kotlin.Long" -> if (nullable) "java.lang.Long" else "long"
+                        "kotlin.Double" -> if (nullable) "java.lang.Double" else "double"
+                        "kotlin.Float" -> if (nullable) "java.lang.Float" else "float"
+                        "kotlin.Boolean" -> if (nullable) "java.lang.Boolean" else "boolean"
+                        "kotlin.Short" -> if (nullable) "java.lang.Short" else "short"
+                        "kotlin.Byte" -> if (nullable) "java.lang.Byte" else "byte"
+                        "kotlin.Char" -> if (nullable) "java.lang.Character" else "char"
+                        "kotlin.Any" -> "java.lang.Object"
+                        "kotlin.String" -> "java.lang.String"
+                        "kotlin.CharSequence" -> "java.lang.CharSequence"
+                        "kotlin.Number" -> "java.lang.Number"
+                        "kotlin.Throwable" -> "java.lang.Throwable"
+                        "kotlin.Comparable" -> "java.lang.Comparable"
+                        "kotlin.collections.List", "kotlin.collections.MutableList" -> "java.util.List"
+                        "kotlin.collections.Set", "kotlin.collections.MutableSet" -> "java.util.Set"
+                        "kotlin.collections.Map", "kotlin.collections.MutableMap" -> "java.util.Map"
+                        "kotlin.collections.Collection", "kotlin.collections.MutableCollection" -> "java.util.Collection"
+                        "kotlin.collections.Iterable", "kotlin.collections.MutableIterable" -> "java.lang.Iterable"
+                        "kotlin.IntArray" -> "int[]"
+                        "kotlin.LongArray" -> "long[]"
+                        "kotlin.DoubleArray" -> "double[]"
+                        "kotlin.FloatArray" -> "float[]"
+                        "kotlin.BooleanArray" -> "boolean[]"
+                        "kotlin.ShortArray" -> "short[]"
+                        "kotlin.ByteArray" -> "byte[]"
+                        "kotlin.CharArray" -> "char[]"
+                        "kotlin.Array" -> {
+                            val arg = expanded.typeArguments.firstOrNull()?.type
+                            return if (arg != null) "${mapTypeToJava(arg, true)}[]" else "java.lang.Object[]"
+                        }
+                        else -> fqn
+                    }
+                    if (primitiveOrMapped.endsWith("[]") || expanded.typeArguments.isEmpty() || (fqn.startsWith("kotlin.") && !primitiveOrMapped.contains('.'))) {
+                        return primitiveOrMapped
+                    }
+                    if (expanded.typeArguments.isNotEmpty() && !primitiveOrMapped.endsWith("[]")) {
+                        val args = expanded.typeArguments.joinToString(", ") { proj ->
+                            when (proj) {
+                                is KaTypeArgumentWithVariance -> mapTypeToJava(proj.type, true)
+                                else -> "?"
+                            }
+                        }
+                        return "$primitiveOrMapped<$args>"
+                    }
+                    return primitiveOrMapped
+                }
+                return "java.lang.Object"
+            }
+
+            fun renderTypeParams(params: List<KaTypeParameterSymbol>): String {
+                if (params.isEmpty()) return ""
+                return "<" + params.joinToString(", ") { it.name.asString() } + ">"
+            }
+
+            fun renderMethod(
+                fn: KaNamedFunctionSymbol,
+                isStatic: Boolean,
+                isInterface: Boolean,
+                indent: String
+            ): String {
+                val fnName = fn.name.asString()
+                val tp = renderTypeParams(fn.typeParameters)
+                val tpPrefix = if (tp.isEmpty()) "" else "$tp "
+                val retType = mapTypeToJava(fn.returnType, false)
+                val params = fn.valueParameters.mapIndexed { idx, p ->
+                    val pType = mapTypeToJava(p.returnType, false)
+                    val pName = p.name.asString().ifBlank { "arg$idx" }
+                    "$pType $pName"
+                }.joinToString(", ")
+                return if (isInterface && !isStatic) {
+                    "${indent}${tpPrefix}$retType $fnName($params);"
+                } else {
+                    val mod = if (isStatic) "public static " else "public "
+                    "${indent}${mod}${tpPrefix}$retType $fnName($params) { throw new RuntimeException(\"Stub\"); }"
+                }
+            }
+
+            fun propertyAccessorName(prefix: String, propName: String): String {
+                if (propName.isEmpty()) return prefix
+                return if (prefix == "get" && propName.startsWith("is") && propName.length > 2 && propName[2].isUpperCase()) {
+                    propName
+                } else {
+                    prefix + propName.replaceFirstChar { it.uppercaseChar() }
+                }
+            }
+
+            fun renderPropertyAccessors(
+                prop: KaPropertySymbol,
+                isStatic: Boolean,
+                isInterface: Boolean,
+                indent: String,
+                linesOut: MutableMap<String, Int>,
+                outList: MutableList<String>
+            ) {
+                val propName = prop.name.asString()
+                val propLine = lineOf(prop.psi)
+                val jType = mapTypeToJava(prop.returnType, false)
+                val getter = propertyAccessorName("get", propName)
+                linesOut.putIfAbsent(getter, propLine)
+                linesOut.putIfAbsent(propName, propLine)
+                if (isInterface && !isStatic) {
+                    outList.add("${indent}$jType $getter();")
+                } else {
+                    val mod = if (isStatic) "public static " else "public "
+                    outList.add("${indent}${mod}$jType $getter() { throw new RuntimeException(\"Stub\"); }")
+                }
+                if (!prop.isVal) {
+                    val setter = propertyAccessorName("set", propName)
+                    linesOut.putIfAbsent(setter, propLine)
+                    if (isInterface && !isStatic) {
+                        outList.add("${indent}void $setter($jType value);")
+                    } else {
+                        val mod = if (isStatic) "public static " else "public "
+                        outList.add("${indent}${mod}void $setter($jType value) { throw new RuntimeException(\"Stub\"); }")
+                    }
+                }
+            }
+
+            for (decl in ktFile.declarations) {
+                when (decl) {
+                    is KtClassOrObject -> {
+                        val cls = decl.symbol as? KaNamedClassSymbol ?: continue
+                        if (!isJvmVisible(cls.visibility)) continue
+                        val clsName = cls.name.asString()
+                        val fqn = if (pkg.isEmpty()) clsName else "$pkg.$clsName"
+                        val isInterface = cls.classKind == KaClassKind.INTERFACE
+                        val isEnum = cls.classKind == KaClassKind.ENUM_CLASS
+                        val isObject = cls.classKind == KaClassKind.OBJECT
+                        val memberLines = LinkedHashMap<String, Int>()
+                        memberLines[clsName] = lineOf(decl)
+
+                        val sb = StringBuilder()
+                        if (pkg.isNotEmpty()) sb.append("package ").append(pkg).append(";\n\n")
+                        val tp = renderTypeParams(cls.typeParameters)
+                        val kindKw = when {
+                            isInterface -> "interface"
+                            isEnum -> "enum"
+                            else -> "class"
+                        }
+                        val abstractPrefix = if (!isInterface && !isEnum && cls.modality == KaSymbolModality.ABSTRACT) "abstract " else ""
+                        sb.append("public ").append(abstractPrefix).append(kindKw).append(" ").append(clsName).append(tp)
+
+                        val superInterfaces = mutableListOf<String>()
+                        var superClass: String? = null
+                        for (st in cls.superTypes) {
+                            val stCls = st.expandedSymbol ?: continue
+                            val stFqn = stCls.classId?.asFqNameString() ?: continue
+                            if (stFqn == "kotlin.Any" || stFqn == "java.lang.Object" || stFqn == "kotlin.Enum") continue
+                            val mapped = mapTypeToJava(st, true)
+                            if (stCls.classKind == KaClassKind.INTERFACE) {
+                                superInterfaces.add(mapped)
+                            } else if (!isInterface && !isEnum && superClass == null) {
+                                superClass = mapped
+                            }
+                        }
+                        if (superClass != null) sb.append(" extends ").append(superClass)
+                        if (superInterfaces.isNotEmpty()) {
+                            sb.append(if (isInterface) " extends " else " implements ")
+                                .append(superInterfaces.joinToString(", "))
+                        }
+                        sb.append(" {\n")
+
+                        if (isEnum) {
+                            val entries = cls.declaredMemberScope.callables
+                                .filterIsInstance<KaEnumEntrySymbol>()
+                                .map { it.name.asString() }
+                                .toList()
+                            if (entries.isNotEmpty()) {
+                                sb.append("    ").append(entries.joinToString(", ")).append(";\n")
+                            } else {
+                                sb.append("    ;\n")
+                            }
+                        }
+                        if (isObject) {
+                            sb.append("    public static final ").append(clsName).append(" INSTANCE = new ").append(clsName).append("();\n")
+                        }
+
+                        if (!isInterface && !isEnum && !isObject) {
+                            for (ctor in cls.declaredMemberScope.constructors) {
+                                if (!isJvmVisible(ctor.visibility)) continue
+                                val params = ctor.valueParameters.mapIndexed { idx, p ->
+                                    "${mapTypeToJava(p.returnType, false)} ${p.name.asString().ifBlank { "arg$idx" }}"
+                                }.joinToString(", ")
+                                sb.append("    public ").append(clsName).append("(").append(params).append(") {}\n")
+                            }
+                        }
+
+                        val renderedMembers = mutableListOf<String>()
+                        for (member in cls.declaredMemberScope.callables) {
+                            if (!isJvmVisible(member.visibility)) continue
+                            when (member) {
+                                is KaNamedFunctionSymbol -> {
+                                    if (member.receiverParameter != null) continue
+                                    memberLines.putIfAbsent(member.name.asString(), lineOf(member.psi))
+                                    renderedMembers.add(renderMethod(member, false, isInterface, "    "))
+                                }
+                                is KaPropertySymbol -> {
+                                    if (member.receiverParameter != null) continue
+                                    renderPropertyAccessors(member, false, isInterface, "    ", memberLines, renderedMembers)
+                                }
+                                else -> {}
+                            }
+                        }
+
+                        cls.companionObject?.let { comp ->
+                            if (isJvmVisible(comp.visibility)) {
+                                val compName = comp.name.asString()
+                                val compMembers = mutableListOf<String>()
+                                for (cm in comp.declaredMemberScope.callables) {
+                                    if (!isJvmVisible(cm.visibility)) continue
+                                    val jvmStatic = hasAnnotationFqn(cm, "kotlin.jvm.JvmStatic")
+                                    when (cm) {
+                                        is KaNamedFunctionSymbol -> {
+                                            if (cm.receiverParameter != null) continue
+                                            memberLines.putIfAbsent(cm.name.asString(), lineOf(cm.psi))
+                                            compMembers.add(renderMethod(cm, false, false, "        "))
+                                            if (jvmStatic) {
+                                                renderedMembers.add(renderMethod(cm, true, false, "    "))
+                                            }
+                                        }
+                                        is KaPropertySymbol -> {
+                                            if (cm.receiverParameter != null) continue
+                                            renderPropertyAccessors(cm, false, false, "        ", memberLines, compMembers)
+                                            if (jvmStatic) {
+                                                renderPropertyAccessors(cm, true, false, "    ", memberLines, renderedMembers)
+                                            }
+                                        }
+                                        else -> {}
+                                    }
+                                }
+                                if (!isInterface) {
+                                    renderedMembers.add("    public static final $compName $compName = new $compName();")
+                                }
+                                val compSb = StringBuilder()
+                                compSb.append("    public static final class ").append(compName).append(" {\n")
+                                for (m in compMembers) compSb.append(m).append("\n")
+                                compSb.append("    }")
+                                renderedMembers.add(compSb.toString())
+                            }
+                        }
+
+                        for (m in renderedMembers) {
+                            sb.append(m).append("\n")
+                        }
+                        sb.append("}\n")
+                        out.add(K2JavaStub(fqn, pkg, sb.toString(), memberLines))
+                    }
+                    is KtNamedFunction -> {
+                        val fn = decl.symbol as? KaNamedFunctionSymbol ?: continue
+                        if (!isJvmVisible(fn.visibility)) continue
+                        if (fn.receiverParameter != null) continue
+                        facadeLines.putIfAbsent(fn.name.asString(), lineOf(decl))
+                        topLevelMembers.add(renderMethod(fn, true, false, "    "))
+                    }
+                    is KtProperty -> {
+                        val prop = decl.symbol as? KaPropertySymbol ?: continue
+                        if (!isJvmVisible(prop.visibility)) continue
+                        if (prop.receiverParameter != null) continue
+                        renderPropertyAccessors(prop, true, false, "    ", facadeLines, topLevelMembers)
+                    }
+                }
+            }
+
+            if (topLevelMembers.isNotEmpty()) {
+                val facadeName = resolveFileJvmName()
+                val fqn = if (pkg.isEmpty()) facadeName else "$pkg.$facadeName"
+                val sb = StringBuilder()
+                if (pkg.isNotEmpty()) sb.append("package ").append(pkg).append(";\n\n")
+                sb.append("public final class ").append(facadeName).append(" {\n")
+                for (m in topLevelMembers) {
+                    sb.append(m).append("\n")
+                }
+                sb.append("}\n")
+                out.add(K2JavaStub(fqn, pkg, sb.toString(), facadeLines))
+            }
+            out
         }
     }
 

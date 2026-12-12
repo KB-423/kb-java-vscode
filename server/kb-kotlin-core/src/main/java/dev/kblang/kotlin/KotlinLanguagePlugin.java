@@ -54,6 +54,7 @@ public final class KotlinLanguagePlugin implements LanguagePlugin {
         this.host = host;
         if (host != null) {
             server.getEngine().setSharedDocumentStore(host.documents());
+            server.getEngine().setCrossLanguageBridge(host.bridge());
             if (host.jarIndex() != null) {
                 server.getEngine().getGlobalIndex().setSharedJarIndex(host.jarIndex());
             }
@@ -111,7 +112,7 @@ public final class KotlinLanguagePlugin implements LanguagePlugin {
             if (workspaceId.equals(ws.getWorkspaceId())) {
                 for (ModuleInfo mod : ws.getModules()) {
                     if (moduleName.equals(mod.getName())) {
-                        return KotlinJavaStubGenerator.generateForModule(mod, host.documents());
+                        return server.getEngine().generateJavaStubsForModule(mod);
                     }
                 }
             }
