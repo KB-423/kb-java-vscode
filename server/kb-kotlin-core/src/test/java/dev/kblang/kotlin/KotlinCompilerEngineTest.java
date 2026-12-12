@@ -676,6 +676,66 @@ class KotlinCompilerEngineTest {
                 "Expected `import demo.ext.exclaimLoudly` edit, got: " + extItem.getAdditionalTextEdits());
     }
 
+    @Test
+    void doesNotFlashRedErrorsBeforeOwningProjectWorkspaceArrivesInMultiProjectWorkspace(@TempDir Path tempDir) throws Exception {
+        Path otherRoot = tempDir.resolve("other-synced-project");
+        Files.createDirectories(otherRoot.resolve("src/main/kotlin"));
+        Files.writeString(otherRoot.resolve("build.gradle.kts"), "plugins { kotlin(\"jvm\") apply false }\n");
+
+        Path pendingRoot = tempDir.resolve("pending-gradle-project");
+        Path pendingKt = pendingRoot.resolve("src/main/kotlin/demo/PendingService.kt");
+        Files.createDirectories(pendingKt.getParent());
+        Files.writeString(pendingRoot.resolve("settings.gradle.kts"), "rootProject.name = \"pending-gradle-project\"\n");
+        Files.writeString(pendingRoot.resolve("build.gradle.kts"), "plugins { kotlin(\"jvm\") apply false }\n");
+        String pendingSrc = """
+                package demo
+
+                import external.lib.ExternalHelper
+
+                fun useHelper(): ExternalHelper = ExternalHelper()
+                """;
+        Files.writeString(pendingKt, pendingSrc);
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.openDocument(pendingKt.toUri(), pendingSrc);
+
+        // Even after another project finishes syncing and publishes its WorkspaceContext,
+        // a file inside an unimported Gradle project must NOT fall back to standalone mode and report false errors.
+        WorkspaceContext otherCtx = new WorkspaceContext(otherRoot.toString(), otherRoot.toString(), "gradle");
+        otherCtx.getModules().add(module("other-synced-project", otherRoot));
+        engine.updateWorkspace(otherCtx);
+
+        List<Diagnostic> beforeOwnSync = engine.diagnose(pendingKt.toUri());
+        assertTrue(beforeOwnSync.isEmpty(),
+                "Expected no K2 semantic false errors before owning project workspace arrives, got: " + beforeOwnSync);
+
+        // Once the owning project workspace with the dependency JAR arrives, K2 semantic diagnostics evaluate normally.
+        Path srcDir = Files.createDirectories(tempDir.resolve("dep-src"));
+        Path clsDir = Files.createDirectories(tempDir.resolve("dep-cls"));
+        Path helperJava = srcDir.resolve("external/lib/ExternalHelper.java");
+        Files.createDirectories(helperJava.getParent());
+        Files.writeString(helperJava, "package external.lib; public class ExternalHelper {}");
+        javax.tools.JavaCompiler javac = javax.tools.ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac);
+        assertEquals(0, javac.run(null, null, null, "-d", clsDir.toString(), helperJava.toString()));
+        Path depJar = tempDir.resolve("dep-jar/external-lib.jar");
+        Files.createDirectories(depJar.getParent());
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(depJar))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("external/lib/ExternalHelper.class"));
+            jos.write(Files.readAllBytes(clsDir.resolve("external/lib/ExternalHelper.class")));
+            jos.closeEntry();
+        }
+        ModuleInfo pendingMod = module("pending-gradle-project", pendingRoot);
+        pendingMod.setClasspath(List.of(depJar.toString()));
+        WorkspaceContext pendingCtx = new WorkspaceContext(pendingRoot.toString(), pendingRoot.toString(), "gradle");
+        pendingCtx.getModules().add(pendingMod);
+        engine.updateWorkspace(pendingCtx);
+
+        List<Diagnostic> afterOwnSync = engine.diagnose(pendingKt.toUri());
+        assertTrue(afterOwnSync.isEmpty(),
+                "Expected clean K2 diagnostics once owning project workspace arrives, got: " + afterOwnSync);
+    }
+
     private static ModuleInfo module(String name, Path root) {
         ModuleInfo module = new ModuleInfo(name, root.toString());
         module.setSourceRoots(List.of(root.resolve("src/main/kotlin").toString()));

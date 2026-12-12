@@ -1963,18 +1963,22 @@ public class JavaCompilerEngine {
     }
 
     /**
-     * Returns {@code true} when a file belongs to a Maven/Gradle project whose build model has not
-     * yet been delivered via {@code kb/updateWorkspace}. Suppressing semantic analysis during this
-     * window avoids flooding the editor with false "cannot find symbol" errors before classpaths load.
+     * Returns {@code true} when a file belongs to a Maven/Gradle project whose own build model
+     * has not yet been delivered via {@code kb/updateWorkspace}. Suppressing semantic analysis
+     * during this window avoids flooding the editor with false "cannot find symbol" errors even
+     * when unrelated workspaces are already loaded.
      */
     boolean isAwaitingWorkspaceImport(URI fileUri) {
-        if (fileUri == null || isVirtualUri(fileUri) || !workspaceIndex.getWorkspaces().isEmpty()) {
+        if (fileUri == null || isVirtualUri(fileUri)) {
             return false;
         }
         Path path;
         try {
             path = Path.of(fileUri).toAbsolutePath().normalize();
         } catch (Exception e) {
+            return false;
+        }
+        if (workspaceIndex.findWorkspaceForFile(path).isPresent()) {
             return false;
         }
         Path dir = Files.isDirectory(path) ? path : path.getParent();

@@ -542,7 +542,22 @@ class SemanticTokensAndPerformanceTest {
         assertTrue(engine.semanticTokensFull(appUri).getData().isEmpty(),
                 "Expected no semantic tokens while waiting for workspace import");
 
-        // Once kb/updateWorkspace arrives: semantic analysis activates normally
+        // An unrelated workspace arriving first must NOT prematurely unblock this pending project
+        Path otherRoot = tempDir.resolve("other-synced");
+        Files.createDirectories(otherRoot.resolve("src/main/java"));
+        WorkspaceContext otherCtx = new WorkspaceContext(otherRoot.toString(), otherRoot.toString(), "maven");
+        otherCtx.setTargetJavaVersion("21");
+        ModuleInfo otherMod = new ModuleInfo("other-synced", otherRoot.toString());
+        otherMod.setSourceRoots(List.of(otherRoot.resolve("src/main/java").toString()));
+        otherCtx.setModules(List.of(otherMod));
+        server.updateWorkspace(otherCtx);
+
+        assertTrue(engine.isAwaitingWorkspaceImport(appUri),
+                "Unrelated workspace must not clear awaiting-import state for pending project");
+        assertTrue(engine.diagnose(appUri).get(appFile.toAbsolutePath().normalize().toUri()).isEmpty(),
+                "Expected no false diagnostics when only an unrelated workspace is loaded");
+
+        // Once the owning kb/updateWorkspace arrives: semantic analysis activates normally
         WorkspaceContext ctx = new WorkspaceContext(projectRoot.toString(), projectRoot.toString(), "maven");
         ctx.setTargetJavaVersion("21");
         ModuleInfo module = new ModuleInfo("pending-maven", projectRoot.toString());

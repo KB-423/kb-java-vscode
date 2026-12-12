@@ -257,7 +257,6 @@ public class KotlinCompilerEngine {
 
     public void updateWorkspace(WorkspaceContext context) {
         if (context != null && context.getWorkspaceId() != null) {
-            syncInProgress = false;
             workspaces.put(context.getWorkspaceId(), context);
             stateRevision.incrementAndGet();
             clearK2Facades();
@@ -420,8 +419,16 @@ public class KotlinCompilerEngine {
         if (text == null) {
             return List.of();
         }
+        Path filePath;
+        try {
+            filePath = Path.of(normalized).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return List.of();
+        }
         boolean isKts = normalized.toString().endsWith(".kts");
-        boolean workspaceReady = !syncInProgress && !workspaces.isEmpty();
+        WorkspaceContext matchedWorkspace = findWorkspaceForFile(filePath).orElse(null);
+        boolean awaitingOwnWorkspace = matchedWorkspace == null && isAwaitingWorkspaceImport(filePath);
+        boolean workspaceReady = !syncInProgress && !workspaces.isEmpty() && !awaitingOwnWorkspace;
 
         List<Diagnostic> result = new ArrayList<>(diagnoseSyntax(normalized));
         if (!workspaceReady) {
@@ -439,7 +446,6 @@ public class KotlinCompilerEngine {
         }
 
         try {
-            Path filePath = Path.of(normalized).toAbsolutePath().normalize();
             String unsaved = unsavedContentIfOpen(normalized, text);
             for (K2Diagnostic diag : entry.facade().collectDiagnostics(filePath, unsaved)) {
                 DiagnosticSeverity sev = switch (diag.severity()) {
@@ -1476,6 +1482,10 @@ public class KotlinCompilerEngine {
                     System.err.println("[kb-kotlin-server] K2 workspace session init failed: " + e.getMessage());
                 }
             }
+        } else if (raw.endsWith(".kt") && isAwaitingWorkspaceImport(filePath)) {
+            // File belongs to an unimported build project (even if another workspace is already loaded):
+            // do not fall back to a bare standalone session before the owning project's model arrives.
+            return null;
         }
 
         // 3. Standalone .kt file (outside workspace source roots or without WorkspaceContext)
@@ -1506,6 +1516,26 @@ public class KotlinCompilerEngine {
                 return null;
             }
         }
+    }
+
+    private static boolean isAwaitingWorkspaceImport(Path filePath) {
+        if (filePath == null) {
+            return false;
+        }
+        Path dir = Files.isDirectory(filePath) ? filePath : filePath.getParent();
+        int depth = 0;
+        while (dir != null && depth < 12) {
+            if (Files.exists(dir.resolve("pom.xml"))
+                    || Files.exists(dir.resolve("build.gradle"))
+                    || Files.exists(dir.resolve("build.gradle.kts"))
+                    || Files.exists(dir.resolve("settings.gradle"))
+                    || Files.exists(dir.resolve("settings.gradle.kts"))) {
+                return true;
+            }
+            dir = dir.getParent();
+            depth++;
+        }
+        return false;
     }
 
     private Map<Path, String> collectUnsavedSiblingOverrides(WorkspaceContext ws, Path excludePath) {
