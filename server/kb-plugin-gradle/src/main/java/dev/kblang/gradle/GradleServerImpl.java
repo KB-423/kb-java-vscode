@@ -6,6 +6,7 @@ import dev.kblang.api.rpc.AnalyzeGroovyScriptResult;
 import dev.kblang.api.rpc.BuildAnalyzerRpc;
 import dev.kblang.api.rpc.HealthResponse;
 import dev.kblang.api.rpc.ImportProjectParams;
+import dev.kblang.api.rpc.ResolveGradleApiClassParams;
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseError;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode;
@@ -52,5 +53,12 @@ public class GradleServerImpl implements BuildAnalyzerRpc {
     @Override
     public CompletableFuture<AnalyzeGroovyScriptResult> analyzeGroovyScript(AnalyzeGroovyScriptParams params) {
         return CompletableFuture.supplyAsync(() -> GroovyScriptAnalyzer.analyze(params));
+    }
+
+    @Override
+    public CompletableFuture<String> resolveGradleApiClass(ResolveGradleApiClassParams params) {
+        return CompletableFuture.supplyAsync(() -> params == null
+                ? null
+                : GroovyScriptAnalyzer.resolveGradleApiClass(params.getFqn(), params.getScriptClasspath()));
     }
 }

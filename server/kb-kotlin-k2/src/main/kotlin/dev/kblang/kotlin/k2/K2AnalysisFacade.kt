@@ -1841,7 +1841,15 @@ class K2AnalysisFacade private constructor(
         val jarEntryUri = when {
             isJarEntry -> {
                 val normalizedJar = vPath.replace('\\', '/')
-                if (normalizedJar.startsWith("/")) "kb-kt-jar://$normalizedJar" else "kb-kt-jar:///$normalizedJar"
+                val modulesIdx = normalizedJar.indexOf("!/modules/")
+                if (modulesIdx >= 0) {
+                    val afterModules = normalizedJar.substring(modulesIdx + "!/modules/".length)
+                    "kb-kt-jar://jrt/$afterModules"
+                } else if (normalizedJar.startsWith("/")) {
+                    "kb-kt-jar://$normalizedJar"
+                } else {
+                    "kb-kt-jar:///$normalizedJar"
+                }
             }
             targetPath == null -> resolveBinaryJarEntryUri(symbol)
             else -> null

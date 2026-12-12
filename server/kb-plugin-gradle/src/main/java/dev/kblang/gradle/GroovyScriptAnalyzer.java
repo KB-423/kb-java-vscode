@@ -319,6 +319,12 @@ final class GroovyScriptAnalyzer {
                             addRef("include", s, arg, out);
                         }
                     }
+                } else if ("includeBuild".equals(method)) {
+                    for (Expression arg : flattenArgs(call.getArguments())) {
+                        if (arg instanceof ConstantExpression ce && ce.getValue() instanceof String s && !s.isBlank()) {
+                            addRef("includeBuild", s, arg, out);
+                        }
+                    }
                 } else if ("apply".equals(method)) {
                     for (Expression arg : flattenArgs(call.getArguments())) {
                         if (arg instanceof MapExpression mapExpr) {
@@ -474,5 +480,48 @@ final class GroovyScriptAnalyzer {
 
     private static int toZero(int oneBased) {
         return Math.max(0, oneBased - 1);
+    }
+
+    private static final java.util.Map<String, String> RESOLVED_API_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Resolves a Gradle API or extension FQN to a {@code kb-jar://} URI strictly from the
+     * explicit JAR entries in the owning project's {@code scriptClasspath}.
+     */
+    static String resolveGradleApiClass(String fqn, List<String> scriptClasspath) {
+        if (fqn == null || fqn.isBlank() || scriptClasspath == null || scriptClasspath.isEmpty()) {
+            return null;
+        }
+        String internalPath = fqn.trim().replace('.', '/') + ".class";
+        Set<java.nio.file.Path> candidateJars = new LinkedHashSet<>();
+        for (String raw : scriptClasspath) {
+            if (raw == null || raw.isBlank()) continue;
+            java.nio.file.Path p = java.nio.file.Path.of(raw).toAbsolutePath().normalize();
+            if (java.nio.file.Files.isRegularFile(p) && raw.endsWith(".jar")) {
+                candidateJars.add(p);
+            }
+        }
+        return findEntryInJars(candidateJars, internalPath);
+    }
+
+    private static String findEntryInJars(Set<java.nio.file.Path> jars, String internalPath) {
+        for (java.nio.file.Path jarPath : jars) {
+            String cacheKey = jarPath + "!" + internalPath;
+            String cached = RESOLVED_API_CACHE.get(cacheKey);
+            if (cached != null) {
+                return cached.isEmpty() ? null : cached;
+            }
+            try (java.util.jar.JarFile jar = new java.util.jar.JarFile(jarPath.toFile())) {
+                if (jar.getJarEntry(internalPath) != null) {
+                    String norm = jarPath.toString().replace('\\', '/');
+                    String uri = (norm.startsWith("/") ? "kb-jar://" : "kb-jar:///") + norm + "!/" + internalPath;
+                    RESOLVED_API_CACHE.put(cacheKey, uri);
+                    return uri;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 }

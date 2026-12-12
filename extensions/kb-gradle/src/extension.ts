@@ -777,7 +777,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
       try {
         const conn = await getConnection(context, output);
         return await conn.sendRequest<AnalyzeGroovyScriptResult>('kb/analyzeGroovyScript', params);
-      } catch {
+      } catch (err) {
+        output.appendLine(`[KB Gradle] Groovy script analysis failed: ${String(err)}`);
+        return undefined;
+      }
+    },
+    resolveGradleApiClass: async (fqn: string, scriptClasspath: string[]): Promise<string | undefined> => {
+      try {
+        const conn = await getConnection(context, output);
+        const res = await conn.sendRequest<string | null>('kb/resolveGradleApiClass', {
+          fqn,
+          scriptClasspath,
+        });
+        return res ?? undefined;
+      } catch (err) {
+        output.appendLine(`[KB Gradle] resolveGradleApiClass(${fqn}) failed: ${String(err)}`);
         return undefined;
       }
     },

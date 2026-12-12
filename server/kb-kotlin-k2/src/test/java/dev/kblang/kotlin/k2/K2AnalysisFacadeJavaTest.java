@@ -530,6 +530,8 @@ class K2AnalysisFacadeJavaTest {
                     val len = text.length
                     val list = ArrayList<String>()
                     list.add(entry.key)
+                    val set = java.util.HashSet<String>()
+                    set.add(text)
                     println(len)
                 }
                 """;
@@ -593,6 +595,15 @@ class K2AnalysisFacadeJavaTest {
                     "kb-kt-jar://jrt/java.base/java/util/ArrayList.class",
                     arrayListDef.symbols().get(0).jarEntryUri(),
                     "Unexpected ArrayList symbol: " + arrayListDef.symbols().get(0)
+            );
+
+            // 7. Direct JDK class java.util.HashSet -> JRT URI (never raw `!/modules/...`)
+            int hashSetOffset = src.indexOf("HashSet<") + 2;
+            K2DefinitionResult hashSetDef = facade.resolveDefinitionAt(ktFile, null, hashSetOffset).orElseThrow();
+            assertEquals(
+                    "kb-kt-jar://jrt/java.base/java/util/HashSet.class",
+                    hashSetDef.symbols().get(0).jarEntryUri(),
+                    "Expected JRT URI without raw !/modules/, got: " + hashSetDef.symbols().get(0)
             );
         }
     }

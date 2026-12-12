@@ -84,16 +84,45 @@ class GroovyScriptAnalyzerTest {
     }
 
     @Test
-    void extractsIncludeReferencesFromSettingsGradle() {
+    void extractsIncludeAndIncludeBuildReferencesFromSettingsGradle() {
         String settings = """
                 rootProject.name = 'demo'
+                includeBuild 'included-lib'
                 include ':app', ':core'
                 """;
         AnalyzeGroovyScriptResult res = GroovyScriptAnalyzer.analyze(
                 new AnalyzeGroovyScriptParams("settings.gradle", settings, 1, 10)
         );
         assertTrue(res.getDiagnostics().isEmpty());
+        assertTrue(res.getReferences().stream().anyMatch(r -> "includeBuild".equals(r.getKind()) && "included-lib".equals(r.getTarget())));
         assertTrue(res.getReferences().stream().anyMatch(r -> "include".equals(r.getKind()) && ":app".equals(r.getTarget())));
         assertTrue(res.getReferences().stream().anyMatch(r -> "include".equals(r.getKind()) && ":core".equals(r.getTarget())));
+    }
+
+    @Test
+    void resolveGradleApiClassSearchesOnlyExplicitScriptClasspathJars(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+        java.nio.file.Path libDir = java.nio.file.Files.createDirectories(tempDir.resolve("lib"));
+        java.nio.file.Path pluginsDir = java.nio.file.Files.createDirectories(libDir.resolve("plugins"));
+        java.nio.file.Path listedJar = pluginsDir.resolve("gradle-plugin-a.jar");
+        java.nio.file.Path unlistedSiblingJar = libDir.resolve("gradle-core-api.jar");
+
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(java.nio.file.Files.newOutputStream(listedJar))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("org/example/ListedApi.class"));
+            jos.write(new byte[]{0});
+            jos.closeEntry();
+        }
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(java.nio.file.Files.newOutputStream(unlistedSiblingJar))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("org/gradle/api/Project.class"));
+            jos.write(new byte[]{0});
+            jos.closeEntry();
+        }
+
+        String found = GroovyScriptAnalyzer.resolveGradleApiClass("org.example.ListedApi", List.of(listedJar.toString()));
+        assertNotNull(found);
+        assertTrue(found.endsWith("!/org/example/ListedApi.class"));
+
+        // Must NOT traverse up to parent lib/ directory to discover unlisted sibling JARs
+        String notFound = GroovyScriptAnalyzer.resolveGradleApiClass("org.gradle.api.Project", List.of(listedJar.toString()));
+        assertNull(notFound, "Must not scan unlisted parent/sibling JARs outside explicit scriptClasspath");
     }
 }

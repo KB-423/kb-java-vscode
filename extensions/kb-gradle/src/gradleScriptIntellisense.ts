@@ -13,6 +13,58 @@ import { WorkspaceContext } from './gradleTreeProvider';
 export interface GradleScriptIntellisenseDeps {
   getWorkspaces: () => WorkspaceContext[];
   analyzeGroovyScript: (params: AnalyzeGroovyScriptParams) => Promise<AnalyzeGroovyScriptResult | undefined>;
+  resolveGradleApiClass?: (fqn: string, scriptClasspath: string[]) => Promise<string | undefined>;
+}
+
+const CORE_GRADLE_DSL_API_FQNS: Record<string, string> = {
+  plugins: 'org.gradle.plugin.use.PluginDependenciesSpec',
+  id: 'org.gradle.plugin.use.PluginDependenciesSpec',
+  dependencies: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  implementation: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  api: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  compileOnly: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  runtimeOnly: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  testImplementation: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  testRuntimeOnly: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  annotationProcessor: 'org.gradle.api.artifacts.dsl.DependencyHandler',
+  repositories: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
+  mavenCentral: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
+  google: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
+  gradlePluginPortal: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
+  mavenLocal: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
+  maven: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
+  allprojects: 'org.gradle.api.Project',
+  subprojects: 'org.gradle.api.Project',
+  project: 'org.gradle.api.Project',
+  apply: 'org.gradle.api.Project',
+  group: 'org.gradle.api.Project',
+  version: 'org.gradle.api.Project',
+  tasks: 'org.gradle.api.tasks.TaskContainer',
+  ext: 'org.gradle.api.plugins.ExtraPropertiesExtension',
+  java: 'org.gradle.api.plugins.JavaPluginExtension',
+  application: 'org.gradle.api.plugins.JavaApplication',
+  sourceSets: 'org.gradle.api.tasks.SourceSetContainer',
+  rootProject: 'org.gradle.api.initialization.Settings',
+  include: 'org.gradle.api.initialization.Settings',
+  includeBuild: 'org.gradle.api.initialization.Settings',
+  pluginManagement: 'org.gradle.plugin.management.PluginManagementSpec',
+  dependencyResolutionManagement: 'org.gradle.api.initialization.resolve.DependencyResolutionManagement',
+};
+
+function findNearestGradleRoot(fsPath: string): string | undefined {
+  let dir = path.dirname(path.resolve(fsPath));
+  for (let i = 0; i < 6; i++) {
+    if (
+      fs.existsSync(path.join(dir, 'settings.gradle')) ||
+      fs.existsSync(path.join(dir, 'settings.gradle.kts'))
+    ) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
 }
 
 interface DslEntry {
@@ -509,9 +561,10 @@ export function registerGradleScriptIntellisense(
       const isGroovy = isGroovyGradleFile(document);
       const workspaces = deps.getWorkspaces();
       const { workspace, module } = findOwningWorkspaceAndModule(document.uri.fsPath, workspaces);
+      const effectiveRoot = workspace?.projectRoot ?? findNearestGradleRoot(document.uri.fsPath);
       const dslMeta: GroovyDslMetadata | undefined = module?.groovyDsl;
-      const catalog = parseVersionCatalog(workspace?.projectRoot);
-      const props = parseGradleProperties(workspace?.projectRoot, module?.rootDir);
+      const catalog = parseVersionCatalog(effectiveRoot);
+      const props = parseGradleProperties(effectiveRoot, module?.rootDir);
 
       // Handle `libs.` / `libs.versions.` / `libs.bundles.` / `libs.plugins.` completions
       const linePrefix = document.lineAt(position.line).text.slice(0, position.character);
@@ -664,10 +717,11 @@ export function registerGradleScriptIntellisense(
       const isGroovy = isGroovyGradleFile(document);
       const workspaces = deps.getWorkspaces();
       const { workspace, module } = findOwningWorkspaceAndModule(document.uri.fsPath, workspaces);
+      const effectiveRoot = workspace?.projectRoot ?? findNearestGradleRoot(document.uri.fsPath);
 
       // 1. Version catalog `libs.*`
       if (word.startsWith('libs.')) {
-        const catalog = parseVersionCatalog(workspace?.projectRoot);
+        const catalog = parseVersionCatalog(effectiveRoot);
         const hit = findCatalogEntry(catalog, word);
         if (hit) {
           const md = new vscode.MarkdownString();
@@ -697,7 +751,7 @@ export function registerGradleScriptIntellisense(
       }
 
       // 4. gradle.properties
-      const prop = parseGradleProperties(workspace?.projectRoot, module?.rootDir).find((p) => p.key === word);
+      const prop = parseGradleProperties(effectiveRoot, module?.rootDir).find((p) => p.key === word);
       if (prop) {
         const md = new vscode.MarkdownString();
         md.appendCodeblock(`${prop.key}=${prop.value}`, 'properties');
@@ -720,6 +774,7 @@ export function registerGradleScriptIntellisense(
       if (!isGroovyGradleFile(document)) return undefined;
       const workspaces = deps.getWorkspaces();
       const { workspace, module } = findOwningWorkspaceAndModule(document.uri.fsPath, workspaces);
+      const effectiveRoot = workspace?.projectRoot ?? findNearestGradleRoot(document.uri.fsPath);
 
       const analyzed = await deps.analyzeGroovyScript({
         uri: document.uri.toString(),
@@ -731,16 +786,30 @@ export function registerGradleScriptIntellisense(
           if (!refRange.contains(position)) continue;
 
           if (ref.kind === 'project' || ref.kind === 'include') {
-            const subName = ref.target.replace(/^:+/, '').split(':').pop() ?? ref.target;
+            const subPath = ref.target.replace(/^:+/, '');
+            const subName = subPath.split(':').pop() ?? subPath;
             const targetMod = workspace?.modules?.find(
               (m) => m.name === subName || path.basename(m.rootDir) === subName
             );
-            if (targetMod) {
+            const candidateDirs = new Set<string>();
+            if (targetMod) candidateDirs.add(targetMod.rootDir);
+            if (effectiveRoot && subPath) {
+              candidateDirs.add(path.join(effectiveRoot, ...subPath.split(':')));
+            }
+            for (const dir of candidateDirs) {
               for (const candidate of ['build.gradle', 'build.gradle.kts']) {
-                const file = path.join(targetMod.rootDir, candidate);
+                const file = path.join(dir, candidate);
                 if (fs.existsSync(file)) {
                   return new vscode.Location(vscode.Uri.file(file), new vscode.Position(0, 0));
                 }
+              }
+            }
+          } else if (ref.kind === 'includeBuild') {
+            const targetDir = path.resolve(path.dirname(document.uri.fsPath), ref.target);
+            for (const candidate of ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts']) {
+              const file = path.join(targetDir, candidate);
+              if (fs.existsSync(file)) {
+                return new vscode.Location(vscode.Uri.file(file), new vscode.Position(0, 0));
               }
             }
           } else if (ref.kind === 'applyFrom') {
@@ -749,7 +818,7 @@ export function registerGradleScriptIntellisense(
               return new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0));
             }
           } else if (ref.kind === 'versionCatalog') {
-            const catalog = parseVersionCatalog(workspace?.projectRoot);
+            const catalog = parseVersionCatalog(effectiveRoot);
             const hit = findCatalogEntry(catalog, ref.target);
             if (catalog && hit) {
               return new vscode.Location(vscode.Uri.file(catalog.filePath), new vscode.Position(hit.line, 0));
@@ -758,13 +827,25 @@ export function registerGradleScriptIntellisense(
         }
       }
 
-      // Fallback: gradle.properties key jump
+      // Fallback 1: gradle.properties key jump
       const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z0-9_.-]+/);
       if (wordRange) {
         const word = document.getText(wordRange);
-        const prop = parseGradleProperties(workspace?.projectRoot, module?.rootDir).find((p) => p.key === word);
+        const prop = parseGradleProperties(effectiveRoot, module?.rootDir).find((p) => p.key === word);
         if (prop) {
           return new vscode.Location(vscode.Uri.file(prop.filePath), new vscode.Position(prop.line, 0));
+        }
+
+        // Fallback 2: Gradle extension / core DSL API class jump via kb-jar://
+        if (deps.resolveGradleApiClass && workspace?.scriptClasspath && workspace.scriptClasspath.length > 0) {
+          const extMatch = module?.groovyDsl?.extensions?.find((e) => e.name === word);
+          const targetFqn = extMatch?.typeFqn ?? CORE_GRADLE_DSL_API_FQNS[word];
+          if (targetFqn) {
+            const jarUri = await deps.resolveGradleApiClass(targetFqn, workspace.scriptClasspath);
+            if (jarUri) {
+              return new vscode.Location(vscode.Uri.parse(jarUri), new vscode.Position(0, 0));
+            }
+          }
         }
       }
       return undefined;

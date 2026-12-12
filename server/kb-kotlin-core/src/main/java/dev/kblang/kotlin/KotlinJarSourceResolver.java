@@ -61,17 +61,22 @@ final class KotlinJarSourceResolver {
         if (rawUri == null || rawUri.isBlank()) {
             return rawUri;
         }
-        if (rawUri.startsWith(PREFIX)) {
-            return rawUri;
+        String normalized = rawUri.replace('\\', '/');
+        int modulesIdx = normalized.indexOf("!/modules/");
+        if (modulesIdx >= 0) {
+            return JRT_PREFIX + normalized.substring(modulesIdx + "!/modules/".length());
         }
-        if (rawUri.startsWith("kb-kt-jar:/")) {
-            String rest = rawUri.substring("kb-kt-jar:".length());
+        if (normalized.startsWith(PREFIX)) {
+            return normalized;
+        }
+        if (normalized.startsWith("kb-kt-jar:/")) {
+            String rest = normalized.substring("kb-kt-jar:".length());
             return rest.startsWith("/jrt/")
                     ? PREFIX + rest.substring(1)
                     : PREFIX + rest;
         }
-        if (rawUri.startsWith("kb-jar://")) {
-            return PREFIX + rawUri.substring("kb-jar://".length());
+        if (normalized.startsWith("kb-jar://")) {
+            return PREFIX + normalized.substring("kb-jar://".length());
         }
         return rawUri;
     }

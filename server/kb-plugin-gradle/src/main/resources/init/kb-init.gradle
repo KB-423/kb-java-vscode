@@ -88,6 +88,30 @@ class KbScriptClasspathModelBuilder implements ToolingModelBuilder {
             } catch (Exception ignored) {
             }
         }
+        if (project == project.rootProject) {
+            try {
+                def gradleHome = project.gradle.gradleHomeDir
+                if (gradleHome != null) {
+                    def libDir = new File(gradleHome, 'lib')
+                    if (libDir.isDirectory()) {
+                        libDir.listFiles()?.each { File f ->
+                            if (f.isFile() && f.name.startsWith('gradle-') && f.name.endsWith('.jar')) {
+                                paths << f.toPath().toAbsolutePath().normalize().toString()
+                            }
+                        }
+                        def apiDir = new File(libDir, 'api')
+                        if (apiDir.isDirectory()) {
+                            apiDir.listFiles()?.each { File f ->
+                                if (f.isFile() && f.name.endsWith('.jar')) {
+                                    paths << f.toPath().toAbsolutePath().normalize().toString()
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
         return new KbScriptClasspathModelImpl(paths.toList())
     }
 }

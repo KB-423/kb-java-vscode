@@ -21,4 +21,9 @@ public interface BuildAnalyzerRpc {
     default CompletableFuture<AnalyzeGroovyScriptResult> analyzeGroovyScript(AnalyzeGroovyScriptParams params) {
         return CompletableFuture.completedFuture(new AnalyzeGroovyScriptResult());
     }
+
+    @JsonRequest
+    default CompletableFuture<String> resolveGradleApiClass(ResolveGradleApiClassParams params) {
+        return CompletableFuture.completedFuture(null);
+    }
 }
