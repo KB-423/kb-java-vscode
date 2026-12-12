@@ -509,4 +509,91 @@ class K2AnalysisFacadeJavaTest {
             assertTrue(receivers.contains("kotlin.CharSequence"), "Expected supertype kotlin.CharSequence in receiver types, got: " + receivers);
         }
     }
+
+    @Test
+    void resolvesKotlinBuiltinTypesAndMembersViaJavaToKotlinClassMap(@TempDir Path tempDir) throws Exception {
+        Path ktRoot = tempDir.resolve("src/main/kotlin");
+        Files.createDirectories(ktRoot.resolve("demo/builtins"));
+
+        Path ktFile = ktRoot.resolve("demo/builtins/BuiltinNav.kt");
+        String src = """
+                package demo.builtins
+
+                fun exerciseBuiltins(
+                    result: MutableList<String>,
+                    map: MutableMap<String, Int>,
+                    entry: Map.Entry<String, Int>,
+                    text: String
+                ) {
+                    result.add("hello")
+                    map.put("k", 1)
+                    val len = text.length
+                    val list = ArrayList<String>()
+                    list.add(entry.key)
+                    println(len)
+                }
+                """;
+        Files.writeString(ktFile, src);
+
+        K2WorkspaceSpec spec = new K2WorkspaceSpec(
+                jdkHome(),
+                List.of(new K2ModuleSpec("app", List.of(ktRoot), List.of(stdlibJar()), List.of())),
+                List.of()
+        );
+
+        try (K2AnalysisFacade facade = K2AnalysisFacade.create(spec)) {
+            // 1. MutableList.add(...) -> java.util.List or java.util.Collection in JRT
+            int addOffset = src.indexOf("result.add(") + "result.".length() + 1;
+            K2DefinitionResult addDef = facade.resolveDefinitionAt(ktFile, null, addOffset).orElseThrow();
+            assertFalse(addDef.symbols().isEmpty());
+            String addUri = addDef.symbols().get(0).jarEntryUri();
+            assertNotNull(addUri, "Expected JRT jarEntryUri for MutableList.add");
+            assertTrue(
+                    "kb-kt-jar://jrt/java.base/java/util/List.class".equals(addUri)
+                            || "kb-kt-jar://jrt/java.base/java/util/Collection.class".equals(addUri),
+                    "Expected java.util.List or Collection JRT URI for MutableList.add, got: " + addUri
+            );
+
+            // 2. MutableList type -> java.util.List
+            int listTypeOffset = src.indexOf("MutableList<") + 2;
+            K2DefinitionResult listTypeDef = facade.resolveDefinitionAt(ktFile, null, listTypeOffset).orElseThrow();
+            assertEquals(
+                    "kb-kt-jar://jrt/java.base/java/util/List.class",
+                    listTypeDef.symbols().get(0).jarEntryUri()
+            );
+
+            // 3. MutableMap.put(...) -> java.util.Map
+            int putOffset = src.indexOf("map.put(") + "map.".length() + 1;
+            K2DefinitionResult putDef = facade.resolveDefinitionAt(ktFile, null, putOffset).orElseThrow();
+            assertEquals(
+                    "kb-kt-jar://jrt/java.base/java/util/Map.class",
+                    putDef.symbols().get(0).jarEntryUri()
+            );
+
+            // 4. Nested built-in Map.Entry -> java/util/Map$Entry.class
+            int entryOffset = src.indexOf("Map.Entry<") + "Map.".length() + 1;
+            K2DefinitionResult entryDef = facade.resolveDefinitionAt(ktFile, null, entryOffset).orElseThrow();
+            assertEquals(
+                    "kb-kt-jar://jrt/java.base/java/util/Map$Entry.class",
+                    entryDef.symbols().get(0).jarEntryUri()
+            );
+
+            // 5. String type -> java.lang.String
+            int strOffset = src.indexOf("text: String") + "text: ".length() + 2;
+            K2DefinitionResult strDef = facade.resolveDefinitionAt(ktFile, null, strOffset).orElseThrow();
+            assertEquals(
+                    "kb-kt-jar://jrt/java.base/java/lang/String.class",
+                    strDef.symbols().get(0).jarEntryUri()
+            );
+
+            // 6. Typealias ArrayList -> java.util.ArrayList
+            int arrayListOffset = src.indexOf("ArrayList<") + 2;
+            K2DefinitionResult arrayListDef = facade.resolveDefinitionAt(ktFile, null, arrayListOffset).orElseThrow();
+            assertEquals(
+                    "kb-kt-jar://jrt/java.base/java/util/ArrayList.class",
+                    arrayListDef.symbols().get(0).jarEntryUri(),
+                    "Unexpected ArrayList symbol: " + arrayListDef.symbols().get(0)
+            );
+        }
+    }
 }

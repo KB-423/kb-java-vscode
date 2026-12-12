@@ -53,6 +53,7 @@ import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtLibraryMod
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtScriptModule
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSdkModule
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSourceModule
+import org.jetbrains.kotlin.builtins.jvm.JavaToKotlinClassMap
 import org.jetbrains.kotlin.idea.references.KtReference
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -1867,35 +1868,94 @@ class K2AnalysisFacade private constructor(
 
     @OptIn(KaExperimentalApi::class, KaPlatformInterface::class)
     private fun KaSession.resolveBinaryJarEntryUri(symbol: KaSymbol): String? {
-        val jvmClassName: String = when (symbol) {
-            is KaCallableSymbol -> runCatching { symbol.containingJvmClassName }.getOrNull()
-                ?: symbol.callableId?.classId?.asFqNameString()
-            is KaClassLikeSymbol -> symbol.classId?.asFqNameString()
+        val effective: KaSymbol = when (symbol) {
+            is KaCallableSymbol -> runCatching { symbol.fakeOverrideOriginal }.getOrDefault(symbol)
+            else -> symbol
+        }
+        val kotlinClassId: ClassId? = when (effective) {
+            is KaConstructorSymbol -> effective.containingClassId
+                ?: (runCatching { effective.returnType.expandedSymbol }.getOrNull() as? KaClassLikeSymbol)?.classId
+            is KaCallableSymbol -> effective.callableId?.classId
+            is KaClassLikeSymbol -> effective.classId
             else -> null
-        } ?: return null
-        val internalPath = jvmClassName.replace('.', '/') + ".class"
-        val mod = runCatching { symbol.containingModule }.getOrNull() as? KaLibraryModule
-        if (mod != null) {
+        }
+        val jvmClassName: String? = when (effective) {
+            is KaConstructorSymbol -> kotlinClassId?.asFqNameString()
+            is KaCallableSymbol -> runCatching { effective.containingJvmClassName }.getOrNull()
+                ?: kotlinClassId?.asFqNameString()
+            is KaClassLikeSymbol -> kotlinClassId?.asFqNameString()
+            else -> null
+        }
+
+        val mappedJavaClassId: ClassId? = kotlinClassId?.let {
+            JavaToKotlinClassMap.mapKotlinToJava(it.asSingleFqName().toUnsafe())
+        }
+
+        val internalPath = when {
+            kotlinClassId != null && jvmClassName == kotlinClassId.asFqNameString() -> toInternalClassPath(kotlinClassId)
+            jvmClassName != null -> jvmClassName.replace('.', '/') + ".class"
+            else -> null
+        }
+        val mod = runCatching { effective.containingModule }.getOrNull() as? KaLibraryModule
+        if (mod != null && internalPath != null) {
             if (mod.isSdk) {
                 return "kb-kt-jar://jrt/java.base/$internalPath"
             }
+            val candidatePaths = buildList {
+                add(internalPath)
+                if (mappedJavaClassId != null) {
+                    val mappedPath = toInternalClassPath(mappedJavaClassId)
+                    if (mappedPath != internalPath) add(mappedPath)
+                }
+            }
             for (root in mod.binaryRoots) {
                 if (Files.isRegularFile(root) && root.toString().endsWith(".jar")) {
-                    val found = runCatching {
-                        java.util.jar.JarFile(root.toFile()).use { it.getJarEntry(internalPath) != null }
-                    }.getOrDefault(false)
-                    if (found) {
+                    val matchedPath = runCatching {
+                        java.util.jar.JarFile(root.toFile()).use { jar ->
+                            candidatePaths.firstOrNull { jar.getJarEntry(it) != null }
+                        }
+                    }.getOrNull()
+                    if (matchedPath != null) {
                         val normJar = root.toAbsolutePath().normalize().toString().replace('\\', '/')
-                        return if (normJar.startsWith("/")) "kb-kt-jar://$normJar!/$internalPath"
-                        else "kb-kt-jar:///$normJar!/$internalPath"
+                        return if (normJar.startsWith("/")) "kb-kt-jar://$normJar!/$matchedPath"
+                        else "kb-kt-jar:///$normJar!/$matchedPath"
                     }
                 }
             }
         }
-        if (jvmClassName.startsWith("java.") || jvmClassName.startsWith("javax.")) {
+
+        if (mappedJavaClassId != null) {
+            val pkg = mappedJavaClassId.packageFqName.asString()
+            if (pkg == "java" || pkg.startsWith("java.") || pkg == "javax" || pkg.startsWith("javax.")) {
+                return "kb-kt-jar://jrt/java.base/${toInternalClassPath(mappedJavaClassId)}"
+            }
+        }
+
+        if (effective is KaTypeAliasSymbol) {
+            val expanded = runCatching { effective.expandedType.expandedSymbol }.getOrNull()
+            if (expanded != null && expanded != effective) {
+                return resolveBinaryJarEntryUri(expanded)
+            }
+        }
+
+        if (effective is KaConstructorSymbol) {
+            val expanded = runCatching { effective.returnType.expandedSymbol }.getOrNull()
+            if (expanded != null && expanded != effective) {
+                return resolveBinaryJarEntryUri(expanded)
+            }
+        }
+
+        if (jvmClassName != null && internalPath != null
+            && (jvmClassName.startsWith("java.") || jvmClassName.startsWith("javax."))) {
             return "kb-kt-jar://jrt/java.base/$internalPath"
         }
         return null
+    }
+
+    private fun toInternalClassPath(classId: ClassId): String {
+        val pkg = classId.packageFqName.asString().replace('.', '/')
+        val cls = classId.relativeClassName.asString().replace('.', '$')
+        return if (pkg.isEmpty()) "$cls.class" else "$pkg/$cls.class"
     }
 
     private fun symbolKind(symbol: KaSymbol): String = when (symbol) {
