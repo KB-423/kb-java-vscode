@@ -64,6 +64,68 @@ export interface RepositoryInfo {
   snapshotsEnabled?: boolean;
 }
 
+export interface GroovyExtensionInfo {
+  name: string;
+  typeFqn?: string;
+  properties?: string[];
+  methods?: string[];
+}
+
+export interface GroovyDslMetadata {
+  configurations?: string[];
+  extensions?: GroovyExtensionInfo[];
+  extraProperties?: string[];
+}
+
+export interface AnalyzeGroovyScriptParams {
+  uri: string;
+  content: string;
+  line?: number;
+  character?: number;
+}
+
+export interface GroovyScriptDiagnostic {
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
+  severity: string;
+  message: string;
+}
+
+export interface GroovyScriptSymbol {
+  name: string;
+  detail?: string;
+  kind: string;
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
+  children?: GroovyScriptSymbol[];
+}
+
+export interface GroovyScriptFoldingRange {
+  startLine: number;
+  endLine: number;
+}
+
+export interface GroovyScriptReference {
+  kind: 'project' | 'include' | 'applyFrom' | 'versionCatalog' | string;
+  target: string;
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
+}
+
+export interface AnalyzeGroovyScriptResult {
+  diagnostics: GroovyScriptDiagnostic[];
+  blockPath: string[];
+  symbols: GroovyScriptSymbol[];
+  foldingRanges: GroovyScriptFoldingRange[];
+  references: GroovyScriptReference[];
+}
+
 export interface ModuleInfo {
   name: string;
   rootDir: string;
@@ -92,6 +154,7 @@ export interface ModuleInfo {
   availableVariants?: string[];
   languages?: ModuleLanguage[];
   outputDir?: string;
+  groovyDsl?: GroovyDslMetadata;
 }
 
 export interface WorkspaceContext {
@@ -107,6 +170,12 @@ export interface WorkspaceContext {
   repositories?: RepositoryInfo[];
   fromCache?: boolean;
   importDurationMs?: number;
+  /** True when the latest sync failed and this context is a last-known-good fallback. */
+  stale?: boolean;
+  /** Concise root-cause summary from the latest failed sync when {@code stale} is true. */
+  syncError?: string;
+  /** Epoch milliseconds when this snapshot was last successfully synced. */
+  lastSyncedAtEpochMs?: number;
   /** Assigned by the sticky bus when omitted by a producer. */
   revision?: number;
 }

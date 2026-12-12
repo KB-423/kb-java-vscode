@@ -35,6 +35,7 @@ public class ModuleInfo {
     private List<String> availableVariants = new ArrayList<>();
     private List<String> languages = new ArrayList<>();
     private String outputDir;
+    private GroovyDslMetadata groovyDsl;
 
     public ModuleInfo() {
     }
@@ -259,6 +260,14 @@ public class ModuleInfo {
 
     public void setOutputDir(String outputDir) {
         this.outputDir = outputDir;
+    }
+
+    public GroovyDslMetadata getGroovyDsl() {
+        return groovyDsl;
+    }
+
+    public void setGroovyDsl(GroovyDslMetadata groovyDsl) {
+        this.groovyDsl = groovyDsl;
     }
 
     @Override

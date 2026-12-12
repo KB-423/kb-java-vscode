@@ -58,5 +58,23 @@ class WorkspaceSnapshotCacheTest {
         Thread.sleep(20);
         Files.writeString(pom, "<project><modelVersion>4.0.0</modelVersion><name>updated</name></project>");
         assertTrue(WorkspaceSnapshotCache.tryLoad("maven", tempDir, params).isEmpty());
+
+        // 6. Last-known-good fallback ignores fingerprint mismatch and stale saves never overwrite disk cache
+        Optional<WorkspaceContext> lkg = WorkspaceSnapshotCache.tryLoadLastKnownGood("maven", tempDir);
+        assertTrue(lkg.isPresent(), "Expected last-known-good snapshot to survive build file modification");
+        assertTrue(lkg.get().isFromCache());
+        assertTrue(lkg.get().getLastSyncedAtEpochMs() > 0);
+        assertEquals("demo", lkg.get().getModules().get(0).getName());
+
+        WorkspaceContext staleCtx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "maven");
+        staleCtx.setStale(true);
+        staleCtx.setSyncError("broken");
+        staleCtx.getModules().add(new ModuleInfo("should-not-overwrite", tempDir.toString()));
+        WorkspaceSnapshotCache.save("maven", tempDir, params, staleCtx);
+
+        Optional<WorkspaceContext> lkgAfterStaleSave = WorkspaceSnapshotCache.tryLoadLastKnownGood("maven", tempDir);
+        assertTrue(lkgAfterStaleSave.isPresent());
+        assertEquals("demo", lkgAfterStaleSave.get().getModules().get(0).getName(),
+                "Stale context must never overwrite the persisted last-known-good snapshot");
     }
 }

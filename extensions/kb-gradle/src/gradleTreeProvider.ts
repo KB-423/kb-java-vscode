@@ -18,6 +18,7 @@ export type {
 
 export type GradleNode =
   | { kind: 'workspace'; context: WorkspaceContext }
+  | { kind: 'syncWarning'; context: WorkspaceContext }
   | { kind: 'module'; context: WorkspaceContext; module: ModuleInfo }
   | { kind: 'tasksFolder'; context: WorkspaceContext; module: ModuleInfo; isRoot?: boolean }
   | { kind: 'taskGroup'; context: WorkspaceContext; module: ModuleInfo; group: string; tasks: BuildTaskInfo[]; isRoot?: boolean }
@@ -109,10 +110,45 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           path.basename(element.context.projectRoot),
           vscode.TreeItemCollapsibleState.Expanded
         );
-        item.description = this.offlineMode ? 'Gradle (--offline)' : 'Gradle';
-        item.tooltip = element.context.projectRoot;
-        item.iconPath = new vscode.ThemeIcon('project');
+        if (element.context.stale) {
+          item.description = 'sync failed (using last good)';
+          const lastTime = element.context.lastSyncedAtEpochMs
+            ? new Date(element.context.lastSyncedAtEpochMs).toLocaleString()
+            : 'unknown';
+          const errLine = element.context.syncError || 'Gradle sync failed';
+          item.tooltip = `${element.context.projectRoot}\nLast good sync: ${lastTime}\nError: ${errLine}`;
+          item.iconPath = new vscode.ThemeIcon(
+            'warning',
+            new vscode.ThemeColor('problemsWarningIcon.foreground')
+          );
+        } else {
+          item.description = this.offlineMode ? 'Gradle (--offline)' : 'Gradle';
+          item.tooltip = element.context.projectRoot;
+          item.iconPath = new vscode.ThemeIcon('project');
+        }
         item.contextValue = 'gradleWorkspace';
+        return item;
+      }
+      case 'syncWarning': {
+        const err = element.context.syncError || 'Gradle sync failed';
+        const firstLine = err.split('\n')[0]?.trim() || err;
+        const item = new vscode.TreeItem(
+          'Sync failed (using last good config)',
+          vscode.TreeItemCollapsibleState.None
+        );
+        item.description = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
+        const lastTime = element.context.lastSyncedAtEpochMs
+          ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
+          : '';
+        item.tooltip = `${err}${lastTime}\n\nClick to view KB Gradle output.`;
+        item.iconPath = new vscode.ThemeIcon(
+          'warning',
+          new vscode.ThemeColor('problemsWarningIcon.foreground')
+        );
+        item.command = {
+          command: 'kb.gradle.showOutput',
+          title: 'Show Gradle Output',
+        };
         return item;
       }
       case 'module': {
@@ -239,6 +275,12 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           element.context.modules.find((m) => path.resolve(m.rootDir) === rootNorm) ??
           element.context.modules[0];
         const children: GradleNode[] = [];
+        if (element.context.stale) {
+          children.push({
+            kind: 'syncWarning',
+            context: element.context,
+          });
+        }
         if (rootModule && rootModule.tasks && rootModule.tasks.length > 0) {
           children.push({
             kind: 'tasksFolder',

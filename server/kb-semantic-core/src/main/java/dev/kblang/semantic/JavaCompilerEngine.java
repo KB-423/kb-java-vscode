@@ -747,28 +747,32 @@ public class JavaCompilerEngine {
             for (CompilationUnitTree u : session.units) {
                 unitMap.put(normalizeUri(u.getSourceFile().toUri()), u);
             }
-            for (Diagnostic<? extends JavaFileObject> diag : session.diagnostics.getDiagnostics()) {
-                if (diag.getSource() == null || diag.getLineNumber() <= 0) {
-                    continue;
-                }
-                URI diagUri = normalizeUri(diag.getSource().toUri());
-                // Only publish diagnostics for the target document itself; implicitly loaded SOURCE_PATH files
-                // may not have Lombok APT executed on their own transitive references and would cause ghost errors.
-                if (!diagUri.equals(normalizedUri)) {
-                    continue;
-                }
-                Range diagRange = computeDiagnosticRange(diag, unitMap.get(diagUri), readCurrentContent(diagUri));
+            // javac DiagnosticSource lazily mutates its internal char[] buffer and is not thread-safe
+            // when multiple threads read diagnostics from the same cached AnalysisSession concurrently.
+            synchronized (session) {
+                for (Diagnostic<? extends JavaFileObject> diag : session.diagnostics.getDiagnostics()) {
+                    if (diag.getSource() == null || diag.getLineNumber() <= 0) {
+                        continue;
+                    }
+                    URI diagUri = normalizeUri(diag.getSource().toUri());
+                    // Only publish diagnostics for the target document itself; implicitly loaded SOURCE_PATH files
+                    // may not have Lombok APT executed on their own transitive references and would cause ghost errors.
+                    if (!diagUri.equals(normalizedUri)) {
+                        continue;
+                    }
+                    Range diagRange = computeDiagnosticRange(diag, unitMap.get(diagUri), readCurrentContent(diagUri));
 
-                org.eclipse.lsp4j.Diagnostic lspDiag = new org.eclipse.lsp4j.Diagnostic(
-                        diagRange,
-                        diag.getMessage(Locale.getDefault()),
-                        mapSeverity(diag.getKind()),
-                        "javac"
-                );
-                result.computeIfAbsent(diagUri, k -> new ArrayList<>()).add(lspDiag);
+                    org.eclipse.lsp4j.Diagnostic lspDiag = new org.eclipse.lsp4j.Diagnostic(
+                            diagRange,
+                            diag.getMessage(Locale.getDefault()),
+                            mapSeverity(diag.getKind()),
+                            "javac"
+                    );
+                    result.computeIfAbsent(diagUri, k -> new ArrayList<>()).add(lspDiag);
+                }
             }
         } catch (Exception e) {
-            System.err.println("[kb-java-server] Diagnostics failed for " + fileUri + ": " + e.getMessage());
+            System.err.println("[kb-java-server] Diagnostics failed for " + fileUri + ": " + e);
         }
         return result;
     }

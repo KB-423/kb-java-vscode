@@ -4,7 +4,12 @@ import * as net from 'net';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import * as rpc from 'vscode-jsonrpc/node';
-import type { KbWorkspaceBusApi, ModuleLanguage } from '@kb-lang/workspace-protocol';
+import type {
+  AnalyzeGroovyScriptParams,
+  AnalyzeGroovyScriptResult,
+  KbWorkspaceBusApi,
+  ModuleLanguage,
+} from '@kb-lang/workspace-protocol';
 import { GradleNode, GradleTreeProvider, WorkspaceContext } from './gradleTreeProvider';
 import { registerGradleScriptIntellisense } from './gradleScriptIntellisense';
 import {
@@ -39,11 +44,28 @@ interface GradleImportParams {
 }
 
 const GRADLE_FILES = ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'];
+const WATCHED_GRADLE_BUILD_FILE_NAMES = new Set([
+  'build.gradle',
+  'build.gradle.kts',
+  'settings.gradle',
+  'settings.gradle.kts',
+  'gradle.properties',
+  'libs.versions.toml',
+]);
+type SyncTriggerMode = 'manual' | 'all' | 'prompt' | 'never';
+
 let serverProcess: cp.ChildProcess | undefined;
 let rpcConnection: rpc.MessageConnection | undefined;
 let activeBuildProcess: cp.ChildProcess | undefined;
 let gradleSyncDepth = 0;
 let workspaceBus: KbWorkspaceBusApi | undefined;
+const lastGoodWorkspaces = new Map<string, WorkspaceContext>();
+const publishedModelFingerprints = new Map<string, string>();
+const pendingSaveReasons = new Map<string, vscode.TextDocumentSaveReason>();
+const recentEditorSaves = new Map<string, number>();
+let syncDebounceTimer: NodeJS.Timeout | undefined;
+let syncPromptVisible = false;
+let staleToastVisible = false;
 const GRADLE_CONFIG_KEYS = [
   'kb.gradle.projectPaths',
   'kb.gradle.javaHome',
@@ -54,6 +76,48 @@ const GRADLE_CONFIG_KEYS = [
   'kb.gradle.serverPath',
   'kb.gradle.socketPort',
 ] as const;
+
+function getSyncTriggerMode(): SyncTriggerMode {
+  const raw = getGradleConfig().get<string>('syncOnBuildFileChange', 'manual');
+  if (raw === 'manual' || raw === 'all' || raw === 'prompt' || raw === 'never') {
+    return raw;
+  }
+  return 'manual';
+}
+
+function getSyncDebounceMs(): number {
+  const raw = getGradleConfig().get<number>('syncDebounceMs', 1500);
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return 1500;
+  }
+  return Math.max(200, Math.min(10000, Math.floor(raw)));
+}
+
+function isTrackedGradleBuildFile(fsPath: string): boolean {
+  return WATCHED_GRADLE_BUILD_FILE_NAMES.has(path.basename(fsPath));
+}
+
+function computePublishedModelFingerprint(wsCtx: WorkspaceContext): string {
+  return JSON.stringify({
+    workspaceId: wsCtx.workspaceId,
+    projectRoot: wsCtx.projectRoot,
+    targetJavaVersion: wsCtx.targetJavaVersion ?? '',
+    scriptClasspath: wsCtx.scriptClasspath ?? [],
+    modules: (wsCtx.modules ?? []).map((m) => ({
+      name: m.name,
+      rootDir: m.rootDir,
+      sourceRoots: m.sourceRoots,
+      testSourceRoots: m.testSourceRoots,
+      generatedSourceRoots: m.generatedSourceRoots ?? [],
+      testGeneratedSourceRoots: m.testGeneratedSourceRoots ?? [],
+      classpath: m.classpath,
+      testClasspath: m.testClasspath ?? [],
+      classesDirs: m.classesDirs ?? [],
+      testClassesDirs: m.testClassesDirs ?? [],
+      languages: m.languages ?? [],
+    })),
+  });
+}
 
 function formatConfigValue(value: unknown): string {
   if (value === undefined || value === null || value === '') {
@@ -542,6 +606,7 @@ async function importAllGradleFolders(
   }
   try {
     for (const dir of gradleDirs) {
+      const normalizedDir = path.resolve(dir);
       try {
         const params: GradleImportParams = {
           rootDir: dir,
@@ -554,22 +619,57 @@ async function importAllGradleFolders(
         };
         output.appendLine(`Importing Gradle project: ${dir}`);
         const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
-        imported.push(wsCtx);
-        workspaceBus.publishWorkspace({
+        const enriched: WorkspaceContext = {
           ...wsCtx,
           buildTool: 'gradle',
           modules: wsCtx.modules.map((module) => ({
             ...module,
             languages: moduleLanguages(module),
           })),
-        });
-        const cacheTag = wsCtx.fromCache ? ' [snapshot cache]' : '';
-        const durationTag = wsCtx.importDurationMs !== undefined ? ` in ${wsCtx.importDurationMs}ms` : '';
-        output.appendLine(
-          `Published Gradle project (${wsCtx.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
-        );
+        };
+        imported.push(enriched);
+        const fingerprint = computePublishedModelFingerprint(enriched);
+        const prevFingerprint = publishedModelFingerprints.get(normalizedDir);
+
+        if (enriched.stale) {
+          if (!lastGoodWorkspaces.has(normalizedDir)) {
+            lastGoodWorkspaces.set(normalizedDir, enriched);
+          }
+          if (prevFingerprint !== fingerprint) {
+            workspaceBus.publishWorkspace(enriched);
+            publishedModelFingerprints.set(normalizedDir, fingerprint);
+          }
+          output.appendLine(
+            `[KB Gradle] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)). Reason: ${enriched.syncError ?? 'unknown error'}`
+          );
+          notifyStaleFallback(context, output, treeProvider, dir, enriched.syncError);
+        } else {
+          lastGoodWorkspaces.set(normalizedDir, enriched);
+          workspaceBus.publishWorkspace(enriched);
+          publishedModelFingerprints.set(normalizedDir, fingerprint);
+          const cacheTag = enriched.fromCache ? ' [snapshot cache]' : '';
+          const durationTag = enriched.importDurationMs !== undefined ? ` in ${enriched.importDurationMs}ms` : '';
+          output.appendLine(
+            `Published Gradle project (${enriched.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
+          );
+        }
       } catch (err) {
-        output.appendLine(`Failed to import ${dir}: ${String(err)}`);
+        const errMsg = String(err);
+        output.appendLine(`Failed to import ${dir}: ${errMsg}`);
+        const prevGood = lastGoodWorkspaces.get(normalizedDir);
+        if (prevGood) {
+          const staleFallback: WorkspaceContext = {
+            ...prevGood,
+            fromCache: true,
+            stale: true,
+            syncError: errMsg,
+          };
+          imported.push(staleFallback);
+          output.appendLine(
+            `[KB Gradle] Preserving in-memory last-known-good configuration for ${dir} (${prevGood.modules.length} module(s)).`
+          );
+          notifyStaleFallback(context, output, treeProvider, dir, errMsg);
+        }
       }
     }
     treeProvider.setWorkspaces(imported);
@@ -580,6 +680,80 @@ async function importAllGradleFolders(
       workspaceBus.sendJvmNotification?.('kb/syncStatus', { syncing: false });
     }
   }
+}
+
+function notifyStaleFallback(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: GradleTreeProvider,
+  dir: string,
+  errorSummary?: string
+): void {
+  if (staleToastVisible) {
+    return;
+  }
+  staleToastVisible = true;
+  const projectName = path.basename(dir);
+  const shortErr = errorSummary ? `: ${errorSummary.split('\n')[0].slice(0, 120)}` : '';
+  void vscode.window
+    .showWarningMessage(
+      `KB Gradle sync failed for ${projectName} (using last good config)${shortErr}`,
+      'Reload',
+      'Show Output'
+    )
+    .then((choice) => {
+      staleToastVisible = false;
+      if (choice === 'Reload') {
+        void importAllGradleFolders(context, output, treeProvider, { forceRefresh: true });
+      } else if (choice === 'Show Output') {
+        output.show(true);
+      }
+    });
+}
+
+function scheduleGradleSyncOrPrompt(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: GradleTreeProvider,
+  reasonLabel: string,
+  action: 'sync' | 'prompt'
+): void {
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+  }
+  const debounceMs = getSyncDebounceMs();
+  syncDebounceTimer = setTimeout(() => {
+    syncDebounceTimer = undefined;
+    if (action === 'sync') {
+      output.appendLine(`[KB Gradle] Triggering debounced sync (${reasonLabel})`);
+      void importAllGradleFolders(context, output, treeProvider);
+      return;
+    }
+    if (syncPromptVisible) {
+      return;
+    }
+    syncPromptVisible = true;
+    void vscode.window
+      .showInformationMessage(
+        `Gradle build configuration changed (${reasonLabel}). Reload Gradle project?`,
+        'Reload Gradle',
+        'Always on Manual Save',
+        'Ignore'
+      )
+      .then(async (choice) => {
+        syncPromptVisible = false;
+        if (choice === 'Reload Gradle') {
+          void importAllGradleFolders(context, output, treeProvider);
+        } else if (choice === 'Always on Manual Save') {
+          await getGradleConfig().update(
+            'syncOnBuildFileChange',
+            'manual',
+            vscode.ConfigurationTarget.Workspace
+          );
+          void importAllGradleFolders(context, output, treeProvider);
+        }
+      });
+  }, debounceMs);
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<KbGradleExtensionApi> {
@@ -597,7 +771,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
   });
 
   registerGradleInlineRunAdapter(context);
-  registerGradleScriptIntellisense(context, () => workspaceBus?.getAllWorkspaces(['gradle']) ?? []);
+  registerGradleScriptIntellisense(context, {
+    getWorkspaces: () => workspaceBus?.getAllWorkspaces(['gradle']) ?? [],
+    analyzeGroovyScript: async (params: AnalyzeGroovyScriptParams): Promise<AnalyzeGroovyScriptResult | undefined> => {
+      try {
+        const conn = await getConnection(context, output);
+        return await conn.sendRequest<AnalyzeGroovyScriptResult>('kb/analyzeGroovyScript', params);
+      } catch {
+        return undefined;
+      }
+    },
+  });
 
   const runnerHelpers: GradleRunnerHelpers = {
     resolveGradleExecutable,
@@ -663,30 +847,79 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
     vscode.commands.registerCommand('kb.gradle.openBuildFile', (node: GradleNode) =>
       openBuildFile(node)
     ),
+    vscode.commands.registerCommand('kb.gradle.showOutput', () => {
+      output.show(true);
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       const changed = logChangedGradleConfiguration(output, e);
       if (changed.length > 0) {
         output.show(true);
         void importAllGradleFolders(context, output, treeProvider);
       }
+    }),
+    vscode.workspace.onWillSaveTextDocument((e) => {
+      if (e.document.uri.scheme === 'file' && isTrackedGradleBuildFile(e.document.uri.fsPath)) {
+        pendingSaveReasons.set(path.resolve(e.document.uri.fsPath), e.reason);
+      }
+    }),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (doc.uri.scheme !== 'file' || !isTrackedGradleBuildFile(doc.uri.fsPath)) {
+        return;
+      }
+      const normPath = path.resolve(doc.uri.fsPath);
+      const reason = pendingSaveReasons.get(normPath) ?? vscode.TextDocumentSaveReason.Manual;
+      pendingSaveReasons.delete(normPath);
+      recentEditorSaves.set(normPath, Date.now());
+
+      const mode = getSyncTriggerMode();
+      const baseName = path.basename(normPath);
+      if (mode === 'never') {
+        return;
+      }
+      if (mode === 'prompt') {
+        scheduleGradleSyncOrPrompt(context, output, treeProvider, baseName, 'prompt');
+        return;
+      }
+      if (mode === 'all') {
+        scheduleGradleSyncOrPrompt(context, output, treeProvider, baseName, 'sync');
+        return;
+      }
+      // mode === 'manual': sync only on explicit manual save (Ctrl+S), ignore auto-save (AfterDelay / FocusOut)
+      if (reason === vscode.TextDocumentSaveReason.Manual) {
+        scheduleGradleSyncOrPrompt(context, output, treeProvider, `${baseName} saved`, 'sync');
+      } else {
+        output.appendLine(
+          `[KB Gradle] Skipped auto-sync for ${baseName} (auto-save; syncOnBuildFileChange=manual)`
+        );
+      }
     })
   );
 
   const watcher = vscode.workspace.createFileSystemWatcher(
-    '**/{build.gradle,build.gradle.kts,settings.gradle,settings.gradle.kts,gradle.properties}'
+    '**/{build.gradle,build.gradle.kts,settings.gradle,settings.gradle.kts,gradle.properties,libs.versions.toml}'
   );
-  watcher.onDidChange((uri) => {
-    output.appendLine(`\n[KB Gradle] Build configuration changed: ${uri.fsPath}`);
-    void importAllGradleFolders(context, output, treeProvider);
-  });
-  watcher.onDidCreate((uri) => {
-    output.appendLine(`\n[KB Gradle] Build configuration created: ${uri.fsPath}`);
-    void importAllGradleFolders(context, output, treeProvider);
-  });
-  watcher.onDidDelete((uri) => {
-    output.appendLine(`\n[KB Gradle] Build configuration deleted: ${uri.fsPath}`);
-    void importAllGradleFolders(context, output, treeProvider);
-  });
+  const handleExternalBuildFileEvent = (uri: vscode.Uri, kind: 'changed' | 'created' | 'deleted'): void => {
+    const normPath = path.resolve(uri.fsPath);
+    const lastEditorSave = recentEditorSaves.get(normPath);
+    if (kind === 'changed' && lastEditorSave !== undefined && Date.now() - lastEditorSave < 1500) {
+      return; // Already handled by onDidSaveTextDocument
+    }
+    output.appendLine(`\n[KB Gradle] Build configuration ${kind} externally: ${uri.fsPath}`);
+    const mode = getSyncTriggerMode();
+    if (mode === 'never') {
+      return;
+    }
+    const label = `${path.basename(normPath)} ${kind}`;
+    if (mode === 'all') {
+      scheduleGradleSyncOrPrompt(context, output, treeProvider, label, 'sync');
+    } else {
+      // Both 'manual' and 'prompt' prompt the user on external changes (e.g. git pull / branch switch)
+      scheduleGradleSyncOrPrompt(context, output, treeProvider, label, 'prompt');
+    }
+  };
+  watcher.onDidChange((uri) => handleExternalBuildFileEvent(uri, 'changed'));
+  watcher.onDidCreate((uri) => handleExternalBuildFileEvent(uri, 'created'));
+  watcher.onDidDelete((uri) => handleExternalBuildFileEvent(uri, 'deleted'));
   context.subscriptions.push(watcher);
 
   await importAllGradleFolders(context, output, treeProvider);
@@ -697,6 +930,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
 }
 
 export async function deactivate(): Promise<void> {
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = undefined;
+  }
+  pendingSaveReasons.clear();
+  recentEditorSaves.clear();
   killProcessTree(activeBuildProcess);
   activeBuildProcess = undefined;
   workspaceBus = undefined;

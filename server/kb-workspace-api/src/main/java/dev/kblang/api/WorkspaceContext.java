@@ -24,6 +24,9 @@ public class WorkspaceContext {
     private List<RepositoryInfo> repositories = new ArrayList<>();
     private boolean fromCache;
     private long importDurationMs;
+    private boolean stale;
+    private String syncError;
+    private long lastSyncedAtEpochMs;
 
     public WorkspaceContext() {
     }
@@ -136,6 +139,30 @@ public class WorkspaceContext {
 
     public void setImportDurationMs(long importDurationMs) {
         this.importDurationMs = importDurationMs;
+    }
+
+    public boolean isStale() {
+        return stale;
+    }
+
+    public void setStale(boolean stale) {
+        this.stale = stale;
+    }
+
+    public String getSyncError() {
+        return syncError;
+    }
+
+    public void setSyncError(String syncError) {
+        this.syncError = syncError;
+    }
+
+    public long getLastSyncedAtEpochMs() {
+        return lastSyncedAtEpochMs;
+    }
+
+    public void setLastSyncedAtEpochMs(long lastSyncedAtEpochMs) {
+        this.lastSyncedAtEpochMs = lastSyncedAtEpochMs;
     }
 
     @Override

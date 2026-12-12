@@ -1,6 +1,8 @@
 package dev.kblang.gradle;
 
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.rpc.AnalyzeGroovyScriptParams;
+import dev.kblang.api.rpc.AnalyzeGroovyScriptResult;
 import dev.kblang.api.rpc.BuildAnalyzerRpc;
 import dev.kblang.api.rpc.HealthResponse;
 import dev.kblang.api.rpc.ImportProjectParams;
@@ -45,5 +47,10 @@ public class GradleServerImpl implements BuildAnalyzerRpc {
         return CompletableFuture.completedFuture(
                 new HealthResponse("ok", "kb-gradle-server", "0.1.0")
         );
+    }
+
+    @Override
+    public CompletableFuture<AnalyzeGroovyScriptResult> analyzeGroovyScript(AnalyzeGroovyScriptParams params) {
+        return CompletableFuture.supplyAsync(() -> GroovyScriptAnalyzer.analyze(params));
     }
 }

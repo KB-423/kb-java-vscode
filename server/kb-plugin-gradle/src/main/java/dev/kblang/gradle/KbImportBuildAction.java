@@ -56,13 +56,14 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         Map<String, String> jvmJsonByPath = new LinkedHashMap<>();
         Map<String, AndroidRaw> androidByPath = new LinkedHashMap<>();
         Set<String> scriptClasspath = new LinkedHashSet<>();
+        List<String> configurationErrors = new ArrayList<>();
 
         for (BasicGradleProject project : build.getProjects()) {
             ProjectRaw projectRaw = new ProjectRaw();
             projectRaw.path = project.getPath();
             projectRaw.name = project.getName();
             projectRaw.projectDir = absolute(project.getProjectDirectory());
-            GradleProject gradleProject = find(controller, project, GradleProject.class);
+            GradleProject gradleProject = find(controller, project, GradleProject.class, configurationErrors);
             if (gradleProject != null) {
                 for (GradleTask task : gradleProject.getTasks()) {
                     TaskRaw taskRaw = new TaskRaw();
@@ -76,7 +77,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             projects.put(project.getPath(), projectRaw);
 
             KbScriptClasspathModel classpathModel = find(
-                    controller, project, KbScriptClasspathModel.class
+                    controller, project, KbScriptClasspathModel.class, null
             );
             if (classpathModel != null && classpathModel.getScriptClasspath() != null) {
                 scriptClasspath.addAll(classpathModel.getScriptClasspath());
@@ -86,7 +87,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
                 androidByPath.put(project.getPath(), android);
                 continue;
             }
-            KbProjectJsonModel jsonModel = find(controller, project, KbProjectJsonModel.class);
+            KbProjectJsonModel jsonModel = find(controller, project, KbProjectJsonModel.class, configurationErrors);
             if (jsonModel != null && jsonModel.getJson() != null) {
                 jvmJsonByPath.put(project.getPath(), jsonModel.getJson());
             }
@@ -94,7 +95,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
 
         // The IDEA model also carries the Java language level for pure Android builds.
         IdeaSnapshot idea = readIdea(controller);
-        return new Result(projects, jvmJsonByPath, androidByPath, idea, scriptClasspath);
+        return new Result(projects, jvmJsonByPath, androidByPath, idea, scriptClasspath, configurationErrors);
     }
 
     private AndroidRaw readAndroid(BuildController controller, BasicGradleProject project) {
@@ -538,6 +539,15 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             BasicGradleProject project,
             Class<T> type
     ) {
+        return find(controller, project, type, null);
+    }
+
+    private static <T> T find(
+            BuildController controller,
+            BasicGradleProject project,
+            Class<T> type,
+            List<String> configurationErrors
+    ) {
         try {
             return controller.findModel(project, type);
         } catch (Exception error) {
@@ -545,8 +555,47 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
                     + project.getPath() + " / " + type.getSimpleName() + ": "
                     + error.getMessage());
             error.printStackTrace(System.err);
+            if (configurationErrors != null) {
+                String summary = extractErrorSummary(error);
+                if (summary != null && !summary.isBlank() && !configurationErrors.contains(summary)) {
+                    configurationErrors.add(summary);
+                }
+            }
             return null;
         }
+    }
+
+    private static String extractErrorSummary(Throwable error) {
+        String best = null;
+        Throwable cur = error;
+        int depth = 0;
+        while (cur != null && depth < 16) {
+            String msg = cur.getMessage();
+            if (msg != null && !msg.isBlank()) {
+                String cleaned = msg.replace('\r', '\n').trim();
+                if (cleaned.contains(".gradle") || cleaned.contains("ScriptCompilation") || cleaned.contains("line ")) {
+                    best = firstLines(cleaned);
+                } else if (best == null || !best.contains(".gradle")) {
+                    best = firstLines(cleaned);
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return best != null ? best : (error != null ? error.getClass().getSimpleName() : "Gradle configuration failed");
+    }
+
+    private static String firstLines(String text) {
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (String line : text.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(t);
+            if (++count >= 2) break;
+        }
+        return sb.toString();
     }
 
     private static String absolute(File file) {
@@ -559,19 +608,22 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         public final Map<String, AndroidRaw> androidByPath;
         public final IdeaSnapshot idea;
         public final Set<String> scriptClasspath;
+        public final List<String> configurationErrors;
 
         Result(
                 Map<String, ProjectRaw> projects,
                 Map<String, String> jvmJsonByPath,
                 Map<String, AndroidRaw> androidByPath,
                 IdeaSnapshot idea,
-                Set<String> scriptClasspath
+                Set<String> scriptClasspath,
+                List<String> configurationErrors
         ) {
             this.projects = projects;
             this.jvmJsonByPath = jvmJsonByPath;
             this.androidByPath = androidByPath;
             this.idea = idea;
             this.scriptClasspath = scriptClasspath;
+            this.configurationErrors = configurationErrors != null ? configurationErrors : new ArrayList<>();
         }
     }
 

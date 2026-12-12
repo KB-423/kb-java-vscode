@@ -166,9 +166,94 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
             projectPath: project.path,
             projectDir: project.projectDir.absolutePath,
             sourceSets: sourceSetsOut,
-            configurations: configurationsOut
+            configurations: configurationsOut,
+            groovyDsl: collectGroovyDslMetadata(project)
         ]
         return new KbJsonModelImpl(JsonOutput.toJson(payload))
+    }
+
+    private static Map collectGroovyDslMetadata(Project project) {
+        def allConfigs = []
+        try {
+            project.configurations.each { Configuration c ->
+                if (c.name && !isIgnoredToolConfiguration(c.name)) {
+                    allConfigs << c.name
+                }
+            }
+            allConfigs = allConfigs.unique().sort()
+        } catch (Exception ignored) {
+        }
+
+        def extensionsOut = []
+        try {
+            def extMap = new LinkedHashMap<String, Class>()
+            try {
+                project.extensions.extensionsSchema.elements.each { el ->
+                    if (el.name && el.publicType?.concreteClass != null) {
+                        extMap[el.name] = el.publicType.concreteClass
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            if (extMap.isEmpty()) {
+                project.extensions.asMap.each { k, v ->
+                    if (k && v != null) {
+                        extMap[k.toString()] = v.class
+                    }
+                }
+            }
+            extMap.each { String extName, Class extClass ->
+                if (extName == 'ext') return
+                def props = new LinkedHashSet<String>()
+                def methods = new LinkedHashSet<String>()
+                try {
+                    extClass.methods.each { m ->
+                        if (m.declaringClass == Object.class) return
+                        String mName = m.name
+                        if (mName.startsWith('$') || mName.startsWith('_')
+                            || mName == 'getMetaClass' || mName == 'setMetaClass'
+                            || mName == 'invokeMethod' || mName == 'getProperty' || mName == 'setProperty') {
+                            return
+                        }
+                        if (mName.startsWith('get') && mName.length() > 3 && m.parameterCount == 0) {
+                            String prop = Character.toLowerCase(mName.charAt(3)).toString() + mName.substring(4)
+                            if (props.size() < 40) props << prop
+                        } else if (mName.startsWith('is') && mName.length() > 2 && m.parameterCount == 0
+                            && (m.returnType == boolean.class || m.returnType == Boolean.class)) {
+                            String prop = Character.toLowerCase(mName.charAt(2)).toString() + mName.substring(3)
+                            if (props.size() < 40) props << prop
+                        } else if (!mName.startsWith('set') && methods.size() < 40) {
+                            methods << mName
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                extensionsOut << [
+                    name: extName,
+                    typeFqn: extClass.name,
+                    properties: props.toList().sort(),
+                    methods: methods.toList().sort()
+                ]
+            }
+        } catch (Exception ignored) {
+        }
+
+        def extraProps = []
+        try {
+            project.extensions.extraProperties.properties.keySet().each { k ->
+                if (k && !k.startsWith('_') && !k.startsWith('org.gradle.')) {
+                    extraProps << k.toString()
+                }
+            }
+            extraProps = extraProps.unique().sort()
+        } catch (Exception ignored) {
+        }
+
+        return [
+            configurations: allConfigs,
+            extensions: extensionsOut,
+            extraProperties: extraProps
+        ]
     }
 
     private static boolean isIgnoredToolConfiguration(String name) {

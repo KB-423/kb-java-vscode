@@ -16,4 +16,9 @@ public interface BuildAnalyzerRpc {
 
     @JsonRequest
     CompletableFuture<HealthResponse> health();
+
+    @JsonRequest
+    default CompletableFuture<AnalyzeGroovyScriptResult> analyzeGroovyScript(AnalyzeGroovyScriptParams params) {
+        return CompletableFuture.completedFuture(new AnalyzeGroovyScriptResult());
+    }
 }

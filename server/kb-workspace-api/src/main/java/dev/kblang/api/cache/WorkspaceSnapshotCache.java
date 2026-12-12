@@ -74,6 +74,39 @@ public final class WorkspaceSnapshotCache {
                 return Optional.empty();
             }
             entry.context.setFromCache(true);
+            entry.context.setStale(false);
+            entry.context.setSyncError(null);
+            entry.context.setLastSyncedAtEpochMs(entry.createdAtEpochMs);
+            return Optional.of(entry.context);
+        } catch (Exception ignored) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Loads the last successfully persisted snapshot for {@code projectRoot} without checking
+     * build-file fingerprints. Used as a last-known-good fallback when a Gradle/Maven sync fails
+     * so the IDE retains full code intelligence instead of wiping out project configuration.
+     */
+    public static Optional<WorkspaceContext> tryLoadLastKnownGood(
+            String buildTool,
+            Path projectRoot
+    ) {
+        try {
+            Path cacheFile = cacheFilePath(buildTool, projectRoot);
+            if (!Files.isRegularFile(cacheFile)) {
+                return Optional.empty();
+            }
+            String json = Files.readString(cacheFile, StandardCharsets.UTF_8);
+            CacheEntry entry = GSON.fromJson(json, CacheEntry.class);
+            if (entry == null || entry.schemaVersion != CACHE_SCHEMA_VERSION || entry.context == null) {
+                return Optional.empty();
+            }
+            if (entry.context.getModules().isEmpty() && entry.context.getScriptClasspath().isEmpty()) {
+                return Optional.empty();
+            }
+            entry.context.setFromCache(true);
+            entry.context.setLastSyncedAtEpochMs(entry.createdAtEpochMs);
             return Optional.of(entry.context);
         } catch (Exception ignored) {
             return Optional.empty();
@@ -86,18 +119,22 @@ public final class WorkspaceSnapshotCache {
             ImportProjectParams params,
             WorkspaceContext context
     ) {
-        if (context == null) {
+        if (context == null || context.isStale()) {
             return;
         }
         try {
             Path cacheFile = cacheFilePath(buildTool, projectRoot);
             Files.createDirectories(cacheFile.getParent());
 
+            long now = System.currentTimeMillis();
             CacheEntry entry = new CacheEntry();
             entry.schemaVersion = CACHE_SCHEMA_VERSION;
             entry.fingerprint = computeFingerprint(buildTool, projectRoot, params);
-            entry.createdAtEpochMs = System.currentTimeMillis();
+            entry.createdAtEpochMs = now;
             context.setFromCache(false);
+            context.setStale(false);
+            context.setSyncError(null);
+            context.setLastSyncedAtEpochMs(now);
             entry.context = context;
 
             Path tmpFile = cacheFile.resolveSibling(cacheFile.getFileName() + ".tmp");

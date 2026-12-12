@@ -110,17 +110,50 @@ public class GradleProjectImporter implements ProjectImporter {
                 KbImportBuildAction.Result result = runBuildAction(
                         connection, normalizedRoot, params
                 );
+                if (result.configurationErrors != null && !result.configurationErrors.isEmpty()) {
+                    throw new RuntimeException(result.configurationErrors.get(0));
+                }
                 mapAuthoritativeResult(context, result, params);
                 context.getScriptClasspath().addAll(result.scriptClasspath);
             } catch (Exception actionError) {
                 System.err.println("[kb-gradle-server] Authoritative BuildAction failed: "
                         + actionError.getMessage());
-                importIdeaFallback(connection, context, params);
+                try {
+                    importIdeaFallback(connection, context, params);
+                } catch (Exception fallbackError) {
+                    System.err.println("[kb-gradle-server] Idea fallback failed: "
+                            + fallbackError.getMessage());
+                    actionError.addSuppressed(fallbackError);
+                    throw actionError;
+                }
             }
             fetchKotlinDslScripts(connection, normalizedRoot, params, context);
+        } catch (Exception importError) {
+            String summary = extractRootCauseSummary(importError);
+            Optional<WorkspaceContext> lastKnownGood = WorkspaceSnapshotCache.tryLoadLastKnownGood(
+                    getBuildTool(), normalizedRoot
+            );
+            if (lastKnownGood.isPresent()) {
+                WorkspaceContext fallback = lastKnownGood.get();
+                fallback.setFromCache(true);
+                fallback.setStale(true);
+                fallback.setSyncError(summary);
+                fallback.setImportDurationMs(System.currentTimeMillis() - startMs);
+                System.err.println("[kb-gradle-server] Sync failed for " + normalizedRoot
+                        + " (" + summary + "); falling back to last-known-good snapshot ("
+                        + fallback.getModules().size() + " module(s))");
+                return fallback;
+            }
+            if (importError instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Gradle import failed: " + summary, importError);
         }
 
         context.getScriptClasspath().addAll(discoverGradleScriptClasspath(normalizedRoot, params));
+        context.setStale(false);
+        context.setSyncError(null);
+        context.setLastSyncedAtEpochMs(System.currentTimeMillis());
         context.setImportDurationMs(System.currentTimeMillis() - startMs);
         WorkspaceSnapshotCache.save(getBuildTool(), normalizedRoot, params, context);
         System.err.println("[kb-gradle-server] Import complete: " + context.getModules().size()
@@ -128,6 +161,51 @@ public class GradleProjectImporter implements ProjectImporter {
                 + ", ktsModels=" + context.getKotlinDslScripts().size()
                 + ", " + context.getImportDurationMs() + "ms");
         return context;
+    }
+
+    static String extractRootCauseSummary(Throwable error) {
+        if (error == null) {
+            return "Unknown Gradle sync error";
+        }
+        String best = null;
+        Throwable cur = error;
+        int depth = 0;
+        while (cur != null && depth < 16) {
+            String msg = cur.getMessage();
+            if (msg != null && !msg.isBlank()) {
+                String cleaned = msg.replace('\r', '\n').trim();
+                if (cleaned.contains(".gradle") || cleaned.contains("ScriptCompilation") || cleaned.contains("line ")) {
+                    best = firstRelevantLines(cleaned);
+                } else if (best == null) {
+                    best = firstRelevantLines(cleaned);
+                } else {
+                    // Prefer deeper non-wrapper cause messages when no script-specific error was found yet
+                    if (!best.contains(".gradle")) {
+                        best = firstRelevantLines(cleaned);
+                    }
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        if (best == null || best.isBlank()) {
+            best = error.getClass().getSimpleName();
+        }
+        return best.length() > 300 ? best.substring(0, 297) + "..." : best;
+    }
+
+    private static String firstRelevantLines(String text) {
+        String[] lines = text.split("\n");
+        StringBuilder sb = new StringBuilder();
+        int added = 0;
+        for (String line : lines) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(t);
+            if (++added >= 2) break;
+        }
+        return sb.toString();
     }
 
     private static boolean isCachedContextUsable(WorkspaceContext context) {
@@ -436,6 +514,9 @@ public class GradleProjectImporter implements ProjectImporter {
             );
         }
         module.getSourceJars().addAll(sourceJars);
+        if (data.groovyDsl != null) {
+            module.setGroovyDsl(data.groovyDsl);
+        }
         if (!sourceRoots.isEmpty() && mainClassesDirs.isEmpty()) {
             module.getDiagnostics().add(diagnostic(
                     DIAGNOSTIC_OUTPUT,
@@ -816,29 +897,25 @@ public class GradleProjectImporter implements ProjectImporter {
             ProjectConnection connection,
             WorkspaceContext context,
             ImportProjectParams params
-    ) {
-        try {
-            ModelBuilder<IdeaProject> builder = connection.model(IdeaProject.class);
-            builder.setStandardOutput(System.err);
-            builder.setStandardError(System.err);
-            if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
-                builder.setJavaHome(Path.of(params.getJavaHome().trim()).toFile());
-            }
-            if (params != null && params.isOffline()) {
-                builder.withArguments("--offline");
-            }
-            IdeaProject project = builder.get();
-            if (project.getJavaLanguageSettings() != null
-                    && project.getJavaLanguageSettings().getTargetBytecodeVersion() != null) {
-                context.setTargetJavaVersion(
-                        project.getJavaLanguageSettings().getTargetBytecodeVersion().toString()
-                );
-            }
-            for (IdeaModule module : project.getModules()) {
-                context.getModules().add(convertIdeaModule(module, Path.of(context.getProjectRoot())));
-            }
-        } catch (Exception error) {
-            System.err.println("[kb-gradle-server] Idea fallback failed: " + error.getMessage());
+    ) throws Exception {
+        ModelBuilder<IdeaProject> builder = connection.model(IdeaProject.class);
+        builder.setStandardOutput(System.err);
+        builder.setStandardError(System.err);
+        if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
+            builder.setJavaHome(Path.of(params.getJavaHome().trim()).toFile());
+        }
+        if (params != null && params.isOffline()) {
+            builder.withArguments("--offline");
+        }
+        IdeaProject project = builder.get();
+        if (project.getJavaLanguageSettings() != null
+                && project.getJavaLanguageSettings().getTargetBytecodeVersion() != null) {
+            context.setTargetJavaVersion(
+                    project.getJavaLanguageSettings().getTargetBytecodeVersion().toString()
+            );
+        }
+        for (IdeaModule module : project.getModules()) {
+            context.getModules().add(convertIdeaModule(module, Path.of(context.getProjectRoot())));
         }
     }
 

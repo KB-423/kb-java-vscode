@@ -2,7 +2,7 @@
 
 > 状态：架构方案已更新 — **已取消“Java/Kotlin LSP 分开下载 + 外部 JAR 动态加载”模式**，收敛为「后端多模块 + 单 JVM 统一发行 + 前端 3 个 VS Code 扩展」  
 > 适用范围：`kb-workspace-api`、`kb-jvm-server`（统一 Java & Kotlin JVM 服务端）、`kb-semantic-core`、`kb-kotlin-core` 及 3 个 VS Code 扩展（`kb-java` [Java/Kotlin 统一 LSP] / `kb-gradle` / `kb-maven`）  
-> 关联文档：[architecture.md](architecture.md) · [module-capabilities.md](module-capabilities.md) · [lsp-capability-spec.md](lsp-capability-spec.md) · [gradle-tooling-model-plan.md](gradle-tooling-model-plan.md)
+> 关联文档：[architecture.md](architecture.md) · [module-capabilities.md](module-capabilities.md) · [lsp-capability-spec.md](lsp-capability-spec.md) · [gradle-tooling-model-plan.md](gradle-tooling-model-plan.md) · [gradle-resilience-and-groovy-dsl-plan.md](gradle-resilience-and-groovy-dsl-plan.md)
 
 ---
 

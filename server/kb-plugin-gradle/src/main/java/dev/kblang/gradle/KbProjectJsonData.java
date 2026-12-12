@@ -1,5 +1,7 @@
 package dev.kblang.gradle;
 
+import dev.kblang.api.GroovyDslMetadata;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -8,6 +10,7 @@ final class KbProjectJsonData {
     String projectDir;
     List<SourceSetData> sourceSets = new ArrayList<>();
     List<ConfigurationData> configurations = new ArrayList<>();
+    GroovyDslMetadata groovyDsl;
 }
 
 final class SourceSetData {

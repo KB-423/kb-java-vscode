@@ -194,6 +194,50 @@ class GradleProjectImporterTest {
     }
 
     @Test
+    void fallsBackToLastKnownGoodSnapshotWhenGradleSyncFails(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("settings.gradle"), "rootProject.name = 'resilient-demo'\n");
+        Files.writeString(tempDir.resolve("build.gradle"), """
+                plugins {
+                    id 'java'
+                }
+                """);
+        Path mainJava = tempDir.resolve("src/main/java/demo/App.java");
+        Files.createDirectories(mainJava.getParent());
+        Files.writeString(mainJava, "package demo; public class App {}");
+
+        GradleProjectImporter importer = new GradleProjectImporter();
+        WorkspaceContext good = importer.importProject(tempDir, testParams(tempDir));
+        assertFalse(good.isStale());
+        assertNull(good.getSyncError());
+        assertFalse(good.getModules().isEmpty());
+        assertTrue(good.getLastSyncedAtEpochMs() > 0);
+        assertNotNull(good.getModules().get(0).getGroovyDsl(), "Expected runtime GroovyDslMetadata on synced module");
+        assertTrue(good.getModules().get(0).getGroovyDsl().getConfigurations().contains("implementation"),
+                "Expected 'implementation' in module GroovyDslMetadata configurations");
+        assertTrue(good.getModules().get(0).getGroovyDsl().getExtensions().stream()
+                        .anyMatch(ext -> "java".equals(ext.getName())),
+                "Expected 'java' extension in module GroovyDslMetadata");
+
+        // Break build.gradle with invalid Groovy syntax and force re-import
+        Thread.sleep(20);
+        Files.writeString(tempDir.resolve("build.gradle"), """
+                plugins {
+                    id 'java'
+                dependencies { invalid syntax (((
+                """);
+        ImportProjectParams retryParams = testParams(tempDir);
+        retryParams.setForceRefresh(true);
+
+        WorkspaceContext fallback = importer.importProject(tempDir, retryParams);
+        assertTrue(fallback.isStale(), "Failed sync must return stale=true last-known-good fallback");
+        assertTrue(fallback.isFromCache());
+        assertNotNull(fallback.getSyncError());
+        assertFalse(fallback.getSyncError().isBlank());
+        assertEquals(good.getModules().size(), fallback.getModules().size(),
+                "Last-known-good fallback must preserve previously synced modules");
+    }
+
+    @Test
     @EnabledIfSystemProperty(named = "kb.gradle.integration.project", matches = ".+")
     void importsFlutterAndroidProjectWithNamedPluginDependencies() throws Exception {
         Path project = Path.of(System.getProperty("kb.gradle.integration.project"))

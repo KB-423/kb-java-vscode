@@ -98,6 +98,11 @@
         "command": "kb.gradle.openBuildFile",
         "title": "Open Build Script",
         "icon": "$(go-to-file)"
+      },
+      {
+        "command": "kb.gradle.showOutput",
+        "title": "Show Gradle Output",
+        "icon": "$(output)"
       }
     ],
     "menus": {
@@ -181,6 +186,25 @@
           "type": "boolean",
           "default": false,
           "description": "Run Gradle import and tasks in offline mode (--offline)."
+        },
+        "kb.gradle.syncOnBuildFileChange": {
+          "type": "string",
+          "enum": ["manual", "all", "prompt", "never"],
+          "enumDescriptions": [
+            "Sync automatically only on manual save (Ctrl+S); ignore editor auto-saves and prompt on external changes.",
+            "Sync automatically on any save (manual or auto-save) and external build file changes.",
+            "Prompt before syncing whenever a Gradle build file changes.",
+            "Never auto-sync or prompt on build file changes; sync only on startup or manual reload."
+          ],
+          "default": "manual",
+          "description": "When to trigger Gradle workspace sync after editing build.gradle(.kts), settings.gradle(.kts), gradle.properties, or libs.versions.toml."
+        },
+        "kb.gradle.syncDebounceMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 200,
+          "maximum": 10000,
+          "description": "Debounce delay in milliseconds before running or prompting a Gradle sync after build file changes."
         },
         "kb.gradle.runUsing": {
           "type": "string",

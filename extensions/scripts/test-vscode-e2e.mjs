@@ -259,6 +259,14 @@ async function verifyExtensionHostWiring() {
           MarkdownString: MockMarkdownString,
           Hover: MockHover,
           StatusBarAlignment: { Left: 1, Right: 2 },
+          TextDocumentSaveReason: { Manual: 1, AfterDelay: 2, FocusOut: 3 },
+          DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+          Diagnostic: class { constructor(r, m, s) { this.range = r; this.message = m; this.severity = s; } },
+          FoldingRange: class { constructor(s, e) { this.start = s; this.end = e; } },
+          Location: class { constructor(u, r) { this.uri = u; this.range = r; } },
+          Position: class { constructor(l, c) { this.line = l; this.character = c; } },
+          Range: class { constructor(sl, sc, el, ec) { this.start = { line: sl, character: sc }; this.end = { line: el, character: ec }; } contains() { return false; } },
+          ThemeColor: class { constructor(id) { this.id = id; } },
           Uri: {
             file: (p) => ({ fsPath: p, path: p, scheme: 'file', toString: () => `file://${p}` }),
             parse: (s) => ({ fsPath: s, path: s, scheme: 'file', toString: () => s }),
@@ -298,6 +306,9 @@ async function verifyExtensionHostWiring() {
               return { dispose() {} };
             },
             registerDocumentSymbolProvider: () => ({ dispose() {} }),
+            registerDefinitionProvider: () => ({ dispose() {} }),
+            registerFoldingRangeProvider: () => ({ dispose() {} }),
+            createDiagnosticCollection: () => ({ set() {}, delete() {}, clear() {}, dispose() {} }),
           },
           workspace: {
             workspaceFolders: [
@@ -324,6 +335,10 @@ async function verifyExtensionHostWiring() {
               return { dispose() {} };
             },
             onDidOpenTextDocument: () => ({ dispose() {} }),
+            onDidChangeTextDocument: () => ({ dispose() {} }),
+            onWillSaveTextDocument: () => ({ dispose() {} }),
+            onDidSaveTextDocument: () => ({ dispose() {} }),
+            onDidCloseTextDocument: () => ({ dispose() {} }),
             onDidChangeConfiguration: () => ({ dispose() {} }),
           },
           window: {
@@ -400,6 +415,7 @@ async function verifyExtensionHostWiring() {
     const groovyText = fs.readFileSync(groovyFile, 'utf8');
     const groovyLines = groovyText.split('\n');
     const mockGroovyDoc = {
+      uri: { fsPath: groovyFile, path: groovyFile, scheme: 'file', toString: () => `file://${groovyFile}` },
       fileName: groovyFile,
       languageId: 'gradle-groovy',
       lineCount: groovyLines.length,
