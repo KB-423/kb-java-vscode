@@ -248,7 +248,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<SignatureHelp> signatureHelp(SignatureHelpParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return new SignatureHelp(List.of(), 0, 0);
@@ -261,7 +261,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>> documentSymbol(
             DocumentSymbolParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
                 return List.of();
@@ -303,7 +303,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<InlayHint>> inlayHint(InlayHintParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return KotlinInlayHintProvider.provide(engine, URI.create(rawUri), params.getRange());
@@ -312,12 +312,12 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<Either<Command, CodeAction>>> codeAction(CodeActionParams params) {
-        return CompletableFuture.supplyAsync(() -> KotlinCodeActionProvider.provide(engine, params));
+        return runCancelable(() -> KotlinCodeActionProvider.provide(engine, params));
     }
 
     @Override
     public CompletableFuture<List<? extends DocumentHighlight>> documentHighlight(DocumentHighlightParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return KotlinIdeaFeatures.documentHighlight(engine, URI.create(rawUri), params.getPosition());
@@ -326,7 +326,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<SelectionRange>> selectionRange(SelectionRangeParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return KotlinIdeaFeatures.selectionRange(engine, URI.create(rawUri), params.getPositions());
@@ -335,7 +335,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<FoldingRange>> foldingRange(FoldingRangeRequestParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return KotlinIdeaFeatures.foldingRange(engine, URI.create(rawUri));
@@ -397,7 +397,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends CodeLens>> codeLens(CodeLensParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) return List.of();
             return KotlinIdeaFeatures.codeLens(engine, URI.create(rawUri));

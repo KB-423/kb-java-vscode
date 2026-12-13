@@ -181,6 +181,15 @@ public class KotlinCompilerEngine {
     private final KotlinJarSourceResolver jarSourceResolver = new KotlinJarSourceResolver();
     private final KotlinJavaStubGenerator javaStubGenerator = new KotlinJavaStubGenerator();
     private final GradleKtsScriptManager gradleKtsScriptManager = new GradleKtsScriptManager();
+    private final Map<URI, CachedSemanticTokens> semanticTokensCache = new ConcurrentHashMap<>();
+    private final Map<String, CachedInlayHints> inlayHintsCache = new ConcurrentHashMap<>();
+
+    private record CachedSemanticTokens(long revision, SemanticTokens tokens) {
+    }
+
+    private record CachedInlayHints(long revision, List<K2InlayHint> hints) {
+    }
+
     private final AtomicLong stateRevision = new AtomicLong(1);
     private volatile boolean syncInProgress = false;
     private final Object k2FacadeLock = new Object();
@@ -996,6 +1005,11 @@ public class KotlinCompilerEngine {
 
     public SemanticTokens semanticTokensFull(URI fileUri) {
         URI normalized = normalizeUri(fileUri);
+        long rev = stateRevision.get();
+        CachedSemanticTokens cached = semanticTokensCache.get(normalized);
+        if (cached != null && cached.revision() == rev) {
+            return cached.tokens();
+        }
         String text = readCurrentContent(normalized);
         if (text == null) {
             return new SemanticTokens(List.of());
@@ -1039,7 +1053,11 @@ public class KotlinCompilerEngine {
             prevLine = t.line;
             prevCol = t.col;
         }
-        return new SemanticTokens(data);
+        SemanticTokens result = new SemanticTokens(data);
+        if (stateRevision.get() == rev && !data.isEmpty()) {
+            semanticTokensCache.put(normalized, new CachedSemanticTokens(rev, result));
+        }
+        return result;
     }
 
     public List<TextEdit> format(URI fileUri, FormattingOptions options) {
@@ -1346,9 +1364,22 @@ public class KotlinCompilerEngine {
     }
 
     Optional<List<K2InlayHint>> collectK2InlayHints(URI normalizedUri) {
+        return collectK2InlayHints(normalizedUri, null);
+    }
+
+    Optional<List<K2InlayHint>> collectK2InlayHints(URI normalizedUri, Range requestedRange) {
         if (normalizedUri == null) {
             return Optional.empty();
         }
+        long rev = stateRevision.get();
+        int startLine = requestedRange != null ? Math.max(0, requestedRange.getStart().getLine()) : 0;
+        int endLine = requestedRange != null ? Math.max(startLine, requestedRange.getEnd().getLine()) : Integer.MAX_VALUE;
+        String cacheKey = normalizedUri + "|" + startLine + ":" + endLine;
+        CachedInlayHints cached = inlayHintsCache.get(cacheKey);
+        if (cached != null && cached.revision() == rev) {
+            return Optional.of(cached.hints());
+        }
+
         K2AnalysisFacade k2 = getOrCreateK2Facade(normalizedUri);
         if (k2 == null) {
             return Optional.empty();
@@ -1357,9 +1388,25 @@ public class KotlinCompilerEngine {
         if (text == null) {
             return Optional.empty();
         }
+        int startOffset = requestedRange != null ? positionToOffset(text, new Position(startLine, 0)) : 0;
+        int endOffset = requestedRange != null
+                ? positionToOffset(text, new Position(endLine + 1, 0))
+                : text.length();
         try {
             Path filePath = Path.of(normalizedUri).toAbsolutePath().normalize();
-            return Optional.of(k2.collectInlayHints(filePath, unsavedContentIfOpen(normalizedUri, text)));
+            List<K2InlayHint> hints = k2.collectInlayHints(
+                    filePath,
+                    unsavedContentIfOpen(normalizedUri, text),
+                    startOffset,
+                    Math.max(startOffset, endOffset)
+            );
+            if (stateRevision.get() == rev) {
+                if (inlayHintsCache.size() > 128) {
+                    inlayHintsCache.clear();
+                }
+                inlayHintsCache.put(cacheKey, new CachedInlayHints(rev, hints));
+            }
+            return Optional.of(hints);
         } catch (Exception e) {
             System.err.println("[kb-kotlin-server] K2 inlayHints failed: " + e.getMessage());
             return Optional.empty();

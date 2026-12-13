@@ -102,6 +102,9 @@ class K2AnalysisFacade private constructor(
     private var closed = false
     private var activeCopyPath: Path? = null
     private var activeCopyFile: KtFile? = null
+    private var cachedCopyPath: Path? = null
+    private var cachedCopyContent: String? = null
+    private var cachedCopyFile: KtFile? = null
 
     companion object {
         private val psiLock = Any()
@@ -969,10 +972,24 @@ class K2AnalysisFacade private constructor(
      */
     @OptIn(KaExperimentalApi::class)
     fun collectInlayHints(filePath: Path, unsavedContent: String?): List<K2InlayHint> {
+        return collectInlayHints(filePath, unsavedContent, 0, Int.MAX_VALUE)
+    }
+
+    @OptIn(KaExperimentalApi::class)
+    fun collectInlayHints(
+        filePath: Path,
+        unsavedContent: String?,
+        startOffset: Int,
+        endOffset: Int
+    ): List<K2InlayHint> {
         return withAnalyzedFile(filePath, unsavedContent, emptyList()) { ktFile ->
             val hints = mutableListOf<K2InlayHint>()
             ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
                 override fun visitElement(element: PsiElement) {
+                    val tr = element.textRange
+                    if (tr != null && (tr.endOffset < startOffset || tr.startOffset > endOffset)) {
+                        return
+                    }
                     if (element is KtCallExpression) {
                         val callee = element.calleeExpression as? KtReferenceExpression
                         val fn = callee?.references
@@ -1727,11 +1744,22 @@ class K2AnalysisFacade private constructor(
             if (closed) return defaultValue
             val normPath = filePath.toAbsolutePath().normalize()
             val original = findKtFile(normPath) ?: return defaultValue
-            if (unsavedContent == null) {
+            // Fast path: when unmodified (same text as indexed file on disk), analyze `original`
+            // directly so K2 reuses its persistent FIR & symbol caches across all LSP requests.
+            if (unsavedContent == null || unsavedContent == original.text) {
                 return analyze(original) { action(original) }
             }
-            val factory = KtPsiFactory.contextual(original)
-            val copy = factory.createFile(original.name, unsavedContent)
+            // Reuse the dangling copy for repeated requests against the same unsaved buffer so
+            // K2 doesn't re-parse and discard FIR caches on every scroll/hover/semanticTokens call.
+            val copy = if (cachedCopyPath == normPath && cachedCopyContent == unsavedContent && cachedCopyFile != null) {
+                cachedCopyFile!!
+            } else {
+                val created = KtPsiFactory.contextual(original).createFile(original.name, unsavedContent)
+                cachedCopyPath = normPath
+                cachedCopyContent = unsavedContent
+                cachedCopyFile = created
+                created
+            }
             activeCopyPath = normPath
             activeCopyFile = copy
             try {
@@ -1757,6 +1785,9 @@ class K2AnalysisFacade private constructor(
         synchronized(sessionLock) {
             if (!closed) {
                 closed = true
+                cachedCopyPath = null
+                cachedCopyContent = null
+                cachedCopyFile = null
                 Disposer.dispose(disposable)
             }
         }

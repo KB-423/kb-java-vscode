@@ -24,7 +24,7 @@ public final class KotlinInlayHintProvider {
 
     public static List<InlayHint> provide(KotlinCompilerEngine engine, URI fileUri, Range requestedRange) {
         URI normalized = Path.of(fileUri).toAbsolutePath().normalize().toUri();
-        Optional<List<K2InlayHint>> k2HintsOpt = engine.collectK2InlayHints(normalized);
+        Optional<List<K2InlayHint>> k2HintsOpt = engine.collectK2InlayHints(normalized, requestedRange);
         if (k2HintsOpt.isEmpty()) {
             return List.of();
         }

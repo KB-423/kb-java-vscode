@@ -159,6 +159,7 @@ async function prepareGradleMainLaunch(
 async function delegateMainLaunchToGradle(
   req: GradleMainLaunchRequest
 ): Promise<boolean> {
+  await vscode.workspace.saveAll(false);
   const plan = await prepareGradleMainLaunch(req);
   if (!plan) {
     return false;
@@ -174,7 +175,9 @@ async function delegateMainLaunchToGradle(
       projectName: req.projectName,
       cwd: req.cwd || plan.cwd,
       console: req.console || plan.consoleMode,
+      __gradleLaunchRequest: req,
       __gradleLaunchPlan: plan,
+      __preparedAt: Date.now(),
     },
     { noDebug: Boolean(req.noDebug) }
   );
@@ -597,6 +600,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       if (config.request !== 'launch') {
         return config;
       }
+      if (config.__gradleLaunchRequest) {
+        const preparedAt = Number(config.__preparedAt ?? 0);
+        const existingPlan = config.__gradleLaunchPlan as GradleMainLaunchPlan | undefined;
+        const planStillFresh =
+          Boolean(existingPlan) &&
+          Boolean(existingPlan?.initScriptPath && fs.existsSync(existingPlan.initScriptPath)) &&
+          Date.now() - preparedAt < 2500;
+        if (!planStillFresh) {
+          await vscode.workspace.saveAll(false);
+          const freshPlan = await prepareGradleMainLaunch(
+            config.__gradleLaunchRequest as GradleMainLaunchRequest
+          );
+          if (!freshPlan) {
+            return undefined;
+          }
+          config.__gradleLaunchPlan = freshPlan;
+          config.__preparedAt = Date.now();
+          config.console = freshPlan.consoleMode;
+          config.noDebug = freshPlan.noDebug;
+        }
+        return config;
+      }
       if (config.__gradleLaunchPlan) {
         return config;
       }
@@ -622,7 +647,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           typeof config.console === 'string' && config.console
             ? config.console
             : vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
-        const plan = await prepareGradleMainLaunch({
+        await vscode.workspace.saveAll(false);
+        const gradleReq: GradleMainLaunchRequest = {
           projectRoot: ws!.projectRoot,
           moduleRootDir: mod?.rootDir ?? ws!.projectRoot,
           projectName: config.projectName || mod?.name,
@@ -635,11 +661,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           console: consoleMode,
           noDebug: Boolean(config.noDebug),
           name: config.name,
-        });
+        };
+        const plan = await prepareGradleMainLaunch(gradleReq);
         if (!plan) {
           return undefined;
         }
+        config.__gradleLaunchRequest = gradleReq;
         config.__gradleLaunchPlan = plan;
+        config.__preparedAt = Date.now();
         config.console = plan.consoleMode;
         config.noDebug = plan.noDebug;
         return config;
@@ -659,6 +688,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         if (!ok) {
           return undefined;
         }
+        config.__compiledAt = Date.now();
       }
 
       if (ws) {
@@ -726,14 +756,68 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         void vscode.window.showErrorMessage('KB Java Language Server is not ready yet.');
         return undefined;
       }
-      const gradlePlan = session.configuration.__gradleLaunchPlan as
+      const gradleReq = session.configuration.__gradleLaunchRequest as
+        | GradleMainLaunchRequest
+        | undefined;
+      let gradlePlan = session.configuration.__gradleLaunchPlan as
         | GradleMainLaunchPlan
         | undefined;
+      if (gradleReq) {
+        const preparedAt = Number(session.configuration.__preparedAt ?? 0);
+        const planStillFresh =
+          Boolean(gradlePlan) &&
+          Boolean(gradlePlan?.initScriptPath && fs.existsSync(gradlePlan.initScriptPath)) &&
+          Date.now() - preparedAt < 2500;
+        if (!planStillFresh) {
+          // Restart (Ctrl+Shift+F5) can invoke createDebugAdapterDescriptor directly without
+          // re-running resolveDebugConfigurationWithSubstitutedVariables: save & regenerate plan.
+          await vscode.workspace.saveAll(false);
+          gradlePlan = await prepareGradleMainLaunch(gradleReq);
+          if (!gradlePlan) {
+            return undefined;
+          }
+          session.configuration.__gradleLaunchPlan = gradlePlan;
+          session.configuration.__preparedAt = Date.now();
+        }
+      }
       if (gradlePlan) {
         return new vscode.DebugAdapterInlineImplementation(
           new GradleLaunchSessionAdapter(session, gradlePlan, outputChannel)
         );
       }
+
+      // On Restart (Ctrl+Shift+F5) of a programmatic launch (e.g. CodeLens Run/Debug), VS Code may
+      // call createDebugAdapterDescriptor directly without re-running resolveDebugConfiguration.
+      // Recompile modified files so Restart always loads the latest edits.
+      if (session.configuration.request === 'launch') {
+        const compiledAt = Number(session.configuration.__compiledAt ?? 0);
+        if (Date.now() - compiledAt > 2500) {
+          const activeFsPath =
+            typeof session.configuration.__fileUri === 'string'
+              ? vscode.Uri.parse(session.configuration.__fileUri).fsPath
+              : vscode.window.activeTextEditor?.document.uri.fsPath;
+          const { ws, mod } = findWorkspaceAndModule(
+            activeFsPath,
+            session.configuration.projectName,
+            session.configuration.mainClass
+          );
+          const globalBuild = vscode.workspace
+            .getConfiguration('kb.java')
+            .get<boolean>('run.buildBeforeLaunch', true);
+          const shouldBuild =
+            session.configuration.buildBeforeLaunch !== undefined
+              ? Boolean(session.configuration.buildBeforeLaunch)
+              : globalBuild;
+          if (ws && shouldBuild) {
+            const ok = await compileModuleBeforeLaunch(ws, mod, outputChannel);
+            if (!ok) {
+              return undefined;
+            }
+            session.configuration.__compiledAt = Date.now();
+          }
+        }
+      }
+
       const port = await sendJavaServerRequest<number>('kb/startDebugSession');
       if (typeof port !== 'number') {
         void vscode.window.showErrorMessage('KB Java: failed to start debug adapter.');
