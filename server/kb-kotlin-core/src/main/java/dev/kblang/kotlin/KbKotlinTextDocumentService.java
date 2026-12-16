@@ -154,6 +154,30 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
             prev.cancel(false);
         }
         engine.closeDocument(uri);
+        LanguageClient c = this.client;
+        if (c != null) {
+            c.publishDiagnostics(new PublishDiagnosticsParams(rawUri, List.of()));
+        }
+    }
+
+    public void handleFileDeleted(String rawUri) {
+        if (rawUri == null || !rawUri.startsWith("file:")) {
+            return;
+        }
+        try {
+            URI uri = URI.create(rawUri);
+            openUris.remove(uri);
+            ScheduledFuture<?> prev = pendingDiagnostics.remove(uri);
+            if (prev != null) {
+                prev.cancel(false);
+            }
+            engine.closeDocument(uri);
+            LanguageClient c = this.client;
+            if (c != null) {
+                c.publishDiagnostics(new PublishDiagnosticsParams(rawUri, List.of()));
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
     }
 
     @Override
@@ -240,6 +264,9 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!rawUri.startsWith("file:")) {
+                return Either.forLeft(List.of());
+            }
+            if (params.getContext() != null && "(".equals(params.getContext().getTriggerCharacter())) {
                 return Either.forLeft(List.of());
             }
             return Either.forLeft(engine.complete(URI.create(rawUri), params.getPosition()));
@@ -457,10 +484,13 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     private void publishDiagnosticsSync(URI uri) {
         LanguageClient c = this.client;
-        if (c == null) {
+        if (c == null || !openUris.contains(uri)) {
             return;
         }
         List<Diagnostic> diags = engine.diagnose(uri);
+        if (!openUris.contains(uri)) {
+            return;
+        }
         c.publishDiagnostics(new PublishDiagnosticsParams(uri.toString(), diags));
     }
 }

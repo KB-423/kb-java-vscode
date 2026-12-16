@@ -561,6 +561,28 @@ async function linkGradleProject(
   await importAllGradleFolders(context, output, treeProvider, { forceRefresh: true });
 }
 
+function createFailedWorkspaceFallback(dir: string, errMsg: string): WorkspaceContext {
+  const normalizedDir = path.resolve(dir);
+  const prevGood = lastGoodWorkspaces.get(normalizedDir);
+  if (prevGood) {
+    return {
+      ...prevGood,
+      fromCache: true,
+      stale: true,
+      syncError: errMsg,
+    };
+  }
+  return {
+    workspaceId: normalizedDir,
+    projectRoot: normalizedDir,
+    buildTool: 'gradle',
+    modules: [],
+    fromCache: false,
+    stale: true,
+    syncError: errMsg,
+  };
+}
+
 async function importAllGradleFolders(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
@@ -580,24 +602,45 @@ async function importAllGradleFolders(
     void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', false);
     return;
   }
+  // Sidebar visibility is governed strictly by Gradle project detection, never by sync success.
+  void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', true);
   output.appendLine(`[KB Gradle] Projects: ${gradleDirs.join(', ')}`);
+
+  const cfg = getGradleConfig();
+  const configuredOffline = cfg.get<boolean>('offline', false);
+  const offline = options.syncOnline ? false : configuredOffline;
+  treeProvider.setOfflineMode(offline);
 
   workspaceBus ??= await getWorkspaceBus();
   if (!workspaceBus) {
-    output.appendLine('kb-lang.kb-java extension not found; cannot publish WorkspaceContext.');
+    const errMsg = 'kb-lang.kb-java extension not found; cannot publish WorkspaceContext.';
+    output.appendLine(errMsg);
+    treeProvider.setWorkspaces(gradleDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
     return;
   }
-  const conn = await getConnection(context, output);
 
-  const cfg = getGradleConfig();
+  let conn: rpc.MessageConnection;
+  try {
+    conn = await getConnection(context, output);
+  } catch (err) {
+    const errMsg = String(err);
+    output.appendLine(`[KB Gradle] Failed to connect to kb-gradle-server: ${errMsg}`);
+    treeProvider.setWorkspaces(gradleDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
+    notifyStaleFallback(
+      context,
+      output,
+      treeProvider,
+      gradleDirs[0],
+      errMsg,
+      lastGoodWorkspaces.has(path.resolve(gradleDirs[0]))
+    );
+    return;
+  }
+
   const javaHome = cfg.get<string>('javaHome', '').trim();
   const gradleHome = cfg.get<string>('gradleHome', '').trim();
   const gradleUserHome = cfg.get<string>('gradleUserHome', '').trim();
   const vmOptions = cfg.get<string>('vmOptions', '').trim();
-  const configuredOffline = cfg.get<boolean>('offline', false);
-  const offline = options.syncOnline ? false : configuredOffline;
-
-  treeProvider.setOfflineMode(offline);
 
   const imported: WorkspaceContext[] = [];
   gradleSyncDepth++;
@@ -656,24 +699,19 @@ async function importAllGradleFolders(
       } catch (err) {
         const errMsg = String(err);
         output.appendLine(`Failed to import ${dir}: ${errMsg}`);
-        const prevGood = lastGoodWorkspaces.get(normalizedDir);
-        if (prevGood) {
-          const staleFallback: WorkspaceContext = {
-            ...prevGood,
-            fromCache: true,
-            stale: true,
-            syncError: errMsg,
-          };
-          imported.push(staleFallback);
+        const fallback = createFailedWorkspaceFallback(dir, errMsg);
+        imported.push(fallback);
+        const hasLastGood = fallback.modules.length > 0;
+        if (hasLastGood) {
           output.appendLine(
-            `[KB Gradle] Preserving in-memory last-known-good configuration for ${dir} (${prevGood.modules.length} module(s)).`
+            `[KB Gradle] Preserving in-memory last-known-good configuration for ${dir} (${fallback.modules.length} module(s)).`
           );
-          notifyStaleFallback(context, output, treeProvider, dir, errMsg);
         }
+        notifyStaleFallback(context, output, treeProvider, dir, errMsg, hasLastGood);
       }
     }
     treeProvider.setWorkspaces(imported);
-    void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', imported.length > 0);
+    void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', true);
   } finally {
     gradleSyncDepth = Math.max(0, gradleSyncDepth - 1);
     if (gradleSyncDepth === 0) {
@@ -687,7 +725,8 @@ function notifyStaleFallback(
   output: vscode.OutputChannel,
   treeProvider: GradleTreeProvider,
   dir: string,
-  errorSummary?: string
+  errorSummary?: string,
+  hasLastGood = true
 ): void {
   if (staleToastVisible) {
     return;
@@ -695,9 +734,10 @@ function notifyStaleFallback(
   staleToastVisible = true;
   const projectName = path.basename(dir);
   const shortErr = errorSummary ? `: ${errorSummary.split('\n')[0].slice(0, 120)}` : '';
+  const suffix = hasLastGood ? ' (using last good config)' : '';
   void vscode.window
     .showWarningMessage(
-      `KB Gradle sync failed for ${projectName} (using last good config)${shortErr}`,
+      `KB Gradle sync failed for ${projectName}${suffix}${shortErr}`,
       'Reload',
       'Show Output'
     )

@@ -81,6 +81,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     private final JavaCompilerEngine compilerEngine;
     private final Set<URI> openUris = ConcurrentHashMap.newKeySet();
+    private final Map<URI, String> openRawUris = new ConcurrentHashMap<>();
     private final Map<URI, ScheduledFuture<?>> pendingDiagnostics = new ConcurrentHashMap<>();
     private final ScheduledExecutorService diagScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "kb-java-diag-debounce");
@@ -149,9 +150,11 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             return;
         }
         URI uri = URI.create(rawUri);
-        openUris.add(uri);
+        URI normalized = normalizeFileUri(uri);
+        openUris.add(normalized);
+        openRawUris.put(normalized, rawUri);
         compilerEngine.openDocument(uri, params.getTextDocument().getText());
-        publishDiagnosticsNow(uri);
+        publishDiagnosticsNow(normalized);
     }
 
     @Override
@@ -161,8 +164,11 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             return;
         }
         URI uri = URI.create(rawUri);
+        URI normalized = normalizeFileUri(uri);
+        openUris.add(normalized);
+        openRawUris.put(normalized, rawUri);
         compilerEngine.applyIncrementalChanges(uri, params.getContentChanges());
-        scheduleDiagnostics(uri);
+        scheduleDiagnostics(normalized);
     }
 
     @Override
@@ -176,12 +182,15 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             return;
         }
         URI uri = URI.create(rawUri);
-        openUris.remove(uri);
-        ScheduledFuture<?> prev = pendingDiagnostics.remove(uri);
+        URI normalized = normalizeFileUri(uri);
+        openUris.remove(normalized);
+        String prevRaw = openRawUris.remove(normalized);
+        ScheduledFuture<?> prev = pendingDiagnostics.remove(normalized);
         if (prev != null) {
             prev.cancel(false);
         }
         compilerEngine.closeDocument(uri);
+        clearDiagnosticsForUri(prevRaw != null ? prevRaw : rawUri, normalized);
     }
 
     @Override
@@ -190,7 +199,14 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         if (!rawUri.startsWith("file:")) {
             return;
         }
-        publishDiagnosticsNow(URI.create(rawUri));
+        URI normalized = normalizeFileUri(URI.create(rawUri));
+        compilerEngine.invalidateSessionCache();
+        publishDiagnosticsNow(normalized);
+        for (URI other : openUris) {
+            if (!other.equals(normalized)) {
+                publishDiagnosticsNow(other);
+            }
+        }
     }
 
     @Override
@@ -287,7 +303,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             }
             // Marking the list incomplete makes VS Code ask again after each identifier character. The
             // server can therefore rank fuzzy members and return exact replacement ranges.
-            List<CompletionItem> items = compilerEngine.complete(URI.create(rawUri), params.getPosition());
+            boolean openParenTrigger = params.getContext() != null
+                    && "(".equals(params.getContext().getTriggerCharacter());
+            List<CompletionItem> items = compilerEngine.complete(
+                    URI.create(rawUri), params.getPosition(), openParenTrigger);
             return Either.forRight(new CompletionList(true, items));
         });
     }
@@ -453,8 +472,51 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             return;
         }
         for (URI uri : openUris) {
-            c.publishDiagnostics(new PublishDiagnosticsParams(uri.toString(), List.of()));
+            clearDiagnosticsForUri(openRawUris.get(uri), uri);
         }
+    }
+
+    public void handleFileDeleted(String rawUri) {
+        if (rawUri == null || !rawUri.startsWith("file:")) {
+            return;
+        }
+        try {
+            URI uri = URI.create(rawUri);
+            URI normalized = normalizeFileUri(uri);
+            openUris.remove(normalized);
+            String prevRaw = openRawUris.remove(normalized);
+            ScheduledFuture<?> prev = pendingDiagnostics.remove(normalized);
+            if (prev != null) {
+                prev.cancel(false);
+            }
+            compilerEngine.closeDocument(uri);
+            clearDiagnosticsForUri(prevRaw != null ? prevRaw : rawUri, normalized);
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    private void clearDiagnosticsForUri(String rawUri, URI normalizedUri) {
+        LanguageClient c = this.client;
+        if (c == null) {
+            return;
+        }
+        String normStr = normalizedUri != null ? normalizedUri.toString() : null;
+        if (rawUri != null && !rawUri.isBlank()) {
+            c.publishDiagnostics(new PublishDiagnosticsParams(rawUri, List.of()));
+        }
+        if (normStr != null && !normStr.equals(rawUri)) {
+            c.publishDiagnostics(new PublishDiagnosticsParams(normStr, List.of()));
+        }
+    }
+
+    private static URI normalizeFileUri(URI uri) {
+        try {
+            if ("file".equalsIgnoreCase(uri.getScheme())) {
+                return java.nio.file.Path.of(uri).toAbsolutePath().normalize().toUri();
+            }
+        } catch (Exception ignored) {
+        }
+        return uri;
     }
 
     public void recheckOpenDocuments() {
@@ -494,12 +556,16 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     private void publishDiagnosticsSync(URI uri) {
         LanguageClient c = this.client;
-        if (c == null) {
+        if (c == null || !openUris.contains(uri)) {
             return;
         }
         Map<URI, List<Diagnostic>> diagMap = compilerEngine.diagnose(uri);
+        if (!openUris.contains(uri)) {
+            return;
+        }
         for (Map.Entry<URI, List<Diagnostic>> entry : diagMap.entrySet()) {
-            c.publishDiagnostics(new PublishDiagnosticsParams(entry.getKey().toString(), entry.getValue()));
+            String targetUri = openRawUris.getOrDefault(entry.getKey(), entry.getKey().toString());
+            c.publishDiagnostics(new PublishDiagnosticsParams(targetUri, entry.getValue()));
         }
     }
 }

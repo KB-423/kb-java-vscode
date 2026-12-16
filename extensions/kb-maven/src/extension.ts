@@ -7,6 +7,7 @@ import * as vscode from 'vscode';
 import * as rpc from 'vscode-jsonrpc/node';
 import type { KbWorkspaceBusApi } from '@kb-lang/workspace-protocol';
 import { MavenNode, MavenTreeProvider, WorkspaceContext } from './mavenTreeProvider';
+import { registerPomIntellisense } from './pomIntellisense';
 import {
   BackendLaunchSpec,
   formatBackendLaunch,
@@ -31,6 +32,8 @@ let rpcConnection: rpc.MessageConnection | undefined;
 let activeBuildProcess: cp.ChildProcess | undefined;
 let mavenDiagnostics: vscode.DiagnosticCollection | undefined;
 let lastMavenCommandOutput = '';
+const lastGoodWorkspaces = new Map<string, WorkspaceContext>();
+let staleToastVisible = false;
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
 // Matches maven-compiler-plugin lines such as:
@@ -1205,6 +1208,59 @@ async function unignoreMavenProject(
   await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
 }
 
+function createFailedWorkspaceFallback(dir: string, errMsg: string): WorkspaceContext {
+  const normalizedDir = path.resolve(dir);
+  const prevGood = lastGoodWorkspaces.get(normalizedDir);
+  if (prevGood) {
+    return {
+      ...prevGood,
+      fromCache: true,
+      stale: true,
+      syncError: errMsg,
+    };
+  }
+  return {
+    workspaceId: normalizedDir,
+    projectRoot: normalizedDir,
+    buildTool: 'maven',
+    modules: [],
+    fromCache: false,
+    stale: true,
+    syncError: errMsg,
+  };
+}
+
+function notifyImportFailure(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: MavenTreeProvider,
+  dir: string,
+  hasLastGood: boolean,
+  errorSummary?: string
+): void {
+  if (staleToastVisible) {
+    return;
+  }
+  staleToastVisible = true;
+  const projectName = path.basename(dir);
+  const shortErr = errorSummary ? `: ${errorSummary.split('\n')[0].slice(0, 120)}` : '';
+  const suffix = hasLastGood ? ' (using last good config)' : '';
+  void vscode.window
+    .showWarningMessage(
+      `KB Maven import failed for ${projectName}${suffix}${shortErr}`,
+      'Reload',
+      'Show Output'
+    )
+    .then((choice) => {
+      staleToastVisible = false;
+      if (choice === 'Reload') {
+        void importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+      } else if (choice === 'Show Output') {
+        output.show(true);
+      }
+    });
+}
+
 async function importAllMavenFolders(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
@@ -1226,21 +1282,45 @@ async function importAllMavenFolders(
     void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', false);
     return;
   }
+  // Sidebar visibility is governed strictly by Maven project detection, never by import success.
+  void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', true);
   output.appendLine(`[KB Maven] Projects: ${mavenDirs.join(', ')}`);
+
+  const cfg = getMavenConfig();
+  const offline = cfg.get<boolean>('offline', false);
+  treeProvider.setOfflineMode(offline);
+  treeProvider.setSkipTests(cfg.get<boolean>('skipTests', false));
 
   const workspaceBus = await getWorkspaceBus();
   if (!workspaceBus) {
-    output.appendLine('kb-lang.kb-java extension not found; cannot publish WorkspaceContext.');
+    const errMsg = 'kb-lang.kb-java extension not found; cannot publish WorkspaceContext.';
+    output.appendLine(errMsg);
+    treeProvider.setWorkspaces(mavenDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
     return;
   }
-  const conn = await getConnection(context, output);
 
-  const cfg = getMavenConfig();
+  let conn: rpc.MessageConnection;
+  try {
+    conn = await getConnection(context, output);
+  } catch (err) {
+    const errMsg = String(err);
+    output.appendLine(`[KB Maven] Failed to connect to kb-maven-server: ${errMsg}`);
+    treeProvider.setWorkspaces(mavenDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
+    notifyImportFailure(
+      context,
+      output,
+      treeProvider,
+      mavenDirs[0],
+      lastGoodWorkspaces.has(path.resolve(mavenDirs[0])),
+      errMsg
+    );
+    return;
+  }
+
   const javaHome = cfg.get<string>('javaHome', '').trim();
   const mavenHome = cfg.get<string>('mavenHome', '').trim();
   const userSettingsFile = cfg.get<string>('userSettingsFile', '').trim();
   const localRepository = cfg.get<string>('localRepository', '').trim();
-  const offline = cfg.get<boolean>('offline', false);
   const profiles = cfg.get<string[]>('activeProfiles', []);
   const mavenWorkerClasspath = resolveMavenWorkerClasspath(context);
   if (!mavenWorkerClasspath) {
@@ -1249,11 +1329,9 @@ async function importAllMavenFolders(
     );
   }
 
-  treeProvider.setOfflineMode(offline);
-  treeProvider.setSkipTests(cfg.get<boolean>('skipTests', false));
-
   const imported: WorkspaceContext[] = [];
   for (const dir of mavenDirs) {
+    const normalizedDir = path.resolve(dir);
     try {
       const params: MavenImportParams = {
         rootDir: dir,
@@ -1269,26 +1347,51 @@ async function importAllMavenFolders(
       };
       output.appendLine(`Importing Maven project: ${dir}`);
       const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
-      imported.push(wsCtx);
-      workspaceBus.publishWorkspace({
+      const enriched: WorkspaceContext = {
         ...wsCtx,
         buildTool: 'maven',
         modules: wsCtx.modules.map((module) => ({
           ...module,
           languages: module.languages?.length ? module.languages : ['java'],
         })),
-      });
-      const cacheTag = wsCtx.fromCache ? ' [snapshot cache]' : '';
-      const durationTag = wsCtx.importDurationMs !== undefined ? ` in ${wsCtx.importDurationMs}ms` : '';
-      output.appendLine(
-        `Published Maven project (${wsCtx.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
-      );
+      };
+      imported.push(enriched);
+      if (enriched.stale) {
+        if (!lastGoodWorkspaces.has(normalizedDir)) {
+          lastGoodWorkspaces.set(normalizedDir, enriched);
+        }
+        if (enriched.modules.length > 0) {
+          workspaceBus.publishWorkspace(enriched);
+        }
+        output.appendLine(
+          `[KB Maven] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)). Reason: ${enriched.syncError ?? 'unknown error'}`
+        );
+        notifyImportFailure(context, output, treeProvider, dir, true, enriched.syncError);
+      } else {
+        lastGoodWorkspaces.set(normalizedDir, enriched);
+        workspaceBus.publishWorkspace(enriched);
+        const cacheTag = enriched.fromCache ? ' [snapshot cache]' : '';
+        const durationTag = enriched.importDurationMs !== undefined ? ` in ${enriched.importDurationMs}ms` : '';
+        output.appendLine(
+          `Published Maven project (${enriched.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
+        );
+      }
     } catch (err) {
-      output.appendLine(`Failed to import ${dir}: ${String(err)}`);
+      const errMsg = String(err);
+      output.appendLine(`Failed to import ${dir}: ${errMsg}`);
+      const fallback = createFailedWorkspaceFallback(dir, errMsg);
+      imported.push(fallback);
+      const hasLastGood = fallback.modules.length > 0;
+      if (hasLastGood) {
+        output.appendLine(
+          `[KB Maven] Preserving in-memory last-known-good configuration for ${dir} (${fallback.modules.length} module(s)).`
+        );
+      }
+      notifyImportFailure(context, output, treeProvider, dir, hasLastGood, errMsg);
     }
   }
   treeProvider.setWorkspaces(imported);
-  void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', imported.length > 0);
+  void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', true);
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -1433,6 +1536,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('kb.maven.openPom', (node: MavenNode) =>
       openPomFile(node)
     ),
+    vscode.commands.registerCommand('kb.maven.showOutput', () => {
+      output.show(true);
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void importAllMavenFolders(context, output, treeProvider);
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       const changed = logChangedMavenConfiguration(output, e);
       if (changed.length > 0) {
@@ -1479,6 +1588,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     void importAllMavenFolders(context, output, treeProvider);
   });
   context.subscriptions.push(watcher);
+  registerPomIntellisense(context);
 
   await importAllMavenFolders(context, output, treeProvider);
 }

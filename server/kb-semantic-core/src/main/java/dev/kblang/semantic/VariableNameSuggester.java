@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -22,43 +23,52 @@ public final class VariableNameSuggester {
                     + "([A-Z][A-Za-z0-9_$.]*(?:<[^>;={}]*>)?(?:\\s*\\[\\s*\\])*)\\s+([A-Za-z_][A-Za-z0-9_]*)?$"
     );
 
+    private static final Pattern PRECEDING_KEYWORD = Pattern.compile(
+            ".*\\b(return|throw|new|import|package|else|case|instanceof|extends|implements|throws|assert|yield|break|continue|class|interface|enum|record)\\s+$"
+    );
+
     private static final Set<String> NON_TYPE_KEYWORDS = Set.of(
             "return", "throw", "new", "import", "package", "else", "case", "instanceof",
-            "extends", "implements", "throws", "assert", "yield", "break", "continue"
+            "extends", "implements", "throws", "assert", "yield", "break", "continue",
+            "class", "interface", "enum", "record"
     );
 
     private VariableNameSuggester() {
     }
 
     public static List<CompletionItem> suggest(String beforeCursor) {
-        if (beforeCursor == null || beforeCursor.isBlank()) {
+        return suggest(beforeCursor, "", null);
+    }
+
+    public static List<CompletionItem> suggest(String beforeCursor, String afterCursor) {
+        return suggest(beforeCursor, afterCursor, null);
+    }
+
+    /**
+     * Extracts the preceding core type name (with generics and array brackets stripped) if the cursor
+     * is positioned at a Java variable-name declaration slot (e.g. {@code MyType |} or {@code private MyType m|}),
+     * or returns {@code null} if the cursor is not in a variable-name slot.
+     */
+    public static String extractPrecedingTypeName(String beforeCursor, String afterCursor) {
+        ParsedTypeSlot slot = parseTypeSlot(beforeCursor, afterCursor);
+        return slot != null ? slot.coreType() : null;
+    }
+
+    public static List<CompletionItem> suggest(
+            String beforeCursor,
+            String afterCursor,
+            Predicate<String> typeExists
+    ) {
+        ParsedTypeSlot slot = parseTypeSlot(beforeCursor, afterCursor);
+        if (slot == null) {
             return List.of();
         }
-        String trimmedLeft = beforeCursor.stripLeading();
-        for (String kw : NON_TYPE_KEYWORDS) {
-            if (trimmedLeft.startsWith(kw + " ") || trimmedLeft.startsWith(kw + "\t")) {
-                return List.of();
-            }
+        if (typeExists != null && !typeExists.test(slot.coreType())) {
+            return List.of();
         }
 
-        Matcher matcher = TYPE_AND_PREFIX.matcher(beforeCursor);
-        if (!matcher.find()) {
-            return List.of();
-        }
-
-        String rawType = matcher.group(1);
-        String typedPrefix = matcher.group(2) != null ? matcher.group(2) : "";
-        if (rawType == null || rawType.isBlank()) {
-            return List.of();
-        }
-
-        // Strip generics and array brackets to get the core simple type name
-        String coreType = rawType.replaceAll("<.*>", "").replaceAll("\\[\\s*\\]", "").trim();
-        int lastDot = coreType.lastIndexOf('.');
-        String simpleType = lastDot >= 0 ? coreType.substring(lastDot + 1) : coreType;
-        if (simpleType.isEmpty() || NON_TYPE_KEYWORDS.contains(simpleType.toLowerCase(Locale.ROOT))) {
-            return List.of();
-        }
+        String simpleType = slot.simpleType();
+        String typedPrefix = slot.typedPrefix();
 
         boolean isConstant = beforeCursor.contains("static") && beforeCursor.contains("final");
         List<String> words = splitCamelCase(simpleType);
@@ -89,11 +99,10 @@ public final class VariableNameSuggester {
         String firstInitial = words.get(0).substring(0, 1).toLowerCase(Locale.ROOT);
         candidates.add(firstInitial);
 
-        String lowerPrefix = typedPrefix.toLowerCase(Locale.ROOT);
         List<CompletionItem> items = new ArrayList<>();
         int rank = 0;
         for (String name : candidates) {
-            if (!lowerPrefix.isEmpty() && !name.toLowerCase(Locale.ROOT).startsWith(lowerPrefix)) {
+            if (!typedPrefix.isEmpty() && !CamelCaseMatcher.matches(name, typedPrefix)) {
                 continue;
             }
             if (NON_TYPE_KEYWORDS.contains(name)) {
@@ -108,6 +117,56 @@ public final class VariableNameSuggester {
             items.add(item);
         }
         return items;
+    }
+
+    private record ParsedTypeSlot(String coreType, String simpleType, String typedPrefix) {
+    }
+
+    private static ParsedTypeSlot parseTypeSlot(String beforeCursor, String afterCursor) {
+        if (beforeCursor == null || beforeCursor.isBlank()) {
+            return null;
+        }
+        // If there is already a variable name immediately after the cursor (e.g. `IscSSOUserBean |iscSSOUserBean = ...`),
+        // do not suggest another variable name.
+        if (afterCursor != null && !afterCursor.isEmpty()) {
+            String trimmedRight = afterCursor.stripLeading();
+            if (!trimmedRight.isEmpty() && Character.isJavaIdentifierStart(trimmedRight.charAt(0))) {
+                return null;
+            }
+        }
+        String trimmedLeft = beforeCursor.stripLeading();
+        for (String kw : NON_TYPE_KEYWORDS) {
+            if (trimmedLeft.startsWith(kw + " ") || trimmedLeft.startsWith(kw + "\t")) {
+                return null;
+            }
+        }
+
+        Matcher matcher = TYPE_AND_PREFIX.matcher(beforeCursor);
+        if (!matcher.find()) {
+            return null;
+        }
+        int typeStart = matcher.start(1);
+        if (typeStart > 0) {
+            String beforeType = beforeCursor.substring(0, typeStart);
+            if (PRECEDING_KEYWORD.matcher(beforeType).matches() || beforeType.stripTrailing().endsWith("@interface")) {
+                return null;
+            }
+        }
+
+        String rawType = matcher.group(1);
+        String typedPrefix = matcher.group(2) != null ? matcher.group(2) : "";
+        if (rawType == null || rawType.isBlank()) {
+            return null;
+        }
+
+        // Strip generics and array brackets to get the core type name
+        String coreType = rawType.replaceAll("<.*>", "").replaceAll("\\[\\s*\\]", "").trim();
+        int lastDot = coreType.lastIndexOf('.');
+        String simpleType = lastDot >= 0 ? coreType.substring(lastDot + 1) : coreType;
+        if (simpleType.isEmpty() || NON_TYPE_KEYWORDS.contains(simpleType.toLowerCase(Locale.ROOT))) {
+            return null;
+        }
+        return new ParsedTypeSlot(coreType, simpleType, typedPrefix);
     }
 
     static List<String> splitCamelCase(String identifier) {

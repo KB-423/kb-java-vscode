@@ -185,14 +185,21 @@ async function verifyExtensionHostWiring() {
 
   const registeredProviders = new Map();
   const registeredCommands = new Set();
+  const commandHandlers = new Map();
   const contextValues = new Map();
   const completionProviders = [];
   const hoverProviders = [];
+  const definitionProviders = [];
+  const treeProviders = new Map();
   const languageUpdates = [];
   const hostSentRequests = [];
   const hostSentNotifications = [];
   let hostStartCount = 0;
   let javaApiRef = null;
+  let mockWorkspaceFolders = [
+    { uri: { fsPath: path.join(repoRoot, 'test-fixtures', 'standalone-and-empty', 'empty-dir') } },
+  ];
+  let mockConfigOverrides = {};
 
   class MockLanguageClient {
     constructor(id, name) {
@@ -254,10 +261,13 @@ async function verifyExtensionHostWiring() {
         return {
           EventEmitter: MockEventEmitter,
           CompletionItem: MockCompletionItem,
-          CompletionItemKind: { Function: 2, Keyword: 13, Property: 9, Module: 8, Snippet: 14 },
+          CompletionItemKind: { Function: 2, Keyword: 13, Property: 9, Module: 8, Snippet: 14, Constant: 20 },
           SnippetString: MockSnippetString,
           MarkdownString: MockMarkdownString,
           Hover: MockHover,
+          TreeItem: class { constructor(label, collapsibleState) { this.label = label; this.collapsibleState = collapsibleState; } },
+          TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+          ThemeIcon: class { constructor(id, color) { this.id = id; this.color = color; } },
           StatusBarAlignment: { Left: 1, Right: 2 },
           TextDocumentSaveReason: { Manual: 1, AfterDelay: 2, FocusOut: 3 },
           DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
@@ -265,7 +275,18 @@ async function verifyExtensionHostWiring() {
           FoldingRange: class { constructor(s, e) { this.start = s; this.end = e; } },
           Location: class { constructor(u, r) { this.uri = u; this.range = r; } },
           Position: class { constructor(l, c) { this.line = l; this.character = c; } },
-          Range: class { constructor(sl, sc, el, ec) { this.start = { line: sl, character: sc }; this.end = { line: el, character: ec }; } contains() { return false; } },
+          Range: class {
+            constructor(a, b, c, d) {
+              if (typeof a === 'object' && a !== null && typeof b === 'object' && b !== null) {
+                this.start = a;
+                this.end = b;
+              } else {
+                this.start = { line: a, character: b };
+                this.end = { line: c, character: d };
+              }
+            }
+            contains() { return false; }
+          },
           ThemeColor: class { constructor(id) { this.id = id; } },
           Uri: {
             file: (p) => ({ fsPath: p, path: p, scheme: 'file', toString: () => `file://${p}` }),
@@ -273,8 +294,11 @@ async function verifyExtensionHostWiring() {
             from: (o) => ({ ...o, toString: () => `${o.scheme}://${o.path}` }),
           },
           commands: {
-            registerCommand: (cmd) => {
+            registerCommand: (cmd, handler) => {
               registeredCommands.add(cmd);
+              if (typeof handler === 'function') {
+                commandHandlers.set(cmd, handler);
+              }
               return { dispose() {} };
             },
             executeCommand: async (cmd, key, value) => {
@@ -306,14 +330,17 @@ async function verifyExtensionHostWiring() {
               return { dispose() {} };
             },
             registerDocumentSymbolProvider: () => ({ dispose() {} }),
-            registerDefinitionProvider: () => ({ dispose() {} }),
+            registerDefinitionProvider: (selector, provider) => {
+              definitionProviders.push({ selector, provider });
+              return { dispose() {} };
+            },
             registerFoldingRangeProvider: () => ({ dispose() {} }),
             createDiagnosticCollection: () => ({ set() {}, delete() {}, clear() {}, dispose() {} }),
           },
           workspace: {
-            workspaceFolders: [
-              { uri: { fsPath: path.join(repoRoot, 'test-fixtures', 'standalone-and-empty', 'empty-dir') } },
-            ],
+            get workspaceFolders() {
+              return mockWorkspaceFolders;
+            },
             textDocuments: [
               { uri: { scheme: 'kb-kt-jar', path: '/lib/MathKt.kt', toString: () => 'kb-kt-jar:///lib/MathKt.kt' }, languageId: 'plaintext' },
               { uri: { scheme: 'kb-kt-jar', path: '/lib/Math.java', toString: () => 'kb-kt-jar:///lib/Math.java' }, languageId: 'plaintext' },
@@ -325,8 +352,14 @@ async function verifyExtensionHostWiring() {
               onDidDelete: () => ({ dispose() {} }),
               dispose() {},
             }),
-            getConfiguration: () => ({
-              get: (_key, fallback) => fallback,
+            getConfiguration: (section) => ({
+              get: (key, fallback) => {
+                const fullKey = section ? `${section}.${key}` : key;
+                if (Object.prototype.hasOwnProperty.call(mockConfigOverrides, fullKey)) {
+                  return mockConfigOverrides[fullKey];
+                }
+                return fallback;
+              },
               inspect: () => ({}),
               update: async () => undefined,
             }),
@@ -340,11 +373,23 @@ async function verifyExtensionHostWiring() {
             onDidSaveTextDocument: () => ({ dispose() {} }),
             onDidCloseTextDocument: () => ({ dispose() {} }),
             onDidChangeConfiguration: () => ({ dispose() {} }),
+            onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
+            onDidCreateFiles: () => ({ dispose() {} }),
+            onDidDeleteFiles: () => ({ dispose() {} }),
+            onDidRenameFiles: () => ({ dispose() {} }),
           },
           window: {
             createOutputChannel: () => ({ appendLine() {}, append() {}, show() {}, dispose() {} }),
             createStatusBarItem: () => ({ text: '', tooltip: '', show() {}, dispose() {} }),
-            createTreeView: () => ({ dispose() {} }),
+            createTreeView: (viewId, opts) => {
+              if (opts?.treeDataProvider) {
+                treeProviders.set(viewId, opts.treeDataProvider);
+              }
+              return { dispose() {} };
+            },
+            showWarningMessage: async () => undefined,
+            showInformationMessage: async () => undefined,
+            showErrorMessage: async () => undefined,
           },
         };
       }
@@ -431,11 +476,101 @@ async function verifyExtensionHostWiring() {
     assert(Array.isArray(dslItems) && dslItems.some((i) => String(i.label).includes('implementation')),
       'Groovy DSL completion inside dependencies{} must suggest implementation');
 
+    // Verify kb-maven pom.xml ${xx.version} hover, definition (parent inheritance), and completion
+    const pomHoverEntry = hoverProviders.find((p) =>
+      Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/pom.xml')
+    );
+    const pomDefEntry = definitionProviders.find((p) =>
+      Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/pom.xml')
+    );
+    const pomCompEntry = completionProviders.find((p) =>
+      Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/pom.xml')
+    );
+    assert(pomHoverEntry && pomDefEntry && pomCompEntry,
+      'kb-maven activate() must register pom.xml hover, definition, and completion providers');
+
+    const mavenPropDir = path.join(tempDir, 'maven-prop-test');
+    const mavenChildDir = path.join(mavenPropDir, 'child-mod');
+    fs.mkdirSync(mavenChildDir, { recursive: true });
+    const parentPomPath = path.join(mavenPropDir, 'pom.xml');
+    fs.writeFileSync(parentPomPath, [
+      '<project>',
+      '  <groupId>dev.kblang.demo</groupId>',
+      '  <artifactId>parent-demo</artifactId>',
+      '  <version>1.2.3</version>',
+      '  <properties>',
+      '    <slf4j.version>2.0.16</slf4j.version>',
+      '  </properties>',
+      '</project>',
+    ].join('\n'));
+    const childPomPath = path.join(mavenChildDir, 'pom.xml');
+    const childPomText = [
+      '<project>',
+      '  <parent>',
+      '    <groupId>dev.kblang.demo</groupId>',
+      '    <artifactId>parent-demo</artifactId>',
+      '    <version>1.2.3</version>',
+      '  </parent>',
+      '  <artifactId>child-mod</artifactId>',
+      '  <dependencies>',
+      '    <dependency>',
+      '      <groupId>org.slf4j</groupId>',
+      '      <artifactId>slf4j-api</artifactId>',
+      '      <version>${slf4j.version}</version>',
+      '    </dependency>',
+      '  </dependencies>',
+      '</project>',
+    ].join('\n');
+    fs.writeFileSync(childPomPath, childPomText);
+    const childPomLines = childPomText.split('\n');
+    const mockPomDoc = {
+      uri: { fsPath: childPomPath, path: childPomPath, scheme: 'file', toString: () => `file://${childPomPath}` },
+      fileName: childPomPath,
+      languageId: 'xml',
+      lineCount: childPomLines.length,
+      lineAt: (line) => ({ text: childPomLines[line] ?? '' }),
+      getText: () => childPomText,
+    };
+    const versionLineIdx = childPomLines.findIndex((l) => l.includes('${slf4j.version}'));
+    const versionCharIdx = childPomLines[versionLineIdx].indexOf('slf4j.version') + 3;
+
+    const pomHover = await pomHoverEntry.provider.provideHover(mockPomDoc, { line: versionLineIdx, character: versionCharIdx });
+    assert(pomHover && String(pomHover.contents?.value).includes('2.0.16'),
+      `pom.xml hover on \${slf4j.version} must resolve 2.0.16, got: ${JSON.stringify(pomHover)}`);
+
+    const pomDef = await pomDefEntry.provider.provideDefinition(mockPomDoc, { line: versionLineIdx, character: versionCharIdx });
+    assert(pomDef && pomDef.uri?.fsPath === parentPomPath && pomDef.range?.start?.line === 5,
+      `pom.xml definition on \${slf4j.version} must jump to parent pom.xml line 5, got: ${JSON.stringify(pomDef)}`);
+
+    const pomComp = await pomCompEntry.provider.provideCompletionItems(mockPomDoc, { line: versionLineIdx, character: versionCharIdx });
+    assert(Array.isArray(pomComp) && pomComp.some((i) => i.label === 'slf4j.version' && i.detail === '2.0.16'),
+      'pom.xml completion inside ${...} must include inherited slf4j.version=2.0.16');
+
+    // Verify kb-maven sidebar stays visible (kb.maven.hasProjects=true) even when a newly opened Maven project fails to import
+    const brokenMavenDir = path.join(tempDir, 'broken-maven-project');
+    fs.mkdirSync(brokenMavenDir, { recursive: true });
+    fs.writeFileSync(path.join(brokenMavenDir, 'pom.xml'), '<project><broken');
+    mockWorkspaceFolders = [{ uri: { fsPath: brokenMavenDir } }];
+    mockConfigOverrides = { 'kb.maven.serverPath': path.join(tempDir, 'nonexistent-kb-maven-server') };
+    const refreshCmd = commandHandlers.get('kb.maven.refreshWorkspace');
+    assert(typeof refreshCmd === 'function', 'kb.maven.refreshWorkspace command must be registered');
+    await refreshCmd();
+    assert(contextValues.get('kb.maven.hasProjects') === true,
+      `Broken Maven project must keep kb.maven.hasProjects=true, got ${contextValues.get('kb.maven.hasProjects')}`);
+    const mavenTree = treeProviders.get('kbMavenProjects');
+    assert(mavenTree, 'kbMavenProjects tree provider must be registered');
+    const rootNodes = mavenTree.getChildren();
+    assert(rootNodes.length === 1 && rootNodes[0].kind === 'workspace' && rootNodes[0].context.stale === true,
+      `Expected 1 stale workspace fallback node for broken Maven project, got: ${JSON.stringify(rootNodes)}`);
+    const childNodes = mavenTree.getChildren(rootNodes[0]);
+    assert(childNodes.some((n) => n.kind === 'syncWarning'),
+      `Expected syncWarning node under failed Maven workspace, got: ${JSON.stringify(childNodes)}`);
+
     for (const d of [...javaCtx.subscriptions, ...gradleCtx.subscriptions, ...mavenCtx.subscriptions]) d.dispose?.();
     await gradleMod.deactivate();
     await mavenMod.deactivate();
     await javaMod.deactivate();
-    console.log('[PASS] T7.2 + T7.4 (empty workspace): Unified 3-extension wiring (kb-java bus/virtual docs/commands, kb-gradle Groovy DSL & empty-dir hiding, kb-maven empty-dir hiding) verified');
+    console.log('[PASS] T7.2 + T7.4 (empty workspace + broken Maven sidebar + pom.xml ${prop} IntelliSense): Unified 3-extension wiring verified');
   } finally {
     moduleLoader._load = originalLoad;
     fs.rmSync(tempDir, { recursive: true, force: true });

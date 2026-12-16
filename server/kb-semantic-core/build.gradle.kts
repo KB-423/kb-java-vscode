@@ -32,4 +32,7 @@ dependencies {
     implementation("org.vineflower:vineflower:1.11.1")
     implementation("com.microsoft.java:com.microsoft.java.debug.core:0.53.1")
     implementation("com.palantir.javaformat:palantir-java-format:2.85.0")
+    // Bundled modern Lombok processor JAR for in-process javac APT compatibility on JDK 21-25+
+    // when user projects declare older Lombok versions (e.g. 1.18.16-1.18.36) in pom.xml/build.gradle.
+    runtimeOnly("org.projectlombok:lombok:1.18.48")
 }

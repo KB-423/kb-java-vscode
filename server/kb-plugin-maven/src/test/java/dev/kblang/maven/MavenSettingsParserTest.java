@@ -45,4 +45,38 @@ class MavenSettingsParserTest {
         assertEquals(1, effective.size());
         assertEquals("https://maven.aliyun.com/repository/public", effective.get(0).getUrl());
     }
+
+    @Test
+    void parsesProfilePropertiesAndResolvesActiveOnes(@TempDir Path tempDir) throws Exception {
+        Path settingsFile = tempDir.resolve("settings.xml");
+        Files.writeString(settingsFile, """
+                <settings>
+                  <profiles>
+                    <profile>
+                      <id>default-prof</id>
+                      <activation>
+                        <activeByDefault>true</activeByDefault>
+                      </activation>
+                      <properties>
+                        <slf4j.version>2.0.16</slf4j.version>
+                      </properties>
+                    </profile>
+                    <profile>
+                      <id>custom-prof</id>
+                      <properties>
+                        <custom.version>1.2.3</custom.version>
+                      </properties>
+                    </profile>
+                  </profiles>
+                  <activeProfiles>
+                    <activeProfile>custom-prof</activeProfile>
+                  </activeProfiles>
+                </settings>
+                """);
+
+        MavenSettingsParser.ParsedSettings parsed = MavenSettingsParser.parse(settingsFile);
+        var props = parsed.activeProperties(List.of());
+        assertEquals("2.0.16", props.getProperty("slf4j.version"));
+        assertEquals("1.2.3", props.getProperty("custom.version"));
+    }
 }

@@ -6,12 +6,15 @@ import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.LineMap;
+import com.sun.source.tree.LiteralTree;
+import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.TypeParameterTree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
@@ -21,11 +24,13 @@ import com.sun.source.util.TreeScanner;
 import com.sun.source.util.Trees;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.cron.CronExpressionAnalyzer;
 import dev.kblang.api.plugin.CrossLanguageBridge;
 import dev.kblang.api.plugin.HostServices;
 import dev.kblang.api.plugin.VirtualJavaStub;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionItemKind;
+import org.eclipse.lsp4j.CompletionItemLabelDetails;
 import org.eclipse.lsp4j.DiagnosticSeverity;
 import org.eclipse.lsp4j.DocumentSymbol;
 import org.eclipse.lsp4j.FormattingOptions;
@@ -38,13 +43,17 @@ import org.eclipse.lsp4j.MarkupKind;
 import org.eclipse.lsp4j.ParameterInformation;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
+import org.eclipse.lsp4j.RenameFile;
+import org.eclipse.lsp4j.ResourceOperation;
 import org.eclipse.lsp4j.SemanticTokens;
 import org.eclipse.lsp4j.SignatureHelp;
 import org.eclipse.lsp4j.SignatureInformation;
 import org.eclipse.lsp4j.SymbolInformation;
 import org.eclipse.lsp4j.SymbolKind;
 import org.eclipse.lsp4j.TextDocumentContentChangeEvent;
+import org.eclipse.lsp4j.TextDocumentEdit;
 import org.eclipse.lsp4j.TextEdit;
+import org.eclipse.lsp4j.VersionedTextDocumentIdentifier;
 import org.eclipse.lsp4j.WorkspaceEdit;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 
@@ -239,6 +248,7 @@ public class JavaCompilerEngine {
         List<Path> allSourceRoots = workspaceIndex.collectAllSourceRoots(workspace);
         List<Path> processorPath = workspaceIndex.collectAnnotationProcessorPath(workspace);
         List<File> lombokJars = collectLombokProcessorJars(processorPath);
+        List<File> inProcessLombokJars = resolveInProcessLombokProcessorJars(processorPath);
         int totalCompiled = 0;
         int totalCopied = 0;
         List<String> errors = new ArrayList<>();
@@ -341,8 +351,8 @@ public class JavaCompilerEngine {
                     }
                     Files.createDirectories(outDir);
                     fm.setLocation(StandardLocation.CLASS_OUTPUT, List.of(outDir.toFile()));
-                    if (!lombokJars.isEmpty()) {
-                        fm.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
+                    if (!inProcessLombokJars.isEmpty()) {
+                        fm.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, inProcessLombokJars);
                     }
 
                     List<JavaFileObject> units = new ArrayList<>(dirtyFiles.size());
@@ -362,7 +372,7 @@ public class JavaCompilerEngine {
                             opts.add(ver);
                         }
                     }
-                    opts.add(!lombokJars.isEmpty() ? "-proc:full" : "-proc:none");
+                    opts.add(!inProcessLombokJars.isEmpty() ? "-proc:full" : "-proc:none");
 
                     DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
                     JavaFileManager wrappedFm = new InMemorySourceFileManager(fm, openDocuments);
@@ -737,6 +747,9 @@ public class JavaCompilerEngine {
             return result;
         }
         Path targetPath = Path.of(normalizedUri);
+        if (!openDocuments.containsKey(normalizedUri) && !Files.isRegularFile(targetPath)) {
+            return result;
+        }
         WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
 
         try (AnalysisSession session = createSession(normalizedUri, workspace)) {
@@ -749,7 +762,15 @@ public class JavaCompilerEngine {
             }
             // javac DiagnosticSource lazily mutates its internal char[] buffer and is not thread-safe
             // when multiple threads read diagnostics from the same cached AnalysisSession concurrently.
+            String targetSource = readCurrentContent(normalizedUri);
+            boolean aptSkipped = session.parseErrorsPresent()
+                    || session.annotationProcessingFallback()
+                    || hasAptBlockingErrorForUri(session.diagnostics, normalizedUri);
+            LombokAptSkipContext lombokSkipCtx = aptSkipped
+                    ? buildLombokAptSkipContext(session, targetSource)
+                    : null;
             synchronized (session) {
+                Set<Integer> errorLines = new java.util.HashSet<>();
                 for (Diagnostic<? extends JavaFileObject> diag : session.diagnostics.getDiagnostics()) {
                     if (diag.getSource() == null || diag.getLineNumber() <= 0) {
                         continue;
@@ -760,15 +781,47 @@ public class JavaCompilerEngine {
                     if (!diagUri.equals(normalizedUri)) {
                         continue;
                     }
-                    Range diagRange = computeDiagnosticRange(diag, unitMap.get(diagUri), readCurrentContent(diagUri));
+                    if (lombokSkipCtx != null && isCascadingLombokDiagnostic(diag, lombokSkipCtx)) {
+                        continue;
+                    }
+                    Range diagRange = computeDiagnosticRange(diag, unitMap.get(diagUri), targetSource);
+                    DiagnosticSeverity severity = mapSeverity(diag.getKind());
+                    if (severity == DiagnosticSeverity.Error) {
+                        errorLines.add(diagRange.getStart().getLine());
+                    }
 
                     org.eclipse.lsp4j.Diagnostic lspDiag = new org.eclipse.lsp4j.Diagnostic(
                             diagRange,
                             diag.getMessage(Locale.getDefault()),
-                            mapSeverity(diag.getKind()),
+                            severity,
                             "javac"
                     );
                     result.computeIfAbsent(diagUri, k -> new ArrayList<>()).add(lspDiag);
+                }
+
+                // Detect package-path mismatch & unused / duplicate / redundant imports
+                CompilationUnitTree targetUnit = unitMap.get(normalizedUri);
+                if (targetUnit != null) {
+                    Path fn = targetPath.getFileName();
+                    boolean isModuleInfo = fn != null && "module-info.java".equals(fn.toString());
+                    if (!isModuleInfo) {
+                        resolveExpectedPackageName(normalizedUri).ifPresent(expectedPkg -> {
+                            org.eclipse.lsp4j.Diagnostic pkgDiag = JavaImportManager.diagnosePackageMismatch(
+                                    targetUnit, session.positions(), targetSource, expectedPkg, errorLines
+                            );
+                            if (pkgDiag != null) {
+                                result.computeIfAbsent(normalizedUri, k -> new ArrayList<>()).add(pkgDiag);
+                            }
+                        });
+                    }
+                    if (!hasSyntaxErrorForUri(session.diagnostics, normalizedUri)) {
+                        List<org.eclipse.lsp4j.Diagnostic> unusedImports = JavaImportManager.diagnoseUnusedImports(
+                                targetUnit, session.positions(), targetSource, errorLines
+                        );
+                        if (!unusedImports.isEmpty()) {
+                            result.computeIfAbsent(normalizedUri, k -> new ArrayList<>()).addAll(unusedImports);
+                        }
+                    }
                 }
             }
         } catch (Exception e) {
@@ -849,6 +902,8 @@ public class JavaCompilerEngine {
         Range candidate = null;
         if (leaf instanceof MemberSelectTree mst) {
             candidate = findMemberIdentifierRange(unit, mst, positions, lm, sourceText, mst.getIdentifier().toString());
+        } else if (leaf instanceof MemberReferenceTree mrt) {
+            candidate = findMemberReferenceNameRange(unit, mrt, positions, lm, sourceText);
         } else if (leaf instanceof IdentifierTree id) {
             long start = positions.getStartPosition(unit, id);
             long end = positions.getEndPosition(unit, id);
@@ -856,14 +911,8 @@ public class JavaCompilerEngine {
                 if (end < start) {
                     end = start + id.getName().length();
                 }
-                Position s = new Position(
-                        (int) Math.max(0, lm.getLineNumber(start) - 1),
-                        (int) Math.max(0, lm.getColumnNumber(start) - 1)
-                );
-                Position e = new Position(
-                        (int) Math.max(0, lm.getLineNumber(end) - 1),
-                        (int) Math.max(0, lm.getColumnNumber(end) - 1)
-                );
+                Position s = offsetToPosition(lm, start);
+                Position e = offsetToPosition(lm, end);
                 candidate = new Range(s, e);
             }
         } else if (leaf instanceof ClassTree ct) {
@@ -991,15 +1040,8 @@ public class JavaCompilerEngine {
                 long startPos = session.positions().getStartPosition(declUnit, declPath.getLeaf());
                 long endPos = session.positions().getEndPosition(declUnit, declPath.getLeaf());
                 if (startPos >= 0) {
-                    Position start = new Position(
-                            (int) Math.max(0, lm.getLineNumber(startPos) - 1),
-                            (int) Math.max(0, lm.getColumnNumber(startPos) - 1)
-                    );
-                    Position end = endPos >= startPos
-                            ? new Position(
-                                    (int) Math.max(0, lm.getLineNumber(endPos) - 1),
-                                    (int) Math.max(0, lm.getColumnNumber(endPos) - 1))
-                            : start;
+                    Position start = offsetToPosition(lm, startPos);
+                    Position end = endPos >= startPos ? offsetToPosition(lm, endPos) : start;
                     return List.of(new Location(effectiveDeclUri.toString(), new Range(start, end)));
                 }
             } else if (resolvedElement instanceof ExecutableElement exec) {
@@ -1047,6 +1089,14 @@ public class JavaCompilerEngine {
             if (nodePath == null) {
                 return null;
             }
+            if (nodePath.getLeaf() instanceof LiteralTree lit
+                    && lit.getKind() == Tree.Kind.STRING_LITERAL
+                    && lit.getValue() instanceof String strVal) {
+                Hover cronHover = buildCronLiteralHover(targetUnit, nodePath, lit, strVal, session.positions());
+                if (cronHover != null) {
+                    return cronHover;
+                }
+            }
             Element element = resolveElement(session.trees, session.elements, nodePath);
             if (element == null) {
                 return null;
@@ -1055,6 +1105,13 @@ public class JavaCompilerEngine {
             String signature = formatElementSignature(session, element);
             StringBuilder md = new StringBuilder();
             md.append("```java\n").append(signature).append("\n```");
+
+            if (element instanceof VariableElement ve && ve.getConstantValue() instanceof String constStr) {
+                java.time.ZoneId zone = InlayHintProvider.extractScheduledZone(nodePath);
+                CronExpressionAnalyzer.Dialect dialect = InlayHintProvider.detectCronDialect(nodePath);
+                CronExpressionAnalyzer.analyzeStandalone(constStr, dialect, zone, null, 5)
+                        .ifPresent(analysis -> md.append("\n\n---\n\n").append(analysis.toHoverMarkdown()));
+            }
 
             TreePath declPath = session.trees.getPath(element);
             if (declPath != null) {
@@ -1091,6 +1148,30 @@ public class JavaCompilerEngine {
             System.err.println("[kb-java-server] hover failed: " + e.getMessage());
             return null;
         }
+    }
+
+    private static Hover buildCronLiteralHover(
+            CompilationUnitTree unit,
+            TreePath nodePath,
+            LiteralTree lit,
+            String strVal,
+            SourcePositions positions
+    ) {
+        java.time.ZoneId zone = InlayHintProvider.extractScheduledZone(nodePath);
+        CronExpressionAnalyzer.Dialect dialect = InlayHintProvider.detectCronDialect(nodePath);
+        Optional<CronExpressionAnalyzer.CronAnalysis> analysisOpt =
+                CronExpressionAnalyzer.analyzeStandalone(strVal, dialect, zone, null, 5);
+        if (analysisOpt.isEmpty()) {
+            return null;
+        }
+        long start = positions.getStartPosition(unit, lit);
+        long end = positions.getEndPosition(unit, lit);
+        if (start < 0 || end <= start) {
+            return null;
+        }
+        LineMap lm = unit.getLineMap();
+        Range range = new Range(offsetToPosition(lm, start), offsetToPosition(lm, end));
+        return new Hover(new MarkupContent(MarkupKind.MARKDOWN, analysisOpt.get().toHoverMarkdown()), range);
     }
 
     public List<Location> references(URI fileUri, Position position, boolean includeDeclaration) {
@@ -1155,6 +1236,23 @@ public class JavaCompilerEngine {
                                 }
                             }
                             return super.visitMemberSelect(node, unused);
+                        }
+
+                        @Override
+                        public Void visitMemberReference(MemberReferenceTree node, Void unused) {
+                            boolean matchesName = node.getMode() == MemberReferenceTree.ReferenceMode.INVOKE
+                                    ? node.getName().toString().equals(targetName)
+                                    : target.getKind() == ElementKind.CONSTRUCTOR;
+                            if (matchesName) {
+                                Element el = resolveElement(session.trees, session.elements, getCurrentPath());
+                                if (matchesReferenceTarget(session.elements, target, el)) {
+                                    Range r = findMemberReferenceNameRange(unit, node, session.positions(), lm, unitText);
+                                    if (r != null) {
+                                        locations.add(new Location(unitUri, r));
+                                    }
+                                }
+                            }
+                            return super.visitMemberReference(node, unused);
                         }
 
                         @Override
@@ -1326,6 +1424,9 @@ public class JavaCompilerEngine {
                 return findMemberIdentifierRange(unit, ms, session.positions(), lm, unitText,
                         ms.getIdentifier().toString());
             }
+            if (leaf instanceof MemberReferenceTree mr && mr.getMode() == MemberReferenceTree.ReferenceMode.INVOKE) {
+                return findMemberReferenceNameRange(unit, mr, session.positions(), lm, unitText);
+            }
             String name = el.getSimpleName().toString();
             return findDeclNameRange(unit, leaf, session.positions(), lm, unitText, name);
         } catch (Exception e) {
@@ -1343,7 +1444,96 @@ public class JavaCompilerEngine {
             changes.computeIfAbsent(loc.getUri(), k -> new ArrayList<>())
                     .add(new TextEdit(loc.getRange(), newName));
         }
+
+        RenameFile fileRename = buildTopLevelClassFileRename(fileUri, position, newName);
+        if (fileRename != null) {
+            List<Either<TextDocumentEdit, ResourceOperation>> docChanges = new ArrayList<>();
+            for (Map.Entry<String, List<TextEdit>> entry : changes.entrySet()) {
+                VersionedTextDocumentIdentifier docId = new VersionedTextDocumentIdentifier(entry.getKey(), null);
+                docChanges.add(Either.forLeft(new TextDocumentEdit(docId, entry.getValue())));
+            }
+            docChanges.add(Either.forRight(fileRename));
+            WorkspaceEdit edit = new WorkspaceEdit();
+            edit.setDocumentChanges(docChanges);
+            return edit;
+        }
         return new WorkspaceEdit(changes);
+    }
+
+    private RenameFile buildTopLevelClassFileRename(URI fileUri, Position position, String newName) {
+        if (!isValidJavaIdentifier(newName)) {
+            return null;
+        }
+        URI normalizedUri = normalizeUri(fileUri);
+        if (isVirtualUri(normalizedUri) || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return null;
+        }
+        Path targetPath = Path.of(normalizedUri);
+        WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+        try (AnalysisSession session = createSession(normalizedUri, workspace)) {
+            if (session == null) {
+                return null;
+            }
+            CompilationUnitTree unit = findUnit(session.units, normalizedUri);
+            if (unit == null) {
+                return null;
+            }
+            long offset = toOffset(unit, position);
+            if (offset < 0) {
+                return null;
+            }
+            TreePath path = findDeepestNodeAtOffset(unit, session.positions(), offset);
+            if (path == null) {
+                return null;
+            }
+            Element el = resolveElement(session.trees, session.elements, path);
+            if (!(el instanceof TypeElement typeEl)) {
+                return null;
+            }
+            // Only rename the file for top-level type declarations (enclosing element is PackageElement)
+            if (typeEl.getEnclosingElement() == null
+                    || typeEl.getEnclosingElement().getKind() != ElementKind.PACKAGE) {
+                return null;
+            }
+            TreePath declPath = session.trees.getPath(typeEl);
+            if (declPath == null || declPath.getCompilationUnit() == null
+                    || declPath.getCompilationUnit().getSourceFile() == null) {
+                return null;
+            }
+            URI declUri = normalizeUri(declPath.getCompilationUnit().getSourceFile().toUri());
+            if (!"file".equalsIgnoreCase(declUri.getScheme())) {
+                return null;
+            }
+            Path declPathFs = Path.of(declUri);
+            Path fileNamePath = declPathFs.getFileName();
+            if (fileNamePath == null) {
+                return null;
+            }
+            String fileName = fileNamePath.toString();
+            String oldSimpleName = typeEl.getSimpleName().toString();
+            if (!fileName.equals(oldSimpleName + ".java") || oldSimpleName.equals(newName)) {
+                return null;
+            }
+            Path newPath = declPathFs.resolveSibling(newName + ".java");
+            if (Files.exists(newPath)) {
+                return null;
+            }
+            return new RenameFile(declUri.toString(), newPath.toAbsolutePath().normalize().toUri().toString());
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isValidJavaIdentifier(String name) {
+        if (name == null || name.isEmpty() || !Character.isJavaIdentifierStart(name.charAt(0))) {
+            return false;
+        }
+        for (int i = 1; i < name.length(); i++) {
+            if (!Character.isJavaIdentifierPart(name.charAt(i))) {
+                return false;
+            }
+        }
+        return !JAVA_KEYWORDS.contains(name);
     }
 
     public List<SymbolInformation> workspaceSymbols(String query) {
@@ -1567,20 +1757,17 @@ public class JavaCompilerEngine {
     ) throws IOException {
         String wsKey = analysisScopeKey(workspace, targetUri);
         synchronized (compileLock) {
-            String previous = openDocuments.put(targetUri, overrideContent);
-            try {
-                return createSessionFresh(targetUri, workspace, wsKey, null);
-            } finally {
-                if (previous != null) {
-                    openDocuments.put(targetUri, previous);
-                } else {
-                    openDocuments.remove(targetUri);
-                }
-            }
+            Map<URI, String> documentSnapshot = new java.util.HashMap<>(openDocuments);
+            documentSnapshot.put(targetUri, overrideContent);
+            return createSessionFresh(targetUri, workspace, wsKey, null, documentSnapshot);
         }
     }
 
     public List<CompletionItem> complete(URI fileUri, Position position) {
+        return complete(fileUri, position, false);
+    }
+
+    public List<CompletionItem> complete(URI fileUri, Position position, boolean openParenTriggerOnly) {
         URI normalizedUri = normalizeUri(fileUri);
         String source = readCurrentContent(normalizedUri);
         if (source == null) {
@@ -1597,11 +1784,31 @@ public class JavaCompilerEngine {
         int col = Math.min(Math.max(0, position.getCharacter()), lineText.length());
         String beforeCursor = lineText.substring(0, col);
 
+        if (openParenTriggerOnly) {
+            List<CompletionItem> attrItems = completeAnnotationAttributes(
+                    normalizedUri, source, position, lineIdx, col, lineText
+            );
+            return attrItems != null ? attrItems : List.of();
+        }
+
+        // Check for package declaration completion: `package |` or `package com.ex|`
+        List<CompletionItem> packageItems = completePackageDeclaration(normalizedUri, lineIdx, lineText, beforeCursor);
+        if (packageItems != null) {
+            return packageItems;
+        }
+
         // Check for @ annotation completion: @<prefix>
         int atIdx = findAnnotationAtIndex(beforeCursor);
         if (atIdx >= 0) {
             String prefix = beforeCursor.substring(atIdx + 1);
             return completeAnnotations(normalizedUri, source, prefix);
+        }
+
+        // Check for method reference completion: <expr>::<prefix>
+        int colonIdx = findMemberReferenceColonIndex(beforeCursor);
+        if (colonIdx > 0) {
+            String prefix = beforeCursor.substring(colonIdx + 2);
+            return completeMethodReferences(normalizedUri, source, lineIdx, colonIdx, prefix);
         }
 
         // Check for member completion & IDEA postfix completion: <expr>.<prefix>
@@ -1619,16 +1826,56 @@ public class JavaCompilerEngine {
             return combined;
         }
 
+        // Check for annotation attribute completion inside `@Anno(<cursor>)` / `@Anno(cron = "", fix<cursor>)`
+        List<CompletionItem> annoAttrItems = completeAnnotationAttributes(
+                normalizedUri, source, position, lineIdx, col, lineText
+        );
+        if (annoAttrItems != null && (!annoAttrItems.isEmpty() || extractTrailingIdentifier(beforeCursor).isEmpty())) {
+            return annoAttrItems;
+        }
+
         // IDEA-style type-driven variable name suggestions + scope/class/keyword completion
         String prefix = extractTrailingIdentifier(beforeCursor);
+        String afterCursor = lineText.substring(col);
+        int wordStart = col - prefix.length();
+        int wordEnd = col;
+        if (!prefix.isEmpty()) {
+            while (wordEnd < lineText.length() && Character.isJavaIdentifierPart(lineText.charAt(wordEnd))) {
+                wordEnd++;
+            }
+        }
+        Range identifierRange = !prefix.isEmpty()
+                ? new Range(new Position(lineIdx, wordStart), new Position(lineIdx, wordEnd))
+                : null;
+        String afterWordRest = lineText.substring(wordEnd);
         String beforePrefix = beforeCursor.substring(0, beforeCursor.length() - prefix.length());
+
+        // Type declaration name slot (e.g. `public class Foo|`, `interface Bar|`, `enum Baz|`, `record Qux|`):
+        // never suggest global classes with auto-import (which could self-import the declared class) or variable names.
+        if (isTypeDeclarationNameContext(beforePrefix)) {
+            return completeTypeDeclarationName(normalizedUri, prefix, identifierRange, afterWordRest);
+        }
+
         boolean isAfterNew = beforePrefix.matches(".*\\bnew\\s+$");
-        List<CompletionItem> suggestedVars = isAfterNew ? List.of() : VariableNameSuggester.suggest(beforeCursor);
-        List<CompletionItem> scopeItems = completeInScope(normalizedUri, position, prefix, isAfterNew);
-        if (suggestedVars.isEmpty()) {
+        if (!isAfterNew) {
+            String precedingType = VariableNameSuggester.extractPrecedingTypeName(beforeCursor, afterCursor);
+            if (precedingType != null && !isKnownTypeForCompletion(normalizedUri, source, precedingType)) {
+                // Preceding type does not exist: do not fabricate camelCase variable names or unrelated completions.
+                return List.of();
+            }
+        }
+        List<CompletionItem> suggestedVars = isAfterNew ? List.of() : VariableNameSuggester.suggest(beforeCursor, afterCursor);
+        List<CompletionItem> topLevelHints = collectTopLevelScaffoldCompletions(
+                normalizedUri, source, lineIdx, beforeCursor, prefix, identifierRange, afterWordRest
+        );
+        List<CompletionItem> scopeItems = completeInScope(
+                normalizedUri, position, prefix, isAfterNew, identifierRange, afterWordRest
+        );
+        if (suggestedVars.isEmpty() && topLevelHints.isEmpty()) {
             return scopeItems;
         }
-        List<CompletionItem> merged = new ArrayList<>(suggestedVars.size() + scopeItems.size());
+        List<CompletionItem> merged = new ArrayList<>(topLevelHints.size() + suggestedVars.size() + scopeItems.size());
+        merged.addAll(topLevelHints);
         merged.addAll(suggestedVars);
         merged.addAll(scopeItems);
         return merged;
@@ -1714,10 +1961,7 @@ public class JavaCompilerEngine {
         if (kbJarUri.isEmpty()) {
             return Optional.empty();
         }
-        String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
-                ? element.getEnclosingElement().getSimpleName().toString()
-                : element.getSimpleName().toString();
-        Range range = jarSourceResolver.locateSymbolFast(kbJarUri.get(), symbolName);
+        Range range = jarSourceResolver.locateElementFast(kbJarUri.get(), element);
         return Optional.of(new Location(kbJarUri.get(), range));
     }
 
@@ -1731,10 +1975,7 @@ public class JavaCompilerEngine {
             if (srcOpt.isEmpty()) {
                 return Optional.empty();
             }
-            String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
-                    ? element.getEnclosingElement().getSimpleName().toString()
-                    : element.getSimpleName().toString();
-            Range range = jarSourceResolver.locateSymbolFast(kbJarUri.get(), symbolName);
+            Range range = jarSourceResolver.locateElementFast(kbJarUri.get(), element);
             String extDoc = extractJavadocBeforeLine(srcOpt.get().getContent(), range.getStart().getLine());
             return Optional.ofNullable(extDoc);
         } catch (Exception ignored) {
@@ -1823,18 +2064,55 @@ public class JavaCompilerEngine {
     }
 
     private static Element resolveElement(Trees trees, Elements elements, TreePath path) {
-        TreePath newClassPath = findEnclosingNewClassForIdentifier(path);
-        if (newClassPath != null) {
-            Element ctorEl = trees.getElement(newClassPath);
-            if (ctorEl instanceof ExecutableElement) {
-                return ctorEl;
+        // 1. Explicit `this(...)` / `super(...)` constructor invocation:
+        //    resolve the invoked constructor ExecutableElement rather than the enclosing/super TypeElement.
+        Tree leaf = path.getLeaf();
+        if (leaf instanceof IdentifierTree id) {
+            String idName = id.getName().toString();
+            if ("this".equals(idName) || "super".equals(idName)) {
+                TreePath parent = path.getParentPath();
+                if (parent != null && parent.getLeaf() instanceof MethodInvocationTree mi
+                        && mi.getMethodSelect() == leaf) {
+                    Element invokedCtor = trees.getElement(parent);
+                    if (invokedCtor instanceof ExecutableElement) {
+                        return invokedCtor;
+                    }
+                }
             }
         }
+
+        // 2. `new Foo(...)` / `new Foo<T>(...)` / `new pkg.Foo(...)` / `new Foo(...) { ... }`
+        TreePath newClassPath = findEnclosingNewClassForIdentifier(path);
+        if (newClassPath != null && newClassPath.getLeaf() instanceof NewClassTree nc) {
+            Element ctorEl = trees.getElement(newClassPath);
+            if (ctorEl instanceof ExecutableElement exec) {
+                // For anonymous class `new Foo(args) { ... }`, javac synthesizes an anonymous <init>;
+                // resolve the superclass constructor matching the call arguments instead.
+                if (nc.getClassBody() != null) {
+                    Element superCtor = resolveConstructorByArity(trees, newClassPath, nc, exec);
+                    if (superCtor != null) {
+                        return superCtor;
+                    }
+                }
+                return exec;
+            }
+            // Fallback when javac couldn't attribute arguments yet: match constructor by argument count
+            Element fallbackCtor = resolveConstructorByArity(trees, newClassPath, nc, null);
+            if (fallbackCtor != null) {
+                return fallbackCtor;
+            }
+        }
+
         Element direct = trees.getElement(path);
         if (direct != null) {
             return direct;
         }
-        Tree leaf = path.getLeaf();
+        if (leaf instanceof MemberReferenceTree mr) {
+            Element fallback = resolveMemberReferenceFallback(trees, elements, path, mr);
+            if (fallback != null) {
+                return fallback;
+            }
+        }
         if (leaf instanceof ImportTree importTree && importTree.getQualifiedIdentifier() instanceof MemberSelectTree ms) {
             return SemanticTokensCollector.resolveImportMemberElement(
                     trees, elements, new TreePath(path, ms), ms, importTree);
@@ -1892,6 +2170,50 @@ public class JavaCompilerEngine {
         return null;
     }
 
+    private static Element resolveConstructorByArity(
+            Trees trees,
+            TreePath newClassPath,
+            NewClassTree nc,
+            ExecutableElement syntheticAnonCtor
+    ) {
+        Tree idTree = nc.getIdentifier();
+        TreePath idPath = new TreePath(newClassPath, idTree);
+        Element typeEl = trees.getElement(idPath);
+        if (!(typeEl instanceof TypeElement) && idTree instanceof ParameterizedTypeTree ptt) {
+            typeEl = trees.getElement(new TreePath(idPath, ptt.getType()));
+        }
+        if (!(typeEl instanceof TypeElement targetType)) {
+            return null;
+        }
+        int argCount = nc.getArguments() != null ? nc.getArguments().size() : 0;
+        List<String> synthParams = null;
+        if (syntheticAnonCtor != null) {
+            synthParams = new ArrayList<>(syntheticAnonCtor.getParameters().size());
+            for (VariableElement p : syntheticAnonCtor.getParameters()) {
+                synthParams.add(JarSourceResolver.simplifyTypeForMatch(p.asType().toString()));
+            }
+        }
+        ExecutableElement arityMatch = null;
+        for (Element enclosed : targetType.getEnclosedElements()) {
+            if (!(enclosed instanceof ExecutableElement ctor) || ctor.getKind() != ElementKind.CONSTRUCTOR) {
+                continue;
+            }
+            if (synthParams != null && ctor.getParameters().size() == synthParams.size()) {
+                List<String> ctorParams = new ArrayList<>(ctor.getParameters().size());
+                for (VariableElement p : ctor.getParameters()) {
+                    ctorParams.add(JarSourceResolver.simplifyTypeForMatch(p.asType().toString()));
+                }
+                if (JarSourceResolver.paramsMatch(ctorParams, synthParams)) {
+                    return ctor;
+                }
+            }
+            if (ctor.getParameters().size() == argCount && arityMatch == null) {
+                arityMatch = ctor;
+            }
+        }
+        return arityMatch;
+    }
+
     private static boolean isInsideImportPath(TreePath path) {
         TreePath cur = path.getParentPath();
         while (cur != null) {
@@ -1938,15 +2260,35 @@ public class JavaCompilerEngine {
         return best[0];
     }
 
+    static Position offsetToPosition(LineMap lm, long offset) {
+        if (lm == null || offset < 0) {
+            return new Position(0, 0);
+        }
+        long line1 = lm.getLineNumber(offset);
+        if (line1 <= 0) {
+            return new Position(0, 0);
+        }
+        long lineStart = lm.getStartPosition(line1);
+        int line = (int) (line1 - 1);
+        int col = lineStart >= 0
+                ? (int) Math.max(0, offset - lineStart)
+                : (int) Math.max(0, lm.getColumnNumber(offset) - 1);
+        return new Position(line, col);
+    }
+
     private static long toOffset(CompilationUnitTree unit, Position position) {
         LineMap lineMap = unit.getLineMap();
-        if (lineMap == null) {
+        if (lineMap == null || position == null) {
             return -1;
         }
         long targetLine = position.getLine() + 1L;
-        long targetCol = position.getCharacter() + 1L;
+        int targetChar = Math.max(0, position.getCharacter());
         try {
-            return lineMap.getPosition(targetLine, targetCol);
+            long lineStart = lineMap.getStartPosition(targetLine);
+            if (lineStart < 0) {
+                return -1;
+            }
+            return lineStart + targetChar;
         } catch (Exception e) {
             return -1;
         }
@@ -2135,7 +2477,9 @@ public class JavaCompilerEngine {
             if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
                 return snap.session();
             }
-            AnalysisSession fresh = createSessionFresh(targetUri, workspace, wsKey, null);
+            AnalysisSession fresh = createSessionFresh(
+                    targetUri, workspace, wsKey, null, new java.util.HashMap<>(openDocuments)
+            );
             if (sessionCache.size() >= 16) {
                 sessionCache.clear();
             }
@@ -2151,7 +2495,9 @@ public class JavaCompilerEngine {
     ) throws IOException {
         String wsKey = analysisScopeKey(workspace, targetUri);
         synchronized (compileLock) {
-            return createSessionFresh(targetUri, workspace, wsKey, candidateFiles);
+            return createSessionFresh(
+                    targetUri, workspace, wsKey, candidateFiles, new java.util.HashMap<>(openDocuments)
+            );
         }
     }
 
@@ -2161,8 +2507,12 @@ public class JavaCompilerEngine {
      * and same-package workspace {@code .java} files that use Lombok (typically 5–15 files instead of 300+),
      * keeping single-file analysis fast while supporting cross-file {@code @Data}/{@code @Getter}/{@code @Builder}.
      */
-    private List<Path> collectReferencedLombokSources(URI targetUri, WorkspaceContext workspace) {
-        String sourceText = readCurrentContent(targetUri);
+    private List<Path> collectReferencedLombokSources(
+            URI targetUri,
+            WorkspaceContext workspace,
+            Map<URI, String> documentSnapshot
+    ) {
+        String sourceText = readContentFromSnapshot(targetUri, documentSnapshot);
         if (sourceText == null) {
             return List.of();
         }
@@ -2183,36 +2533,62 @@ public class JavaCompilerEngine {
         java.util.ArrayDeque<Path> queue = new java.util.ArrayDeque<>();
 
         enqueueImportedWorkspaceSources(sourceText, srcRoots, visited, queue);
-        // Also check same-package sibling files
-        Path targetDir = Path.of(targetUri).getParent();
-        if (targetDir != null && Files.isDirectory(targetDir)) {
-            enqueueLombokFilesInDir(targetDir, visited, queue);
-        }
+        // Also check same-package sibling files actually referenced by simple name in sourceText
+        // across ALL source roots (handles multi-module split packages as well as same directory).
+        enqueueSamePackageSiblings(Path.of(targetUri), sourceText, srcRoots, visited, queue);
 
-        // BFS up to 2 hops (handles BaseEntity superclasses & entity references) with a safety cap
+        // Targeted BFS up to 6 hops (e.g. Controller -> Service -> SecurityUtils -> LoginUser -> SysUser -> SysRole -> BaseEntity).
+        // Because same-package siblings are filtered by simple-name mention, the queue stays compact and fast
+        // without starving transitive Lombok entities behind unrelated files in large entity packages.
         int hops = 0;
-        while (!queue.isEmpty() && result.size() < 64 && hops < 2) {
+        while (!queue.isEmpty() && result.size() < 256 && hops < 6) {
             int levelSize = queue.size();
-            for (int i = 0; i < levelSize && result.size() < 64; i++) {
+            for (int i = 0; i < levelSize && result.size() < 256; i++) {
                 Path p = queue.poll();
                 if (p == null) continue;
-                String content = readCurrentContent(normalizeUri(p.toUri()));
+                String content = readContentFromSnapshot(normalizeUri(p.toUri()), documentSnapshot);
                 if (content != null) {
                     if (content.contains("lombok.")) {
                         result.add(p);
                     }
-                    if (hops == 0) {
+                    if (hops < 5) {
                         enqueueImportedWorkspaceSources(content, srcRoots, visited, queue);
-                        Path parentDir = p.getParent();
-                        if (parentDir != null && Files.isDirectory(parentDir)) {
-                            enqueueLombokFilesInDir(parentDir, visited, queue);
-                        }
+                        enqueueSamePackageSiblings(p, content, srcRoots, visited, queue);
                     }
                 }
             }
             hops++;
         }
         return new ArrayList<>(result);
+    }
+
+    private void enqueueSamePackageSiblings(
+            Path filePath,
+            String sourceText,
+            List<Path> srcRoots,
+            Set<Path> visited,
+            java.util.ArrayDeque<Path> queue
+    ) {
+        String pkg = extractPackageName(sourceText);
+        if (pkg != null && !pkg.isEmpty()) {
+            String pkgRel = pkg.replace('.', '/');
+            for (Path root : srcRoots) {
+                Path dir = root.resolve(pkgRel);
+                if (Files.isDirectory(dir)) {
+                    enqueueReferencedSiblingFilesInDir(dir, sourceText, visited, queue);
+                }
+            }
+        } else {
+            Path parentDir = filePath != null ? filePath.getParent() : null;
+            if (parentDir != null && Files.isDirectory(parentDir)) {
+                enqueueReferencedSiblingFilesInDir(parentDir, sourceText, visited, queue);
+            }
+        }
+    }
+
+    private static String stripTrailingLineComment(String line) {
+        int idx = line.indexOf("//");
+        return idx >= 0 ? line.substring(0, idx) : line;
     }
 
     private void enqueueImportedWorkspaceSources(
@@ -2222,10 +2598,12 @@ public class JavaCompilerEngine {
             java.util.ArrayDeque<Path> queue
     ) {
         for (String line : sourceText.split("\n")) {
-            String t = line.strip();
+            String t = stripTrailingLineComment(line).strip();
             if (!t.startsWith("import ") || !t.endsWith(";")) {
                 if (t.startsWith("public class ") || t.startsWith("class ")
-                        || t.startsWith("public interface ") || t.startsWith("public enum ")) {
+                        || t.startsWith("public interface ") || t.startsWith("public enum ")
+                        || t.startsWith("public record ") || t.startsWith("public abstract class ")
+                        || t.startsWith("public final class ")) {
                     break;
                 }
                 continue;
@@ -2247,18 +2625,11 @@ public class JavaCompilerEngine {
                 for (Path root : srcRoots) {
                     Path dir = root.resolve(pkgRel);
                     if (Files.isDirectory(dir)) {
-                        enqueueLombokFilesInDir(dir, visited, queue);
+                        enqueueReferencedSiblingFilesInDir(dir, sourceText, visited, queue);
                     }
                 }
             } else {
-                String relJava = imp.replace('.', '/') + ".java";
-                for (Path root : srcRoots) {
-                    Path candidate = root.resolve(relJava);
-                    if (Files.isRegularFile(candidate) && visited.add(candidate.toAbsolutePath().normalize())) {
-                        queue.add(candidate.toAbsolutePath().normalize());
-                        break;
-                    }
-                }
+                enqueueWorkspaceTypeSource(imp, srcRoots, visited, queue);
             }
         }
         // Also catch inline fully-qualified class references in the body (e.g. `com.foo.bar.MyEntity`)
@@ -2269,24 +2640,65 @@ public class JavaCompilerEngine {
                     || fqn.startsWith("org.springframework.") || fqn.startsWith("lombok.")) {
                 continue;
             }
-            String relJava = fqn.replace('.', '/') + ".java";
+            enqueueWorkspaceTypeSource(fqn, srcRoots, visited, queue);
+        }
+    }
+
+    /**
+     * Resolves a workspace {@code .java} file for {@code typeFqn}, walking up enclosing segments
+     * to support nested/inner class imports (e.g. {@code com.foo.Outer.Inner} -> {@code Outer.java}).
+     */
+    private void enqueueWorkspaceTypeSource(
+            String typeFqn,
+            List<Path> srcRoots,
+            Set<Path> visited,
+            java.util.ArrayDeque<Path> queue
+    ) {
+        String current = typeFqn;
+        while (current != null && !current.isEmpty()) {
+            String relJava = current.replace('.', '/') + ".java";
             for (Path root : srcRoots) {
                 Path candidate = root.resolve(relJava);
-                if (Files.isRegularFile(candidate) && visited.add(candidate.toAbsolutePath().normalize())) {
-                    queue.add(candidate.toAbsolutePath().normalize());
-                    break;
+                if (Files.isRegularFile(candidate)) {
+                    Path norm = candidate.toAbsolutePath().normalize();
+                    if (visited.add(norm)) {
+                        queue.add(norm);
+                    }
+                    return;
                 }
             }
+            int lastDot = current.lastIndexOf('.');
+            if (lastDot <= 0) {
+                return;
+            }
+            // Only walk up if the dropped segment looks like a nested type or member (starts with uppercase or is after a type)
+            String parent = current.substring(0, lastDot);
+            int parentLastDot = parent.lastIndexOf('.');
+            String parentLastSeg = parentLastDot >= 0 ? parent.substring(parentLastDot + 1) : parent;
+            if (parentLastSeg.isEmpty() || !Character.isUpperCase(parentLastSeg.charAt(0))) {
+                return;
+            }
+            current = parent;
         }
     }
 
     private static final java.util.regex.Pattern INLINE_FQN_PATTERN =
             java.util.regex.Pattern.compile("\\b[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+\\.[A-Z][A-Za-z0-9_]*\\b");
 
-    private void enqueueLombokFilesInDir(Path dir, Set<Path> visited, java.util.ArrayDeque<Path> queue) {
+    private void enqueueReferencedSiblingFilesInDir(
+            Path dir,
+            String referencingSource,
+            Set<Path> visited,
+            java.util.ArrayDeque<Path> queue
+    ) {
         try (var stream = Files.list(dir)) {
             stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".java"))
                     .forEach(p -> {
+                        String fileName = p.getFileName().toString();
+                        String simpleName = fileName.substring(0, fileName.length() - 5);
+                        if (referencingSource != null && !referencingSource.contains(simpleName)) {
+                            return;
+                        }
                         Path norm = p.toAbsolutePath().normalize();
                         if (visited.add(norm)) {
                             queue.add(norm);
@@ -2316,7 +2728,8 @@ public class JavaCompilerEngine {
             URI targetUri,
             WorkspaceContext workspace,
             String wsKey,
-            List<Path> extraSourceFiles
+            List<Path> extraSourceFiles,
+            Map<URI, String> documentSnapshot
     ) throws IOException {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
@@ -2354,7 +2767,7 @@ public class JavaCompilerEngine {
             List<Path> processorPath = workspace != null
                     ? workspaceIndex.collectAnnotationProcessorPath(workspace, targetModule)
                     : List.of();
-            List<File> lombokJars = collectLombokProcessorJars(processorPath);
+            List<File> lombokJars = resolveInProcessLombokProcessorJars(processorPath);
             if (!lombokJars.isEmpty()) {
                 baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
             }
@@ -2373,32 +2786,43 @@ public class JavaCompilerEngine {
         }
 
         Map<String, VirtualJavaStub> kotlinStubs = collectKotlinStubsForModule(workspace, targetModule);
-        JavaFileManager fileManager = new InMemorySourceFileManager(baseFileManager, openDocuments, kotlinStubs);
+        JavaFileManager fileManager = new InMemorySourceFileManager(baseFileManager, documentSnapshot, kotlinStubs);
 
         List<JavaFileObject> compilationUnits = new ArrayList<>();
         if (extraSourceFiles == null) {
             // Fast single-file compilation mode (with SOURCE_PATH lazy resolution for sibling files),
             // plus directly referenced Lombok workspace files so javac runs Lombok APT on cross-file @Data entities.
-            compilationUnits.add(toJavaFileObject(targetUri, Path.of(targetUri)));
+            compilationUnits.add(toJavaFileObject(targetUri, Path.of(targetUri), documentSnapshot));
             if (workspace != null) {
-                for (Path lombokSrc : collectReferencedLombokSources(targetUri, workspace)) {
+                for (Path lombokSrc : collectReferencedLombokSources(targetUri, workspace, documentSnapshot)) {
                     URI srcUri = normalizeUri(lombokSrc.toUri());
                     if (!srcUri.equals(targetUri)) {
-                        compilationUnits.add(toJavaFileObject(srcUri, lombokSrc));
+                        compilationUnits.add(toJavaFileObject(srcUri, lombokSrc, documentSnapshot));
                     }
                 }
             }
         } else {
+            Set<URI> addedUris = new java.util.HashSet<>();
             boolean targetIncluded = false;
             for (Path srcPath : extraSourceFiles) {
                 URI srcUri = normalizeUri(srcPath.toUri());
                 if (srcUri.equals(targetUri)) {
                     targetIncluded = true;
                 }
-                compilationUnits.add(toJavaFileObject(srcUri, srcPath));
+                if (addedUris.add(srcUri)) {
+                    compilationUnits.add(toJavaFileObject(srcUri, srcPath, documentSnapshot));
+                }
             }
-            if (!targetIncluded) {
-                compilationUnits.add(toJavaFileObject(targetUri, Path.of(targetUri)));
+            if (!targetIncluded && addedUris.add(targetUri)) {
+                compilationUnits.add(toJavaFileObject(targetUri, Path.of(targetUri), documentSnapshot));
+            }
+            if (workspace != null) {
+                for (Path lombokSrc : collectReferencedLombokSources(targetUri, workspace, documentSnapshot)) {
+                    URI srcUri = normalizeUri(lombokSrc.toUri());
+                    if (addedUris.add(srcUri)) {
+                        compilationUnits.add(toJavaFileObject(srcUri, lombokSrc, documentSnapshot));
+                    }
+                }
             }
         }
 
@@ -2411,7 +2835,7 @@ public class JavaCompilerEngine {
         List<Path> processorPath = workspace != null
                 ? workspaceIndex.collectAnnotationProcessorPath(workspace, targetModule)
                 : List.of();
-        List<File> lombokJars = collectLombokProcessorJars(processorPath);
+        List<File> lombokJars = resolveInProcessLombokProcessorJars(processorPath);
         boolean hasLiveProcessors = !lombokJars.isEmpty();
         if (hasLiveProcessors) {
             baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
@@ -2434,24 +2858,60 @@ public class JavaCompilerEngine {
                 null, fileManager, diagnostics, options, null, compilationUnits
         );
         Iterable<? extends CompilationUnitTree> parsedUnits;
+        boolean parseErrorsPresent = false;
+        boolean annotationProcessingFallback = false;
         try {
             parsedUnits = task.parse();
+            parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
             task.analyze();
         } catch (Throwable aptFailure) {
             if (!hasLiveProcessors) {
                 throw aptFailure;
             }
-            // Graceful fallback if a legacy annotation processor is incompatible with runtime JDK
-            System.err.println("[kb-java-server] Annotation processing failed, falling back to -proc:none: "
-                    + aptFailure.getMessage());
-            diagnostics = new DiagnosticCollector<>();
-            List<String> fallbackOpts = new ArrayList<>(baseOptions);
-            fallbackOpts.add("-proc:none");
-            task = (JavacTask) compiler.getTask(
-                    null, fileManager, diagnostics, fallbackOpts, null, compilationUnits
-            );
-            parsedUnits = task.parse();
-            task.analyze();
+            // Retry with bundled Lombok JAR if we were running a project-provided Lombok JAR that is incompatible with runtime JDK
+            Path bundledLombok = findBundledLombokJar();
+            boolean alreadyUsingBundled = bundledLombok != null
+                    && lombokJars.size() == 1
+                    && lombokJars.get(0).toPath().toAbsolutePath().normalize().equals(bundledLombok);
+            if (bundledLombok != null && !alreadyUsingBundled) {
+                try {
+                    baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, List.of(bundledLombok.toFile()));
+                    diagnostics = new DiagnosticCollector<>();
+                    task = (JavacTask) compiler.getTask(
+                            null, fileManager, diagnostics, options, null, compilationUnits
+                    );
+                    parsedUnits = task.parse();
+                    parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
+                    task.analyze();
+                } catch (Throwable bundledFailure) {
+                    System.err.println("[kb-java-server] Annotation processing failed (bundled retry), falling back to -proc:none: "
+                            + bundledFailure.getMessage());
+                    annotationProcessingFallback = true;
+                    diagnostics = new DiagnosticCollector<>();
+                    List<String> fallbackOpts = new ArrayList<>(baseOptions);
+                    fallbackOpts.add("-proc:none");
+                    task = (JavacTask) compiler.getTask(
+                            null, fileManager, diagnostics, fallbackOpts, null, compilationUnits
+                    );
+                    parsedUnits = task.parse();
+                    parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
+                    task.analyze();
+                }
+            } else {
+                // Graceful fallback if a legacy annotation processor is incompatible with runtime JDK
+                System.err.println("[kb-java-server] Annotation processing failed, falling back to -proc:none: "
+                        + aptFailure.getMessage());
+                annotationProcessingFallback = true;
+                diagnostics = new DiagnosticCollector<>();
+                List<String> fallbackOpts = new ArrayList<>(baseOptions);
+                fallbackOpts.add("-proc:none");
+                task = (JavacTask) compiler.getTask(
+                        null, fileManager, diagnostics, fallbackOpts, null, compilationUnits
+                );
+                parsedUnits = task.parse();
+                parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
+                task.analyze();
+            }
         }
 
         return new AnalysisSession(
@@ -2461,7 +2921,9 @@ public class JavaCompilerEngine {
                 Trees.instance(task),
                 task.getElements(),
                 task.getTypes(),
-                kotlinStubs
+                kotlinStubs,
+                parseErrorsPresent,
+                annotationProcessingFallback
         );
     }
 
@@ -2521,14 +2983,11 @@ public class JavaCompilerEngine {
                 return Optional.empty();
             }
 
-            String symbolName = element.getKind() == ElementKind.CONSTRUCTOR
-                    ? element.getEnclosingElement().getSimpleName().toString()
-                    : element.getSimpleName().toString();
             String lombokFieldFallback = element instanceof ExecutableElement exec
                     ? extractAccessorFieldName(exec.getSimpleName().toString())
                     : null;
 
-            Range range = locateDeclarationInSingleSource(srcUri, content, element.getKind(), symbolName, lombokFieldFallback);
+            Range range = locateDeclarationInSingleSource(srcUri, content, element, lombokFieldFallback);
             return Optional.of(new Location(srcUri.toString(), range));
         } catch (Exception ignored) {
             return Optional.empty();
@@ -2538,14 +2997,30 @@ public class JavaCompilerEngine {
     private static Range locateDeclarationInSingleSource(
             URI uri,
             String source,
-            ElementKind kind,
-            String symbolName,
+            Element element,
             String lombokFieldFallback
     ) {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
             return new Range(new Position(0, 0), new Position(0, 0));
         }
+        ElementKind kind = element.getKind();
+        String ownerSimple = element.getEnclosingElement() != null
+                ? element.getEnclosingElement().getSimpleName().toString()
+                : "";
+        String symbolName = kind == ElementKind.CONSTRUCTOR
+                ? ownerSimple
+                : element.getSimpleName().toString();
+        List<String> expectedParamTypes = null;
+        if ((kind == ElementKind.CONSTRUCTOR || kind == ElementKind.METHOD)
+                && element instanceof ExecutableElement exec) {
+            expectedParamTypes = new ArrayList<>(exec.getParameters().size());
+            for (VariableElement p : exec.getParameters()) {
+                expectedParamTypes.add(JarSourceResolver.simplifyTypeForMatch(p.asType().toString()));
+            }
+        }
+        final List<String> targetParams = expectedParamTypes;
+
         JavaFileObject fileObj = new SimpleJavaFileObject(uri, JavaFileObject.Kind.SOURCE) {
             @Override
             public CharSequence getCharContent(boolean ignoreEncodingErrors) {
@@ -2557,11 +3032,14 @@ public class JavaCompilerEngine {
             Trees trees = Trees.instance(task);
             SourcePositions positions = trees.getSourcePositions();
             final Range[] exactMatch = new Range[1];
+            final Range[] arityMatch = new Range[1];
+            final Range[] firstMethodMatch = new Range[1];
             final Range[] fieldFallbackMatch = new Range[1];
             final Range[] classFallbackMatch = new Range[1];
 
             for (CompilationUnitTree unit : task.parse()) {
                 LineMap lm = unit.getLineMap();
+                java.util.Deque<String> ownerStack = new java.util.ArrayDeque<>();
                 new TreeScanner<Void, Void>() {
                     @Override
                     public Void visitClass(ClassTree node, Void unused) {
@@ -2576,17 +3054,46 @@ public class JavaCompilerEngine {
                                 classFallbackMatch[0] = r;
                             }
                         }
-                        return super.visitClass(node, unused);
+                        ownerStack.push(n);
+                        try {
+                            return super.visitClass(node, unused);
+                        } finally {
+                            ownerStack.pop();
+                        }
                     }
 
                     @Override
                     public Void visitMethod(MethodTree node, Void unused) {
+                        String currentOwner = ownerStack.isEmpty() ? "" : ownerStack.peek();
+                        if (!ownerSimple.isEmpty() && !ownerSimple.equals(currentOwner)) {
+                            return super.visitMethod(node, unused);
+                        }
                         String n = node.getName().toString();
                         boolean isCtor = "<init>".equals(n);
-                        if (isCtor && kind == ElementKind.CONSTRUCTOR && exactMatch[0] == null) {
-                            exactMatch[0] = findDeclNameRange(unit, node, positions, lm, source, symbolName);
-                        } else if (!isCtor && symbolName.equals(n) && kind == ElementKind.METHOD && exactMatch[0] == null) {
-                            exactMatch[0] = findDeclNameRange(unit, node, positions, lm, source, n);
+                        boolean matchesKindAndName = (isCtor && kind == ElementKind.CONSTRUCTOR)
+                                || (!isCtor && symbolName.equals(n) && kind == ElementKind.METHOD);
+                        if (matchesKindAndName) {
+                            Range r = findDeclNameRange(unit, node, positions, lm, source, isCtor ? symbolName : n);
+                            if (firstMethodMatch[0] == null) {
+                                firstMethodMatch[0] = r;
+                            }
+                            if (targetParams != null) {
+                                List<String> declParams = new ArrayList<>(node.getParameters().size());
+                                for (VariableTree p : node.getParameters()) {
+                                    String rawType = p.getType() != null ? p.getType().toString() : "";
+                                    declParams.add(JarSourceResolver.simplifyTypeForMatch(rawType));
+                                }
+                                if (declParams.size() == targetParams.size()) {
+                                    if (arityMatch[0] == null) {
+                                        arityMatch[0] = r;
+                                    }
+                                    if (exactMatch[0] == null && JarSourceResolver.paramsMatch(declParams, targetParams)) {
+                                        exactMatch[0] = r;
+                                    }
+                                }
+                            } else if (exactMatch[0] == null) {
+                                exactMatch[0] = r;
+                            }
                         }
                         return super.visitMethod(node, unused);
                     }
@@ -2609,6 +3116,8 @@ public class JavaCompilerEngine {
                 }.scan(unit, null);
             }
             if (exactMatch[0] != null) return exactMatch[0];
+            if (arityMatch[0] != null) return arityMatch[0];
+            if (firstMethodMatch[0] != null) return firstMethodMatch[0];
             if (fieldFallbackMatch[0] != null) return fieldFallbackMatch[0];
             if (classFallbackMatch[0] != null) return classFallbackMatch[0];
         } catch (Exception ignored) {
@@ -2693,7 +3202,7 @@ public class JavaCompilerEngine {
             boolean includeStubs = location == StandardLocation.SOURCE_PATH
                     && kinds.contains(JavaFileObject.Kind.SOURCE)
                     && !kotlinStubs.isEmpty();
-            if (!kinds.contains(JavaFileObject.Kind.SOURCE) || (openDocuments.isEmpty() && !includeStubs)) {
+            if (!kinds.contains(JavaFileObject.Kind.SOURCE)) {
                 return base;
             }
             List<JavaFileObject> wrapped = new ArrayList<>();
@@ -2739,14 +3248,25 @@ public class JavaCompilerEngine {
             }
             URI uri = normalizeUri(jfo.toUri());
             String inMem = openDocuments.get(uri);
-            if (inMem == null) {
-                return jfo;
+            if (inMem != null) {
+                return new InMemoryJavaFileObject(jfo, inMem);
             }
-            return new InMemoryJavaFileObject(jfo, inMem);
+            // Bypass StandardJavaFileManager's internal contentCache (which does not invalidate on disk writes)
+            // so newly created or edited-and-closed sibling .java files are always read fresh from disk.
+            if ("file".equalsIgnoreCase(uri.getScheme())) {
+                return new FreshDiskJavaFileObject(jfo, Path.of(uri));
+            }
+            return jfo;
         }
 
         private static JavaFileObject unwrap(JavaFileObject jfo) {
-            return jfo instanceof InMemoryJavaFileObject mem ? mem.delegate() : jfo;
+            if (jfo instanceof InMemoryJavaFileObject mem) {
+                return mem.delegate();
+            }
+            if (jfo instanceof FreshDiskJavaFileObject disk) {
+                return disk.delegate();
+            }
+            return jfo;
         }
 
         static final class VirtualStubJavaFileObject extends SimpleJavaFileObject {
@@ -2782,6 +3302,69 @@ public class JavaCompilerEngine {
             @Override
             public CharSequence getCharContent(boolean ignoreEncodingErrors) {
                 return content;
+            }
+
+            @Override
+            public java.io.Reader openReader(boolean ignoreEncodingErrors) {
+                return new java.io.StringReader(content);
+            }
+
+            @Override
+            public java.io.InputStream openInputStream() {
+                return new java.io.ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8));
+            }
+
+            @Override
+            public long getLastModified() {
+                return System.currentTimeMillis();
+            }
+        }
+
+        private static final class FreshDiskJavaFileObject extends ForwardingJavaFileObject<JavaFileObject> {
+            private final Path path;
+
+            FreshDiskJavaFileObject(JavaFileObject delegate, Path path) {
+                super(delegate);
+                this.path = path;
+            }
+
+            JavaFileObject delegate() {
+                return fileObject;
+            }
+
+            @Override
+            public CharSequence getCharContent(boolean ignoreEncodingErrors) throws IOException {
+                if (Files.isRegularFile(path)) {
+                    return Files.readString(path, StandardCharsets.UTF_8);
+                }
+                return super.getCharContent(ignoreEncodingErrors);
+            }
+
+            @Override
+            public java.io.Reader openReader(boolean ignoreEncodingErrors) throws IOException {
+                if (Files.isRegularFile(path)) {
+                    return Files.newBufferedReader(path, StandardCharsets.UTF_8);
+                }
+                return super.openReader(ignoreEncodingErrors);
+            }
+
+            @Override
+            public java.io.InputStream openInputStream() throws IOException {
+                if (Files.isRegularFile(path)) {
+                    return Files.newInputStream(path);
+                }
+                return super.openInputStream();
+            }
+
+            @Override
+            public long getLastModified() {
+                try {
+                    if (Files.isRegularFile(path)) {
+                        return Files.getLastModifiedTime(path).toMillis();
+                    }
+                } catch (IOException ignored) {
+                }
+                return super.getLastModified();
             }
         }
     }
@@ -2862,6 +3445,90 @@ public class JavaCompilerEngine {
         return null;
     }
 
+    private static volatile Path cachedBundledLombokJar;
+    private static volatile boolean bundledLombokSearched;
+
+    /**
+     * Resolves the Lombok processor JAR(s) to use for in-process {@code javac} runs.
+     * User projects often declare older Lombok versions (e.g. 1.18.16-1.18.36) in {@code pom.xml}
+     * that crash on newer server JDKs (e.g. JDK 25 {@code TypeTag.UNKNOWN}). When the project uses
+     * Lombok and a newer bundled Lombok JAR is available on the server runtime classpath, we prefer
+     * the bundled processor JAR while keeping the project's own JAR on {@code CLASS_PATH}.
+     */
+    private List<File> resolveInProcessLombokProcessorJars(List<Path> processorPath) {
+        List<File> projectLombokJars = collectLombokProcessorJars(processorPath);
+        if (projectLombokJars.isEmpty()) {
+            return List.of();
+        }
+        Path bundled = findBundledLombokJar();
+        if (bundled == null) {
+            return projectLombokJars;
+        }
+        int[] bundledVer = parseLombokVersion(bundled);
+        int[] highestProjectVer = null;
+        for (File jar : projectLombokJars) {
+            int[] ver = parseLombokVersion(jar.toPath());
+            if (ver != null && (highestProjectVer == null || compareVersions(ver, highestProjectVer) > 0)) {
+                highestProjectVer = ver;
+            }
+        }
+        if (bundledVer != null && (highestProjectVer == null || compareVersions(bundledVer, highestProjectVer) >= 0)) {
+            return List.of(bundled.toFile());
+        }
+        return projectLombokJars;
+    }
+
+    private static Path findBundledLombokJar() {
+        if (bundledLombokSearched) {
+            return cachedBundledLombokJar;
+        }
+        bundledLombokSearched = true;
+        try {
+            Class<?> mainClass = Class.forName("lombok.launch.Main", false, JavaCompilerEngine.class.getClassLoader());
+            var codeSource = mainClass.getProtectionDomain() != null
+                    ? mainClass.getProtectionDomain().getCodeSource()
+                    : null;
+            if (codeSource != null && codeSource.getLocation() != null) {
+                Path jarPath = Path.of(codeSource.getLocation().toURI()).toAbsolutePath().normalize();
+                if (Files.isRegularFile(jarPath) && jarPath.toString().endsWith(".jar")) {
+                    cachedBundledLombokJar = jarPath;
+                    return jarPath;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static final java.util.regex.Pattern LOMBOK_VERSION_PATTERN =
+            java.util.regex.Pattern.compile("lombok[-_]?(\\d+)\\.(\\d+)\\.(\\d+)");
+
+    private static int[] parseLombokVersion(Path jarPath) {
+        if (jarPath == null) {
+            return null;
+        }
+        String name = jarPath.getFileName().toString();
+        java.util.regex.Matcher m = LOMBOK_VERSION_PATTERN.matcher(name);
+        if (m.find()) {
+            return new int[]{
+                    Integer.parseInt(m.group(1)),
+                    Integer.parseInt(m.group(2)),
+                    Integer.parseInt(m.group(3))
+            };
+        }
+        return null;
+    }
+
+    private static int compareVersions(int[] a, int[] b) {
+        int len = Math.min(a.length, b.length);
+        for (int i = 0; i < len; i++) {
+            if (a[i] != b[i]) {
+                return Integer.compare(a[i], b[i]);
+            }
+        }
+        return Integer.compare(a.length, b.length);
+    }
+
     private List<File> collectLombokProcessorJars(List<Path> processorPath) {
         List<File> result = new ArrayList<>();
         for (Path p : processorPath) {
@@ -2928,8 +3595,22 @@ public class JavaCompilerEngine {
         return createMultiFileSession(normalizedUri, candidates, workspace);
     }
 
+    private String readContentFromSnapshot(URI normalizedUri, Map<URI, String> documentSnapshot) {
+        if (documentSnapshot != null) {
+            String inMem = documentSnapshot.get(normalizedUri);
+            if (inMem != null) {
+                return inMem;
+            }
+        }
+        return readCurrentContent(normalizedUri);
+    }
+
     private JavaFileObject toJavaFileObject(URI uri, Path path) {
-        String inMemory = openDocuments.get(uri);
+        return toJavaFileObject(uri, path, openDocuments);
+    }
+
+    private JavaFileObject toJavaFileObject(URI uri, Path path, Map<URI, String> documentSnapshot) {
+        String inMemory = documentSnapshot != null ? documentSnapshot.get(uri) : openDocuments.get(uri);
         if (inMemory != null) {
             return new SimpleJavaFileObject(uri, JavaFileObject.Kind.SOURCE) {
                 @Override
@@ -3309,6 +3990,7 @@ public class JavaCompilerEngine {
             CompletionItem item = new CompletionItem(entry.simpleName());
             item.setKind(CompletionItemKind.Interface);
             item.setDetail("@" + entry.fqn());
+            setPackageLabelDetails(item, entry.packageName());
             item.setFilterText(entry.simpleName());
             item.setSortText(String.format("00_%02d_%s", rank++, entry.simpleName()));
 
@@ -3332,6 +4014,338 @@ public class JavaCompilerEngine {
         return items;
     }
 
+    private record AnnotationAttrContext(
+            String annotationName,
+            String prefix,
+            Set<String> usedAttributes
+    ) {
+    }
+
+    private List<CompletionItem> completeAnnotationAttributes(
+            URI normalizedUri,
+            String source,
+            Position position,
+            int lineIdx,
+            int col,
+            String lineText
+    ) {
+        int cursorOffset = positionToStringOffset(source, position);
+        if (cursorOffset < 0) {
+            return null;
+        }
+        AnnotationAttrContext ctx = detectAnnotationAttributeContext(source, cursorOffset);
+        if (ctx == null) {
+            return null;
+        }
+
+        Path targetPath = Path.of(normalizedUri);
+        WorkspaceContext workspace = isVirtualUri(normalizedUri)
+                ? null
+                : workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+        try (AnalysisSession session = createSession(normalizedUri, workspace)) {
+            if (session == null) {
+                return List.of();
+            }
+            TypeElement annoType = resolveAnnotationTypeElement(session, normalizedUri, source, ctx.annotationName());
+            if (annoType == null || annoType.getKind() != ElementKind.ANNOTATION_TYPE) {
+                return List.of();
+            }
+
+            String prefix = ctx.prefix();
+            int wordStart = Math.max(0, col - prefix.length());
+            int wordEnd = col;
+            if (!prefix.isEmpty()) {
+                while (wordEnd < lineText.length() && Character.isJavaIdentifierPart(lineText.charAt(wordEnd))) {
+                    wordEnd++;
+                }
+            }
+            Range replaceRange = new Range(new Position(lineIdx, wordStart), new Position(lineIdx, wordEnd));
+            String afterWord = lineText.substring(wordEnd).stripLeading();
+            boolean hasFollowingEquals = afterWord.startsWith("=");
+
+            List<CompletionItem> items = new ArrayList<>();
+            for (Element enclosed : annoType.getEnclosedElements()) {
+                if (!(enclosed instanceof ExecutableElement exec)
+                        || exec.getKind() != ElementKind.METHOD
+                        || !exec.getParameters().isEmpty()) {
+                    continue;
+                }
+                String attrName = exec.getSimpleName().toString();
+                if (ctx.usedAttributes().contains(attrName)) {
+                    continue;
+                }
+                int matchScore = prefix.isEmpty() ? 0 : CamelCaseMatcher.matchScore(attrName, prefix);
+                if (matchScore < 0) {
+                    continue;
+                }
+
+                TypeMirror retType = exec.getReturnType();
+                String retTypeStr = retType.toString();
+                boolean required = exec.getDefaultValue() == null;
+
+                String insertText;
+                boolean isSnippet = !hasFollowingEquals;
+                if (hasFollowingEquals) {
+                    insertText = attrName;
+                } else if (retType.getKind() == javax.lang.model.type.TypeKind.ARRAY) {
+                    insertText = attrName + " = {$1}";
+                } else if ("java.lang.String".equals(retTypeStr)) {
+                    insertText = attrName + " = \"$1\"";
+                } else if (retTypeStr.startsWith("java.lang.Class")) {
+                    insertText = attrName + " = $1.class";
+                } else {
+                    insertText = attrName + " = $1";
+                }
+
+                CompletionItem item = new CompletionItem(attrName);
+                item.setKind(CompletionItemKind.Property);
+                String detailType = simplifyTypeName(retTypeStr);
+                item.setDetail(required
+                        ? detailType + " (required)"
+                        : detailType + " (default " + exec.getDefaultValue() + ")");
+                item.setFilterText(attrName);
+                item.setInsertText(insertText);
+                if (isSnippet) {
+                    item.setInsertTextFormat(InsertTextFormat.Snippet);
+                }
+                item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, insertText)));
+                item.setSortText(String.format("%s_%04d_%s", required ? "00" : "01", Math.min(9999, matchScore), attrName));
+                items.add(item);
+            }
+            items.sort(Comparator.comparing(CompletionItem::getSortText));
+            return items;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private TypeElement resolveAnnotationTypeElement(
+            AnalysisSession session,
+            URI normalizedUri,
+            String source,
+            String annotationName
+    ) {
+        if (annotationName == null || annotationName.isBlank()) {
+            return null;
+        }
+        Elements elements = session.elements;
+        if (annotationName.contains(".")) {
+            return elements.getTypeElement(annotationName);
+        }
+        Set<String> imports = extractExistingImports(source);
+        String suffix = "." + annotationName;
+        for (String imp : imports) {
+            if (!imp.startsWith("static ") && imp.endsWith(suffix)) {
+                TypeElement te = elements.getTypeElement(imp);
+                if (te != null) {
+                    return te;
+                }
+            }
+        }
+        String currentPkg = extractPackageName(source);
+        if (!currentPkg.isEmpty()) {
+            TypeElement samePkg = elements.getTypeElement(currentPkg + "." + annotationName);
+            if (samePkg != null) {
+                return samePkg;
+            }
+        }
+        for (String imp : imports) {
+            if (!imp.startsWith("static ") && imp.endsWith(".*")) {
+                String pkg = imp.substring(0, imp.length() - 2);
+                TypeElement te = elements.getTypeElement(pkg + "." + annotationName);
+                if (te != null) {
+                    return te;
+                }
+            }
+        }
+        TypeElement javaLang = elements.getTypeElement("java.lang." + annotationName);
+        if (javaLang != null) {
+            return javaLang;
+        }
+        if (globalClassIndex != null) {
+            List<GlobalClassIndex.ClassEntry> entries = globalClassIndex.findExactBySimpleName(
+                    annotationName,
+                    visibleSourceRootsForFile(normalizedUri),
+                    visibleJarsForFile(normalizedUri)
+            );
+            for (GlobalClassIndex.ClassEntry entry : entries) {
+                if (entry.isAnnotation()) {
+                    TypeElement te = elements.getTypeElement(entry.fqn());
+                    if (te != null) {
+                        return te;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static AnnotationAttrContext detectAnnotationAttributeContext(String source, int cursorOffset) {
+        if (source == null || cursorOffset <= 0 || cursorOffset > source.length()) {
+            return null;
+        }
+        // Scan backwards from cursorOffset to find the enclosing unmatched '('
+        int parenDepth = 0;
+        int braceDepth = 0;
+        boolean inString = false;
+        boolean inChar = false;
+        int openParenIdx = -1;
+
+        for (int i = cursorOffset - 1; i >= 0; i--) {
+            char c = source.charAt(i);
+            if (inString) {
+                if (c == '"' && !isEscapedBackwards(source, i)) {
+                    inString = false;
+                }
+                continue;
+            }
+            if (inChar) {
+                if (c == '\'' && !isEscapedBackwards(source, i)) {
+                    inChar = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+                continue;
+            }
+            if (c == '\'') {
+                inChar = true;
+                continue;
+            }
+            if (c == ')') {
+                parenDepth++;
+            } else if (c == '(') {
+                if (parenDepth == 0) {
+                    if (braceDepth > 0) {
+                        // Cursor is inside an array initializer `{...}` -> attribute value, not attribute name
+                        return null;
+                    }
+                    openParenIdx = i;
+                    break;
+                }
+                parenDepth--;
+            } else if (c == '}') {
+                braceDepth++;
+            } else if (c == '{') {
+                if (braceDepth == 0) {
+                    return null;
+                }
+                braceDepth--;
+            } else if (c == ';' && parenDepth == 0 && braceDepth == 0) {
+                return null;
+            }
+        }
+        if (openParenIdx < 1) {
+            return null;
+        }
+
+        // Verify that `@AnnotationName` immediately precedes `(`
+        int nameEnd = openParenIdx;
+        while (nameEnd > 0 && Character.isWhitespace(source.charAt(nameEnd - 1))) {
+            nameEnd--;
+        }
+        int nameStart = nameEnd;
+        while (nameStart > 0) {
+            char c = source.charAt(nameStart - 1);
+            if (Character.isJavaIdentifierPart(c) || c == '.') {
+                nameStart--;
+            } else {
+                break;
+            }
+        }
+        if (nameStart == nameEnd || nameStart == 0) {
+            return null;
+        }
+        int atPos = nameStart - 1;
+        while (atPos > 0 && Character.isWhitespace(source.charAt(atPos))) {
+            atPos--;
+        }
+        if (source.charAt(atPos) != '@') {
+            return null;
+        }
+        String annotationName = source.substring(nameStart, nameEnd);
+        if (annotationName.isEmpty() || !Character.isJavaIdentifierStart(annotationName.charAt(0))) {
+            return null;
+        }
+
+        // Parse top-level comma-separated segments inside `( ... cursor`
+        String inside = source.substring(openParenIdx + 1, cursorOffset);
+        Set<String> usedAttrs = new java.util.HashSet<>();
+        int segStart = 0;
+        int pDepth = 0;
+        int bDepth = 0;
+        boolean str = false;
+        boolean chr = false;
+        for (int i = 0; i < inside.length(); i++) {
+            char c = inside.charAt(i);
+            if (str) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '"') {
+                    str = false;
+                }
+                continue;
+            }
+            if (chr) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '\'') {
+                    chr = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                str = true;
+            } else if (c == '\'') {
+                chr = true;
+            } else if (c == '(') {
+                pDepth++;
+            } else if (c == ')') {
+                pDepth = Math.max(0, pDepth - 1);
+            } else if (c == '{') {
+                bDepth++;
+            } else if (c == '}') {
+                bDepth = Math.max(0, bDepth - 1);
+            } else if (c == ',' && pDepth == 0 && bDepth == 0) {
+                String seg = inside.substring(segStart, i).trim();
+                int eq = seg.indexOf('=');
+                if (eq > 0) {
+                    String attr = seg.substring(0, eq).trim();
+                    if (!attr.isEmpty()) {
+                        usedAttrs.add(attr);
+                    }
+                }
+                segStart = i + 1;
+            }
+        }
+        if (str || chr || pDepth > 0 || bDepth > 0) {
+            return null;
+        }
+
+        String currentSeg = inside.substring(segStart);
+        if (currentSeg.indexOf('=') >= 0) {
+            // Cursor is on the right-hand side of `=` (attribute value)
+            return null;
+        }
+        String prefix = currentSeg.stripLeading();
+        for (int i = 0; i < prefix.length(); i++) {
+            char c = prefix.charAt(i);
+            if (i == 0 ? !Character.isJavaIdentifierStart(c) : !Character.isJavaIdentifierPart(c)) {
+                return null;
+            }
+        }
+        return new AnnotationAttrContext(annotationName, prefix, usedAttrs);
+    }
+
+    private static boolean isEscapedBackwards(String s, int quoteIdx) {
+        int backslashes = 0;
+        for (int i = quoteIdx - 1; i >= 0 && s.charAt(i) == '\\'; i--) {
+            backslashes++;
+        }
+        return (backslashes & 1) == 1;
+    }
+
     private static int findMemberDotIndex(String beforeCursor) {
         int i = beforeCursor.length() - 1;
         while (i >= 0 && Character.isJavaIdentifierPart(beforeCursor.charAt(i))) {
@@ -3351,49 +4365,63 @@ public class JavaCompilerEngine {
         return beforeCursor.substring(i + 1);
     }
 
-    private List<CompletionItem> completeMembers(
+    private record ResolvedCompletionReceiver(
+            AnalysisSession session,
+            TreePath receiverPath,
+            TypeElement typeElement,
+            boolean isTypeQualifier
+    ) {
+    }
+
+    private ResolvedCompletionReceiver resolveCompletionReceiver(
             URI normalizedUri,
             String source,
             int lineIdx,
-            int dotIdx,
-            String prefix
-    ) {
-        // Patch `.prefix` into `.__kb()` and close any unmatched `(` on the line (e.g. `list.stream().map(x -> x.`)
-        // so javac cleanly attributes lambdas and incomplete call arguments.
+            int opIdx,
+            int opLen,
+            String prefix,
+            WorkspaceContext workspace
+    ) throws IOException {
         String[] lines = source.split("\n", -1);
         String rawLine = lines[lineIdx];
         boolean hasCr = rawLine.endsWith("\r");
         String originalLine = hasCr ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
-        String receiverPart = originalLine.substring(0, dotIdx);
-        String restPart = originalLine.substring(Math.min(originalLine.length(), dotIdx + 1 + prefix.length()));
-        String suffix;
-        if (restPart.isBlank()) {
-            int unclosedParens = countUnclosedParens(receiverPart);
-            StringBuilder sb = new StringBuilder(".__kb()");
-            for (int p = 0; p < unclosedParens; p++) {
-                sb.append(')');
-            }
-            sb.append(';');
-            suffix = sb.toString();
-        } else if (restPart.stripLeading().startsWith("(")) {
-            suffix = ".__kb" + restPart;
-        } else {
-            suffix = ".__kb()" + restPart;
-        }
-        lines[lineIdx] = receiverPart + suffix + (hasCr ? "\r" : "");
-        String patchedSource = String.join("\n", lines);
+        String receiverPart = originalLine.substring(0, opIdx);
+        String restPart = originalLine.substring(Math.min(originalLine.length(), opIdx + opLen + prefix.length()));
+        String cr = hasCr ? "\r" : "";
 
-        try {
-            Path targetPath = Path.of(normalizedUri);
-            WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
-            AnalysisSession session = getOrCreateCompletionSession(
-                    normalizedUri, patchedSource, workspace
-            );
+        List<String> candidateSources = new ArrayList<>(2);
+        // 1. In-place patch first when restPart is non-blank: preserves multi-line if/call/stream/ternary
+        //    syntax around mid-chain edits like `SecurityUtils.getLoginUser().get<cursor>().contains("x")`.
+        if (!restPart.isBlank()) {
+            String inPlaceSuffix = (opLen == 1 && restPart.stripLeading().startsWith("("))
+                    ? ".__kb" + restPart
+                    : ".__kb()" + restPart;
+            String[] inPlaceLines = lines.clone();
+            inPlaceLines[lineIdx] = receiverPart + inPlaceSuffix + cr;
+            candidateSources.add(String.join("\n", inPlaceLines));
+        }
+
+        // 2. Statement-truncating patch: handles trailing incomplete expressions like `x.get` or
+        //    `SecurityUtils.getLoginUser().get<cursor>().contains` with no closing `;` or `)`.
+        String trimmedRest = restPart.stripTrailing();
+        boolean opensBlock = trimmedRest.endsWith("{");
+        int unclosedParens = countUnclosedParensInStatement(lines, lineIdx, receiverPart);
+        StringBuilder sb = new StringBuilder(".__kb()");
+        for (int p = 0; p < unclosedParens; p++) {
+            sb.append(')');
+        }
+        sb.append(opensBlock ? " {" : ";");
+        String[] truncatedLines = lines.clone();
+        truncatedLines[lineIdx] = receiverPart + sb + cr;
+        candidateSources.add(String.join("\n", truncatedLines));
+
+        for (String patchedSource : candidateSources) {
+            AnalysisSession session = getOrCreateCompletionSession(normalizedUri, patchedSource, workspace);
             CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
             if (targetUnit == null) {
-                return List.of();
+                continue;
             }
-
             final TreePath[] foundReceiver = new TreePath[1];
             new TreePathScanner<Void, Void>() {
                 @Override
@@ -3407,18 +4435,92 @@ public class JavaCompilerEngine {
 
             TreePath receiverPath = foundReceiver[0];
             if (receiverPath == null) {
-                return List.of();
+                continue;
             }
 
             Element receiverEl = session.trees.getElement(receiverPath);
-            boolean staticOnly = receiverEl instanceof TypeElement;
+            boolean isTypeQualifier = receiverEl instanceof TypeElement;
             TypeMirror type = session.trees.getTypeMirror(receiverPath);
-            if (!(type instanceof DeclaredType declaredType)
-                    || !(declaredType.asElement() instanceof TypeElement typeElement)) {
+            TypeElement typeElement = extractTypeElement(type);
+            if (typeElement == null && receiverEl instanceof TypeElement directType) {
+                typeElement = directType;
+            }
+            if (typeElement != null) {
+                return new ResolvedCompletionReceiver(session, receiverPath, typeElement, isTypeQualifier);
+            }
+        }
+        return null;
+    }
+
+    private static TypeElement extractTypeElement(TypeMirror type) {
+        if (type == null || type.getKind() == javax.lang.model.type.TypeKind.ERROR) {
+            return null;
+        }
+        if (type instanceof DeclaredType declaredType
+                && declaredType.asElement() instanceof TypeElement te) {
+            return te;
+        }
+        if (type instanceof javax.lang.model.type.TypeVariable tv) {
+            return extractTypeElement(tv.getUpperBound());
+        }
+        if (type instanceof javax.lang.model.type.IntersectionType it) {
+            for (TypeMirror bound : it.getBounds()) {
+                TypeElement te = extractTypeElement(bound);
+                if (te != null) {
+                    return te;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int countUnclosedParensInStatement(String[] lines, int lineIdx, String receiverPart) {
+        StringBuilder stmt = new StringBuilder();
+        int startLine = Math.max(0, lineIdx - 8);
+        for (int i = lineIdx - 1; i >= startLine; i--) {
+            String prev = lines[i];
+            int cut = Math.max(prev.lastIndexOf(';'), Math.max(prev.lastIndexOf('{'), prev.lastIndexOf('}')));
+            if (cut >= 0) {
+                stmt.insert(0, '\n').insert(0, prev.substring(cut + 1));
+                break;
+            }
+            stmt.insert(0, '\n').insert(0, prev);
+        }
+        stmt.append(receiverPart);
+        return countUnclosedParens(stmt.toString());
+    }
+
+    private List<CompletionItem> completeMembers(
+            URI normalizedUri,
+            String source,
+            int lineIdx,
+            int dotIdx,
+            String prefix
+    ) {
+        String[] lines = source.split("\n", -1);
+        String rawLine = lines[lineIdx];
+        String originalLine = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
+        String restPart = originalLine.substring(Math.min(originalLine.length(), dotIdx + 1 + prefix.length()));
+        boolean hasExistingParens = restPart.stripLeading().startsWith("(");
+
+        try {
+            Path targetPath = Path.of(normalizedUri);
+            WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+            ResolvedCompletionReceiver resolved = resolveCompletionReceiver(
+                    normalizedUri, source, lineIdx, dotIdx, 1, prefix, workspace
+            );
+            if (resolved == null) {
                 return List.of();
             }
-
-            return buildMemberCompletions(session, typeElement, staticOnly, lineIdx, dotIdx, prefix);
+            return buildMemberCompletions(
+                    resolved.session(),
+                    resolved.typeElement(),
+                    resolved.isTypeQualifier(),
+                    lineIdx,
+                    dotIdx,
+                    prefix,
+                    hasExistingParens
+            );
         } catch (Exception e) {
             System.err.println("[kb-java-server] completeMembers failed: " + e.getMessage());
             return List.of();
@@ -3481,7 +4583,8 @@ public class JavaCompilerEngine {
             boolean staticOnly,
             int lineIdx,
             int dotIdx,
-            String prefix
+            String prefix,
+            boolean hasExistingParens
     ) {
         Elements elements = session.elements;
         String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
@@ -3490,6 +4593,7 @@ public class JavaCompilerEngine {
         record RankedMember(CompletionItem item, int score) {
         }
         List<RankedMember> rankedItems = new ArrayList<>();
+        List<RankedMember> typoItems = new ArrayList<>();
         Range replaceRange = new Range(
                 new Position(lineIdx, dotIdx + 1),
                 new Position(lineIdx, dotIdx + 1 + prefix.length())
@@ -3507,10 +4611,13 @@ public class JavaCompilerEngine {
                 continue;
             }
             String lowerName = name.toLowerCase(Locale.ROOT);
-            int matchScore = identifierMatchScore(lowerName, lowerPrefix);
+            int matchScore = identifierMatchScore(name, lowerName, prefix, lowerPrefix);
             if (matchScore < 0) {
                 continue;
             }
+            boolean isTypoMatch = matchScore >= TYPO_MATCH_SCORE_BASE;
+            int originTier = memberOriginTier(member, owner);
+            int rankScore = combineMemberRankScore(matchScore, originTier, lowerPrefix.isEmpty(), lowerName.length());
 
             if (member instanceof ExecutableElement exec) {
                 List<? extends VariableElement> rawParams = exec.getParameters();
@@ -3530,19 +4637,22 @@ public class JavaCompilerEngine {
                 CompletionItem item = new CompletionItem(name + "(" + params + ")");
                 item.setKind(CompletionItemKind.Method);
                 item.setDetail(simplifyTypeName(exec.getReturnType().toString()));
-                item.setFilterText(prefix.isEmpty() ? name : prefix);
-                item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, name
-                        + (exec.getParameters().isEmpty() ? "()" : "($1)"))));
-                item.setSortText(sortText(matchScore, name));
-                if (exec.getParameters().isEmpty()) {
-                    item.setInsertText(name + "()");
-                } else {
-                    item.setInsertText(name + "($1)");
+                // Keep filterText as the actual member name so VS Code continues filtering smoothly as the
+                // user types further characters before the next LSP response arrives; only use prefix when
+                // the match relied on 1-character typo tolerance (e.g. pringln -> println).
+                item.setFilterText(isTypoMatch ? prefix : name);
+                String insert = hasExistingParens
+                        ? name
+                        : (name + (exec.getParameters().isEmpty() ? "()" : "($1)"));
+                item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, insert)));
+                item.setSortText(sortText(rankScore, name));
+                item.setInsertText(insert);
+                if (!hasExistingParens && !exec.getParameters().isEmpty()) {
                     item.setInsertTextFormat(InsertTextFormat.Snippet);
                     item.setCommand(new org.eclipse.lsp4j.Command(
                             "Trigger Parameter Hints", "editor.action.triggerParameterHints"));
                 }
-                rankedItems.add(new RankedMember(item, matchScore));
+                (isTypoMatch ? typoItems : rankedItems).add(new RankedMember(item, rankScore));
             } else if (member instanceof VariableElement field) {
                 if (!seen.add("F:" + name)) {
                     continue;
@@ -3553,35 +4663,70 @@ public class JavaCompilerEngine {
                         ? CompletionItemKind.Constant
                         : CompletionItemKind.Field);
                 item.setDetail(simplifyTypeName(field.asType().toString()));
-                item.setFilterText(prefix.isEmpty() ? name : prefix);
+                item.setFilterText(isTypoMatch ? prefix : name);
                 item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, name)));
-                item.setSortText(sortText(matchScore, name));
-                rankedItems.add(new RankedMember(item, matchScore));
+                item.setSortText(sortText(rankScore, name));
+                (isTypoMatch ? typoItems : rankedItems).add(new RankedMember(item, rankScore));
             }
         }
 
-        rankedItems.sort(Comparator
+        // Typo-tolerance matches use filterText=prefix so VS Code doesn't filter them out locally;
+        // only emit them as a fallback when no normal (prefix/substring/subsequence) match exists,
+        // otherwise VS Code would rank an exact filterText==prefix typo hit (e.g. getXxx for setXxx) above real setXxx matches.
+        List<RankedMember> chosen = rankedItems.isEmpty() ? typoItems : rankedItems;
+        chosen.sort(Comparator
                 .comparingInt(RankedMember::score)
                 .thenComparing(member -> member.item().getLabel()));
-        for (RankedMember ranked : rankedItems) {
+        for (RankedMember ranked : chosen) {
             items.add(ranked.item());
         }
         return items;
     }
 
+    private static final int TYPO_MATCH_SCORE_BASE = 20_000;
+
     /**
-     * Keeps normal prefix completion responsive, while allowing one wrong/deleted identifier character.
-     * For example {@code pringln} still finds {@code println}; unrelated members remain filtered out.
+     * Ranks member identifiers by exact match, prefix, CamelCase hump match (case-sensitive &amp; lowercase),
+     * substring/subsequence, and (as a fallback for prefixes of length >= 4 with matching leading char)
+     * 1-character typo tolerance (e.g. {@code pringln} -> {@code println}).
      */
-    private static int identifierMatchScore(String lowerName, String lowerPrefix) {
+    private static int identifierMatchScore(String name, String lowerName, String prefix, String lowerPrefix) {
         if (lowerPrefix.isEmpty()) {
             return 10_000 + lowerName.length();
         }
-        if (lowerName.startsWith(lowerPrefix)) {
-            return lowerName.length() - lowerPrefix.length();
+        int camelScore = CamelCaseMatcher.matchScore(name, prefix);
+        if (camelScore >= 0) {
+            return camelScore;
         }
-        int edits = approximatePrefixDistance(lowerName, lowerPrefix, 1);
-        return edits <= 1 ? 100 + edits * 10 + lowerName.length() : -1;
+        if (lowerPrefix.length() >= 2) {
+            int subIdx = lowerName.indexOf(lowerPrefix);
+            if (subIdx >= 0) {
+                return 4_000 + subIdx * 10 + lowerName.length();
+            }
+            if (isSubsequenceMatch(lowerName, lowerPrefix)) {
+                return 5_000 + lowerName.length();
+            }
+        }
+        if (lowerPrefix.length() >= 4
+                && lowerName.length() >= lowerPrefix.length() - 1
+                && lowerName.charAt(0) == lowerPrefix.charAt(0)) {
+            int edits = approximatePrefixDistance(lowerName, lowerPrefix, 1);
+            if (edits <= 1) {
+                return TYPO_MATCH_SCORE_BASE + edits * 100 + lowerName.length();
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isSubsequenceMatch(String lowerCandidate, String lowerQuery) {
+        int qi = 0;
+        int qLen = lowerQuery.length();
+        for (int ci = 0; ci < lowerCandidate.length() && qi < qLen; ci++) {
+            if (lowerCandidate.charAt(ci) == lowerQuery.charAt(qi)) {
+                qi++;
+            }
+        }
+        return qi == qLen;
     }
 
     private static int approximatePrefixDistance(String candidate, String query, int maxEdits) {
@@ -3621,17 +4766,320 @@ public class JavaCompilerEngine {
         return distance;
     }
 
+    private static int memberOriginTier(Element member, TypeElement owner) {
+        if (member == null || member.getEnclosingElement() == null) {
+            return 1;
+        }
+        Element enclosing = member.getEnclosingElement();
+        if (owner != null && enclosing.equals(owner)) {
+            return 0; // Declared directly on receiver type
+        }
+        if (enclosing instanceof TypeElement te && "java.lang.Object".equals(te.getQualifiedName().toString())) {
+            return 2; // java.lang.Object members rank last
+        }
+        return 1; // Inherited from superclass or interface
+    }
+
+    /**
+     * Combines match quality with member origin locality so:
+     * <ul>
+     *   <li>Own-class declared members rank before inherited superclass/interface members.</li>
+     *   <li>{@code java.lang.Object} members ({@code equals}, {@code hashCode}, {@code toString}, {@code getClass},
+     *       {@code wait}, {@code notify}) are pushed behind non-Object members unless exact-matched.</li>
+     * </ul>
+     */
+    private static int combineMemberRankScore(int matchScore, int originTier, boolean emptyPrefix, int nameLength) {
+        if (emptyPrefix) {
+            return originTier * 10_000 + Math.min(999, nameLength);
+        }
+        if (matchScore >= TYPO_MATCH_SCORE_BASE) {
+            return 90_000 + originTier * 1_000 + Math.min(999, matchScore - TYPO_MATCH_SCORE_BASE);
+        }
+        if (matchScore < CamelCaseMatcher.TIER_PREFIX_CS) {
+            // Exact match stays on top even for Object methods (e.g. `obj.toString`)
+            return originTier * 100 + matchScore;
+        }
+        int matchTier = matchScore / 1_000;
+        int detail = matchScore % 1_000;
+        if (originTier == 2) {
+            return 70_000 + matchTier * 1_000 + detail;
+        }
+        return (matchTier + 1) * 10_000 + originTier * 2_000 + detail;
+    }
+
     private static String sortText(int score, String name) {
         return String.format("%06d_%s", score, name);
     }
 
-    private List<CompletionItem> completeInScope(URI normalizedUri, Position position, String prefix, boolean isAfterNew) {
+    private static final java.util.regex.Pattern LOMBOK_LOGGER_ANNOTATION_PATTERN = java.util.regex.Pattern.compile(
+            "@(?:lombok\\.extern\\.[a-z0-9.]+\\.)?(?:Slf4j|Log4j2|Log4j|Log|CommonsLog|JBossLog|XSlf4j|Flogger|CustomLog)\\b"
+    );
+    private static final java.util.regex.Pattern LOMBOK_ANY_ANNOTATION_PATTERN = java.util.regex.Pattern.compile(
+            "@(?:lombok\\.(?:[a-z0-9.]+\\.)?)?(?:Data|Getter|Setter|Builder|SuperBuilder|Value|With|Wither|"
+                    + "AllArgsConstructor|NoArgsConstructor|RequiredArgsConstructor|EqualsAndHashCode|ToString|"
+                    + "Delegate|Accessors|Jacksonized|UtilityClass|FieldDefaults|Singular|"
+                    + "Slf4j|Log4j2|Log4j|Log|CommonsLog|JBossLog|XSlf4j|Flogger|CustomLog)\\b"
+    );
+    private static final java.util.regex.Pattern LOMBOK_CONSTRUCTOR_ANNOTATION_PATTERN = java.util.regex.Pattern.compile(
+            "@(?:lombok\\.)?(?:RequiredArgsConstructor|AllArgsConstructor|NoArgsConstructor|Data|Value|Builder|SuperBuilder)\\b"
+    );
+
+    private record LombokAptSkipContext(
+            boolean hasTargetLogger,
+            boolean hasTargetLombok,
+            boolean hasTargetConstructor,
+            Set<String> lombokTypeNames
+    ) {
+        boolean isEmpty() {
+            return !hasTargetLogger && !hasTargetLombok && !hasTargetConstructor && lombokTypeNames.isEmpty();
+        }
+    }
+
+    private static LombokAptSkipContext buildLombokAptSkipContext(AnalysisSession session, String targetSource) {
+        boolean hasTargetLogger = hasLombokLoggerAnnotation(targetSource);
+        boolean hasTargetLombok = hasAnyLombokAnnotation(targetSource);
+        boolean hasTargetConstructor = hasLombokConstructorAnnotation(targetSource);
+        Set<String> lombokTypeNames = new java.util.LinkedHashSet<>();
+
+        for (CompilationUnitTree unit : session.units) {
+            String unitSrc = null;
+            try {
+                CharSequence cs = unit.getSourceFile().getCharContent(true);
+                if (cs != null) {
+                    unitSrc = cs.toString();
+                }
+            } catch (Exception ignored) {
+            }
+            if (!hasAnyLombokAnnotation(unitSrc)) {
+                continue;
+            }
+            String pkg = unit.getPackageName() != null ? unit.getPackageName().toString() : "";
+            for (Tree decl : unit.getTypeDecls()) {
+                collectDeclaredTypeNames(decl, pkg, lombokTypeNames);
+            }
+        }
+
+        LombokAptSkipContext ctx = new LombokAptSkipContext(
+                hasTargetLogger, hasTargetLombok, hasTargetConstructor, lombokTypeNames
+        );
+        return ctx.isEmpty() ? null : ctx;
+    }
+
+    private static void collectDeclaredTypeNames(Tree decl, String prefix, Set<String> out) {
+        if (!(decl instanceof ClassTree ct)) {
+            return;
+        }
+        String simple = ct.getSimpleName().toString();
+        if (simple.isEmpty() || simple.contains("<")) {
+            return;
+        }
+        out.add(simple);
+        String qualified = prefix.isEmpty() ? simple : (prefix + "." + simple);
+        out.add(qualified);
+        for (Tree member : ct.getMembers()) {
+            if (member instanceof ClassTree nested) {
+                collectDeclaredTypeNames(nested, qualified, out);
+            }
+        }
+    }
+
+    private static boolean hasParseErrorsForUri(DiagnosticCollector<JavaFileObject> diagnostics, URI targetUri) {
+        for (Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+            if (d.getKind() == Diagnostic.Kind.ERROR && d.getSource() != null
+                    && normalizeUri(d.getSource().toUri()).equals(targetUri)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Checks whether {@code targetUri} has a javac error that occurs before or during {@code enter},
+     * causing javac to skip annotation processing (e.g. syntax errors or public-class-filename mismatch
+     * during file rename: {@code compiler.err.class.public.should.be.in.file}).
+     */
+    private static boolean hasAptBlockingErrorForUri(DiagnosticCollector<JavaFileObject> diagnostics, URI targetUri) {
+        if (hasSyntaxErrorForUri(diagnostics, targetUri)) {
+            return true;
+        }
+        for (Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+            if (d.getKind() != Diagnostic.Kind.ERROR || d.getSource() == null) {
+                continue;
+            }
+            if (!normalizeUri(d.getSource().toUri()).equals(targetUri)) {
+                continue;
+            }
+            String code = d.getCode();
+            if ("compiler.err.class.public.should.be.in.file".equals(code)
+                    || "compiler.err.duplicate.class".equals(code)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasSyntaxErrorForUri(DiagnosticCollector<JavaFileObject> diagnostics, URI targetUri) {
+        for (Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+            if (d.getKind() != Diagnostic.Kind.ERROR || d.getSource() == null) {
+                continue;
+            }
+            if (!normalizeUri(d.getSource().toUri()).equals(targetUri)) {
+                continue;
+            }
+            String code = d.getCode();
+            if (code == null) {
+                continue;
+            }
+            if (code.startsWith("compiler.err.expected")
+                    || code.startsWith("compiler.err.illegal.")
+                    || code.startsWith("compiler.err.unclosed.")
+                    || code.startsWith("compiler.err.premature.eof")
+                    || code.startsWith("compiler.err.eof.")
+                    || code.equals("compiler.err.not.stmt")
+                    || code.equals("compiler.err.orphaned")
+                    || code.equals("compiler.err.empty.char.lit")
+                    || code.equals("compiler.err.mod.not.allowed.here")
+                    || code.startsWith("compiler.err.invalid.meth.decl")
+                    || code.startsWith("compiler.err.class.interface.")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasLombokLoggerAnnotation(String source) {
+        return source != null && LOMBOK_LOGGER_ANNOTATION_PATTERN.matcher(source).find();
+    }
+
+    private static boolean hasAnyLombokAnnotation(String source) {
+        return source != null && LOMBOK_ANY_ANNOTATION_PATTERN.matcher(source).find();
+    }
+
+    private static boolean hasLombokConstructorAnnotation(String source) {
+        return source != null && LOMBOK_CONSTRUCTOR_ANNOTATION_PATTERN.matcher(source).find();
+    }
+
+    private static boolean isCascadingLombokDiagnostic(
+            Diagnostic<? extends JavaFileObject> diag,
+            LombokAptSkipContext ctx
+    ) {
+        if (diag.getKind() != Diagnostic.Kind.ERROR) {
+            return false;
+        }
+        String code = diag.getCode();
+        if (code == null) {
+            return false;
+        }
+        String enMsg = diag.getMessage(Locale.ENGLISH);
+        String localMsg = diag.getMessage(Locale.getDefault());
+        String combined = (enMsg != null ? enMsg : "") + "\n" + (localMsg != null ? localMsg : "");
+
+        // 1. @RequiredArgsConstructor / @AllArgsConstructor / @Data / @Value: `private final` fields not initialized
+        if (ctx.hasTargetConstructor() && code.equals("compiler.err.var.might.not.have.been.initialized")) {
+            return true;
+        }
+
+        // 2. @Data / @Getter / @Delegate: class does not override abstract interface methods
+        if (ctx.hasTargetLombok() && code.equals("compiler.err.does.not.override.abstract")) {
+            return true;
+        }
+
+        // 3. @AllArgsConstructor / @NoArgsConstructor / @RequiredArgsConstructor: constructor argument mismatch
+        if (code.startsWith("compiler.err.cant.apply.")) {
+            boolean isConstructor = combined.contains("constructor ") || combined.contains("构造器");
+            if (isConstructor && (ctx.hasTargetConstructor() || mentionsAnyTypeName(combined, ctx.lombokTypeNames()))) {
+                return true;
+            }
+        }
+
+        // 4. Unresolved symbols caused by Lombok APT not running
+        if (code.startsWith("compiler.err.cant.resolve")) {
+            // 4a. @Slf4j / @Log4j2 / etc.: unresolved `variable log`
+            if (ctx.hasTargetLogger() && (combined.contains("variable log") || combined.contains("变量 log"))) {
+                return true;
+            }
+            // 4b. Unresolved method call on a Lombok-annotated type (or in a Lombok-annotated target class)
+            boolean isMethod = combined.contains("method ") || combined.contains("方法 ");
+            if (isMethod) {
+                if (mentionsAnyTypeName(combined, ctx.lombokTypeNames())) {
+                    return true;
+                }
+                // `this.getXxx()` or bare `getXxx()` in the target class may omit a receiver location line
+                if (ctx.hasTargetLombok() && !combined.contains("location:") && !combined.contains("位置:")) {
+                    return true;
+                }
+            }
+            // 4c. @Builder / @SuperBuilder generated `*Builder` nested class
+            if ((combined.contains("Builder") && (combined.contains("class ") || combined.contains("类 ")))
+                    && mentionsAnyTypeName(combined, ctx.lombokTypeNames())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean mentionsAnyTypeName(String message, Set<String> typeNames) {
+        if (message == null || typeNames.isEmpty()) {
+            return false;
+        }
+        for (String typeName : typeNames) {
+            if (containsWord(message, typeName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsWord(String text, String word) {
+        int idx = 0;
+        int wordLen = word.length();
+        while ((idx = text.indexOf(word, idx)) >= 0) {
+            boolean leftOk = idx == 0 || !isAsciiIdentChar(text.charAt(idx - 1));
+            int end = idx + wordLen;
+            boolean rightOk = end >= text.length() || !isAsciiIdentChar(text.charAt(end));
+            if (leftOk && rightOk) {
+                return true;
+            }
+            idx = end;
+        }
+        return false;
+    }
+
+    private static boolean isAsciiIdentChar(char c) {
+        return (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '_' || c == '$';
+    }
+
+    private List<CompletionItem> completeInScope(
+            URI normalizedUri,
+            Position position,
+            String prefix,
+            boolean isAfterNew,
+            Range identifierRange,
+            String afterWordRest
+    ) {
         String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
+        boolean startsWithUpper = !prefix.isEmpty() && Character.isUpperCase(prefix.charAt(0));
+        // e.g. `IscSSOUserBean| iscSSOUserBean = ...` -> clearly a type declaration slot, not a variable reference.
+        boolean isTypeBeforeIdentifier = startsWithUpper
+                && afterWordRest != null
+                && afterWordRest.matches("^\\s+[a-z_$][A-Za-z0-9_$]*\\b.*");
+        String trimmedAfterWord = afterWordRest != null ? afterWordRest.stripLeading() : "";
+        boolean hasFollowingParen = !trimmedAfterWord.isEmpty() && trimmedAfterWord.charAt(0) == '(';
+        boolean hasFollowingNewSuffix = !trimmedAfterWord.isEmpty()
+                && (trimmedAfterWord.charAt(0) == '('
+                        || trimmedAfterWord.charAt(0) == '<'
+                        || trimmedAfterWord.charAt(0) == '[');
+        boolean appendConstructorParens = isAfterNew && !hasFollowingNewSuffix;
         List<CompletionItem> items = new ArrayList<>();
         Set<String> seen = new java.util.HashSet<>();
+        Set<String> declaredTypesInFile = new java.util.HashSet<>();
 
         // Fast single-file parse (<2ms, no compileLock) for local variables, methods, and classes in current file
         String sourceTextForParse = readCurrentContent(normalizedUri);
+        String currentPkgForParse = extractPackageName(sourceTextForParse);
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler != null && sourceTextForParse != null) {
             try {
@@ -3646,24 +5094,41 @@ public class JavaCompilerEngine {
                     new TreePathScanner<Void, Void>() {
                         @Override
                         public Void visitVariable(VariableTree node, Void unused) {
-                            String n = node.getName().toString();
-                            if (!n.contains("<") && matchesPrefix(n, lowerPrefix) && seen.add("V:" + n)) {
-                                CompletionItem item = new CompletionItem(n);
-                                item.setKind(CompletionItemKind.Variable);
-                                items.add(item);
+                            if (!isTypeBeforeIdentifier) {
+                                String n = node.getName().toString();
+                                int score = !n.contains("<") ? CamelCaseMatcher.matchScore(n, prefix) : -1;
+                                if (score >= 0 && seen.add("V:" + n)) {
+                                    CompletionItem item = new CompletionItem(n);
+                                    item.setKind(CompletionItemKind.Variable);
+                                    item.setFilterText(n);
+                                    boolean caseMismatch = startsWithUpper && !n.isEmpty() && Character.isLowerCase(n.charAt(0));
+                                    String group = caseMismatch ? "04_a_" : "01_a_";
+                                    item.setSortText(String.format("%s%04d_%s", group, Math.min(9999, score), n));
+                                    items.add(item);
+                                }
                             }
                             return super.visitVariable(node, unused);
                         }
 
                         @Override
                         public Void visitMethod(MethodTree node, Void unused) {
-                            String n = node.getName().toString();
-                            if (!"<init>".equals(n) && matchesPrefix(n, lowerPrefix) && seen.add("M:" + n)) {
-                                CompletionItem item = new CompletionItem(n);
-                                item.setKind(CompletionItemKind.Method);
-                                item.setInsertText(node.getParameters().isEmpty() ? n + "()" : n + "($1)");
-                                item.setInsertTextFormat(InsertTextFormat.Snippet);
-                                items.add(item);
+                            if (!isTypeBeforeIdentifier) {
+                                String n = node.getName().toString();
+                                int score = !"<init>".equals(n) ? CamelCaseMatcher.matchScore(n, prefix) : -1;
+                                if (score >= 0 && seen.add("M:" + n)) {
+                                    CompletionItem item = new CompletionItem(n);
+                                    item.setKind(CompletionItemKind.Method);
+                                    item.setFilterText(n);
+                                    if (hasFollowingParen) {
+                                        item.setInsertText(n);
+                                    } else {
+                                        item.setInsertText(node.getParameters().isEmpty() ? n + "()" : n + "($1)");
+                                        item.setInsertTextFormat(InsertTextFormat.Snippet);
+                                    }
+                                    String group = startsWithUpper ? "04_b_" : "01_b_";
+                                    item.setSortText(String.format("%s%04d_%s", group, Math.min(9999, score), n));
+                                    items.add(item);
+                                }
                             }
                             return super.visitMethod(node, unused);
                         }
@@ -3671,15 +5136,30 @@ public class JavaCompilerEngine {
                         @Override
                         public Void visitClass(ClassTree node, Void unused) {
                             String n = node.getSimpleName().toString();
-                            if (!n.isEmpty() && !n.contains("<") && matchesPrefix(n, lowerPrefix) && seen.add("C:" + n)) {
+                            if (!n.isEmpty() && !n.contains("<")) {
+                                declaredTypesInFile.add(n);
+                            }
+                            int score = (!n.isEmpty() && !n.contains("<")) ? CamelCaseMatcher.matchScore(n, prefix) : -1;
+                            if (score >= 0 && seen.add("C:" + n)) {
                                 CompletionItem item = new CompletionItem(n);
                                 item.setKind(CompletionItemKind.Class);
-                                if (isAfterNew) {
-                                    item.setInsertText(n + "($1)");
+                                item.setDetail(currentPkgForParse.isEmpty() ? n : (currentPkgForParse + "." + n));
+                                setPackageLabelDetails(item, currentPkgForParse);
+                                item.setFilterText(n);
+                                String insert = appendConstructorParens ? n + "($1)" : n;
+                                if (appendConstructorParens) {
+                                    item.setInsertText(insert);
                                     item.setInsertTextFormat(InsertTextFormat.Snippet);
                                     item.setCommand(new org.eclipse.lsp4j.Command(
                                             "Trigger Parameter Hints", "editor.action.triggerParameterHints"));
+                                } else {
+                                    item.setInsertText(insert);
                                 }
+                                if (identifierRange != null) {
+                                    item.setTextEdit(Either.forLeft(new TextEdit(identifierRange, insert)));
+                                }
+                                String group = startsWithUpper ? "00_a_" : "02_a_";
+                                item.setSortText(String.format("%s%04d_%s", group, Math.min(9999, score), n));
                                 items.add(item);
                             }
                             return super.visitClass(node, unused);
@@ -3691,21 +5171,24 @@ public class JavaCompilerEngine {
         }
 
         // Static-imported members (explicit `import static pkg.T.member;` and wildcard `import static pkg.T.*;`)
-        if (sourceTextForParse != null && sourceTextForParse.contains("import static ")) {
-            addStaticImportCompletions(normalizedUri, sourceTextForParse, lowerPrefix, seen, items);
+        if (!isTypeBeforeIdentifier && sourceTextForParse != null && sourceTextForParse.contains("import static ")) {
+            addStaticImportCompletions(normalizedUri, sourceTextForParse, prefix, seen, items);
         }
 
         // @Override method skeleton completion when typing inside a class body with extends/implements
-        if (!prefix.isEmpty() && !isAfterNew && sourceTextForParse != null
+        if (!isTypeBeforeIdentifier && !prefix.isEmpty() && !isAfterNew && sourceTextForParse != null
                 && (sourceTextForParse.contains(" extends ") || sourceTextForParse.contains(" implements "))) {
-            addOverrideMethodCompletions(normalizedUri, sourceTextForParse, position, lowerPrefix, seen, items);
+            addOverrideMethodCompletions(normalizedUri, sourceTextForParse, position, prefix, seen, items);
         }
 
-        for (String kw : JAVA_KEYWORDS) {
-            if (matchesPrefix(kw, lowerPrefix) && seen.add("K:" + kw)) {
-                CompletionItem item = new CompletionItem(kw);
-                item.setKind(CompletionItemKind.Keyword);
-                items.add(item);
+        if (!isTypeBeforeIdentifier) {
+            for (String kw : JAVA_KEYWORDS) {
+                if (matchesPrefix(kw, lowerPrefix) && seen.add("K:" + kw)) {
+                    CompletionItem item = new CompletionItem(kw);
+                    item.setKind(CompletionItemKind.Keyword);
+                    item.setSortText("03_k_" + kw);
+                    items.add(item);
+                }
             }
         }
 
@@ -3724,24 +5207,38 @@ public class JavaCompilerEngine {
             );
             int rank = 0;
             for (GlobalClassIndex.ClassEntry entry : globalEntries) {
+                // Never duplicate or self-import a type declared in the current file
+                if (isEntryFromSameFile(entry, normalizedUri)) {
+                    continue;
+                }
+                if (declaredTypesInFile.contains(entry.simpleName())
+                        && (currentPkg.isEmpty() || currentPkg.equals(entry.packageName()))) {
+                    continue;
+                }
                 if (!seen.add("G:" + entry.fqn())) {
                     continue;
                 }
                 CompletionItem item = new CompletionItem(entry.simpleName());
                 item.setKind(CompletionItemKind.Class);
                 item.setDetail(entry.fqn());
+                setPackageLabelDetails(item, entry.packageName());
                 boolean conflict = hasSimpleNameConflict(entry.simpleName(), entry.fqn(), existingImports);
                 String insertBase = conflict ? entry.fqn() : entry.simpleName();
-                if (isAfterNew) {
-                    item.setInsertText(insertBase + "($1)");
+                String insertText = appendConstructorParens ? insertBase + "($1)" : insertBase;
+                if (appendConstructorParens) {
+                    item.setInsertText(insertText);
                     item.setInsertTextFormat(InsertTextFormat.Snippet);
                     item.setCommand(new org.eclipse.lsp4j.Command(
                             "Trigger Parameter Hints", "editor.action.triggerParameterHints"));
                 } else {
-                    item.setInsertText(insertBase);
+                    item.setInsertText(insertText);
+                }
+                if (identifierRange != null) {
+                    item.setTextEdit(Either.forLeft(new TextEdit(identifierRange, insertText)));
                 }
                 item.setFilterText(entry.simpleName());
-                item.setSortText(String.format("02_%03d_%s", rank++, entry.simpleName()));
+                String sortPrefix = startsWithUpper ? "00_b_" : "02_b_";
+                item.setSortText(String.format("%s%03d_%s", sortPrefix, rank++, entry.simpleName()));
                 if (!conflict && needsImport(entry.packageName(), entry.fqn(), currentPkg, existingImports)) {
                     TextEdit importEdit = createImportEdit(sourceText, entry.fqn());
                     if (importEdit != null) {
@@ -3952,8 +5449,17 @@ public class JavaCompilerEngine {
         return JavaCodeFormatter.rangeFormat(source, range, options);
     }
 
-    private static boolean matchesPrefix(String candidate, String lowerPrefix) {
-        return lowerPrefix.isEmpty() || candidate.toLowerCase(Locale.ROOT).startsWith(lowerPrefix);
+    private static void setPackageLabelDetails(CompletionItem item, String packageName) {
+        if (item == null || packageName == null || packageName.isEmpty()) {
+            return;
+        }
+        CompletionItemLabelDetails labelDetails = new CompletionItemLabelDetails();
+        labelDetails.setDescription(packageName);
+        item.setLabelDetails(labelDetails);
+    }
+
+    private static boolean matchesPrefix(String candidate, String query) {
+        return query == null || query.isEmpty() || CamelCaseMatcher.matches(candidate, query);
     }
 
     private static final List<String> JAVA_KEYWORDS = List.of(
@@ -4007,15 +5513,8 @@ public class JavaCompilerEngine {
         if (start < 0) {
             return new Range(new Position(0, 0), new Position(0, 0));
         }
-        Position s = new Position(
-                (int) Math.max(0, lm.getLineNumber(start) - 1),
-                (int) Math.max(0, lm.getColumnNumber(start) - 1)
-        );
-        Position e = end >= start
-                ? new Position(
-                        (int) Math.max(0, lm.getLineNumber(end) - 1),
-                        (int) Math.max(0, lm.getColumnNumber(end) - 1))
-                : s;
+        Position s = offsetToPosition(lm, start);
+        Position e = end >= start ? offsetToPosition(lm, end) : s;
         return new Range(s, e);
     }
 
@@ -4050,8 +5549,7 @@ public class JavaCompilerEngine {
                 int from = (int) Math.min(exprEnd, sourceText.length());
                 int idx = sourceText.indexOf(name, from);
                 if (idx >= from && idx + name.length() <= nodeEnd) {
-                    Position s = new Position((int) Math.max(0, lm.getLineNumber(idx) - 1),
-                            (int) Math.max(0, lm.getColumnNumber(idx) - 1));
+                    Position s = offsetToPosition(lm, idx);
                     Position e = new Position(s.getLine(), s.getCharacter() + name.length());
                     return new Range(s, e);
                 }
@@ -4075,10 +5573,7 @@ public class JavaCompilerEngine {
         // Safe single-line fallback at declaration start; never return a multi-line class/method body
         long start = positions.getStartPosition(unit, node);
         if (start >= 0 && lm != null) {
-            Position s = new Position(
-                    (int) Math.max(0, lm.getLineNumber(start) - 1),
-                    (int) Math.max(0, lm.getColumnNumber(start) - 1)
-            );
+            Position s = offsetToPosition(lm, start);
             return new Range(s, s);
         }
         return new Range(new Position(0, 0), new Position(0, 0));
@@ -4143,10 +5638,7 @@ public class JavaCompilerEngine {
 
         int foundOffset = findIdentifierSkippingCommentsAndStrings(sourceText, from, limit, name);
         if (foundOffset >= 0) {
-            Position s = new Position(
-                    (int) Math.max(0, lm.getLineNumber(foundOffset) - 1),
-                    (int) Math.max(0, lm.getColumnNumber(foundOffset) - 1)
-            );
+            Position s = offsetToPosition(lm, foundOffset);
             Position e = new Position(s.getLine(), s.getCharacter() + name.length());
             return new Range(s, e);
         }
@@ -4357,31 +5849,408 @@ public class JavaCompilerEngine {
     }
 
     static TextEdit createImportEdit(String sourceText, String fqn) {
-        if (sourceText == null) return null;
-        String[] lines = sourceText.split("\n", -1);
-        int insertLine = 0;
-        int lastImportLine = -1;
-        int packageLine = -1;
-        for (int i = 0; i < lines.length; i++) {
-            String t = lines[i].strip();
-            if (t.startsWith("package ")) {
-                packageLine = i;
-            } else if (t.startsWith("import ")) {
-                lastImportLine = i;
-            } else if (t.startsWith("public ") || t.startsWith("class ")
-                    || t.startsWith("interface ") || t.startsWith("enum ") || t.startsWith("@")) {
+        return JavaImportManager.createImportEdit(sourceText, fqn, false);
+    }
+
+    private static final java.util.regex.Pattern PACKAGE_DECL_LINE = java.util.regex.Pattern.compile(
+            "^(\\s*package\\s+)([A-Za-z0-9_.$]*)$"
+    );
+
+    private static final java.util.regex.Pattern TYPE_DECL_NAME_PREFIX = java.util.regex.Pattern.compile(
+            ".*(?:^|[\\s;{}])(?:@interface|class|interface|enum|record)\\s+$"
+    );
+
+    /**
+     * Resolves the expected package name for a file located under a known source root (configured in
+     * {@link WorkspaceIndex} or standard {@code src/main/java} / {@code src/test/java} directories).
+     * Returns {@link Optional#empty()} if the file is outside any known source root or has invalid
+     * Java identifier directory segments.
+     */
+    Optional<String> resolveExpectedPackageName(URI normalizedUri) {
+        if (normalizedUri == null || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return Optional.empty();
+        }
+        Path filePath = Path.of(normalizedUri).toAbsolutePath().normalize();
+        Path parentDir = filePath.getParent();
+        if (parentDir == null) {
+            return Optional.empty();
+        }
+
+        // 1. Prefer matching the deepest configured source root in WorkspaceIndex
+        WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(filePath).orElse(null);
+        if (workspace != null) {
+            ModuleInfo mod = workspaceIndex.findModuleForFile(workspace, filePath).orElse(null);
+            List<String> roots = new ArrayList<>();
+            if (mod != null) {
+                roots.addAll(mod.getSourceRoots());
+                roots.addAll(mod.getTestSourceRoots());
+                roots.addAll(mod.getGeneratedSourceRoots());
+                roots.addAll(mod.getTestGeneratedSourceRoots());
+            } else {
+                for (ModuleInfo m : workspace.getModules()) {
+                    roots.addAll(m.getSourceRoots());
+                    roots.addAll(m.getTestSourceRoots());
+                }
+            }
+            Path bestRoot = null;
+            int bestLen = -1;
+            for (String rawRoot : roots) {
+                if (rawRoot == null || rawRoot.isBlank()) {
+                    continue;
+                }
+                Path rootPath = Path.of(rawRoot).toAbsolutePath().normalize();
+                if (parentDir.startsWith(rootPath) && rootPath.toString().length() > bestLen) {
+                    bestRoot = rootPath;
+                    bestLen = rootPath.toString().length();
+                }
+            }
+            if (bestRoot != null) {
+                if (parentDir.equals(bestRoot)) {
+                    return Optional.of("");
+                }
+                String pkg = toValidPackageName(bestRoot.relativize(parentDir));
+                return pkg.isEmpty() ? Optional.empty() : Optional.of(pkg);
+            }
+        }
+
+        // 2. Fallback to standard Maven/Gradle Java source directory conventions
+        String normalizedSlash = parentDir.toString().replace('\\', '/');
+        for (String marker : List.of("/src/main/java", "/src/test/java", "/src/main/kotlin", "/src/test/kotlin")) {
+            int idx = normalizedSlash.lastIndexOf(marker);
+            if (idx >= 0) {
+                int after = idx + marker.length();
+                if (after == normalizedSlash.length()) {
+                    return Optional.of("");
+                }
+                if (normalizedSlash.charAt(after) == '/') {
+                    String rel = normalizedSlash.substring(after + 1);
+                    String pkg = toValidPackageName(rel);
+                    return pkg.isEmpty() ? Optional.empty() : Optional.of(pkg);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    String inferPackageNameForFile(URI normalizedUri) {
+        Optional<String> expected = resolveExpectedPackageName(normalizedUri);
+        if (expected.isPresent()) {
+            return expected.get();
+        }
+        if (normalizedUri == null || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return "";
+        }
+        Path parentDir = Path.of(normalizedUri).toAbsolutePath().normalize().getParent();
+        if (parentDir == null) {
+            return "";
+        }
+        String normalizedSlash = parentDir.toString().replace('\\', '/');
+        int idx = normalizedSlash.lastIndexOf("/src/");
+        if (idx >= 0) {
+            return toValidPackageName(normalizedSlash.substring(idx + "/src/".length()));
+        }
+        return "";
+    }
+
+    private static String toValidPackageName(Path relativeDir) {
+        if (relativeDir == null || relativeDir.toString().isEmpty()) {
+            return "";
+        }
+        return toValidPackageName(relativeDir.toString().replace('\\', '/'));
+    }
+
+    private static String toValidPackageName(String slashSeparated) {
+        if (slashSeparated == null || slashSeparated.isBlank()) {
+            return "";
+        }
+        String[] parts = slashSeparated.split("/");
+        List<String> valid = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            if (part.isEmpty()) {
+                continue;
+            }
+            if (!isValidJavaIdentifier(part)) {
+                return "";
+            }
+            valid.add(part);
+        }
+        return String.join(".", valid);
+    }
+
+    private List<CompletionItem> completePackageDeclaration(
+            URI normalizedUri,
+            int lineIdx,
+            String lineText,
+            String beforeCursor
+    ) {
+        java.util.regex.Matcher m = PACKAGE_DECL_LINE.matcher(beforeCursor);
+        if (!m.matches()) {
+            return null;
+        }
+        String inferredPkg = inferPackageNameForFile(normalizedUri);
+        if (inferredPkg.isEmpty()) {
+            return List.of();
+        }
+        String typedPkg = m.group(2);
+        if (!typedPkg.isEmpty()
+                && !inferredPkg.toLowerCase(Locale.ROOT).startsWith(typedPkg.toLowerCase(Locale.ROOT))) {
+            return List.of();
+        }
+
+        int pkgStartCol = m.start(2);
+        int endCol = beforeCursor.length();
+        while (endCol < lineText.length()) {
+            char c = lineText.charAt(endCol);
+            if (Character.isJavaIdentifierPart(c) || c == '.') {
+                endCol++;
+            } else {
                 break;
             }
         }
-        String prefix = "";
-        if (lastImportLine >= 0) {
-            insertLine = lastImportLine + 1;
-        } else if (packageLine >= 0) {
-            insertLine = packageLine + 1;
-            prefix = "\n";
+        String afterPkg = lineText.substring(endCol).stripLeading();
+        boolean hasSemicolon = afterPkg.startsWith(";");
+        String insertText = hasSemicolon ? inferredPkg : inferredPkg + ";";
+
+        CompletionItem item = new CompletionItem(inferredPkg);
+        item.setKind(CompletionItemKind.Module);
+        item.setDetail("package " + inferredPkg + ";");
+        item.setInsertText(insertText);
+        item.setTextEdit(Either.forLeft(new TextEdit(
+                new Range(new Position(lineIdx, pkgStartCol), new Position(lineIdx, endCol)),
+                insertText
+        )));
+        // When typedPkg contains a dot (e.g. `package demo.`), VS Code's word-at-cursor starts after the last dot.
+        int lastDot = typedPkg.lastIndexOf('.');
+        String filterText = (lastDot >= 0 && lastDot + 1 < inferredPkg.length())
+                ? inferredPkg.substring(lastDot + 1)
+                : inferredPkg;
+        item.setFilterText(filterText);
+        item.setSortText("00_000_" + inferredPkg);
+        return List.of(item);
+    }
+
+    private List<CompletionItem> collectTopLevelScaffoldCompletions(
+            URI normalizedUri,
+            String source,
+            int lineIdx,
+            String beforeCursor,
+            String prefix,
+            Range identifierRange,
+            String afterWordRest
+    ) {
+        List<CompletionItem> items = new ArrayList<>();
+        String trimmedLine = beforeCursor.stripLeading();
+        int indentLen = beforeCursor.length() - trimmedLine.length();
+        boolean hasSemicolonAfter = afterWordRest != null && afterWordRest.stripLeading().startsWith(";");
+
+        // 1. Top-of-file `package <inferred>;` shortcut when file has no package declaration yet
+        if (extractPackageName(source).isEmpty()
+                && !trimmedLine.contains(" ")
+                && !trimmedLine.isEmpty()
+                && "package".startsWith(trimmedLine.toLowerCase(Locale.ROOT))) {
+            String inferredPkg = inferPackageNameForFile(normalizedUri);
+            if (!inferredPkg.isEmpty()) {
+                String insert = "package " + inferredPkg + (hasSemicolonAfter ? "" : ";");
+                CompletionItem pkgItem = new CompletionItem("package " + inferredPkg + ";");
+                pkgItem.setKind(CompletionItemKind.Snippet);
+                pkgItem.setDetail("Declare inferred package");
+                pkgItem.setInsertText(insert);
+                Range replaceRange = identifierRange != null
+                        ? identifierRange
+                        : new Range(new Position(lineIdx, indentLen), new Position(lineIdx, beforeCursor.length()));
+                pkgItem.setTextEdit(Either.forLeft(new TextEdit(replaceRange, insert)));
+                pkgItem.setFilterText("package");
+                pkgItem.setSortText("00_000_package");
+                items.add(pkgItem);
+            }
         }
-        Position pos = new Position(insertLine, 0);
-        return new TextEdit(new Range(pos, pos), prefix + "import " + fqn + ";\n");
+
+        // 2. Top-level `public class <FileName>` shortcut when typing `public c...` and file has no class yet
+        String expectedType = extractExpectedJavaFileTypeName(normalizedUri);
+        boolean noTypeDeclaredYet = expectedType != null
+                && !source.contains("class " + expectedType)
+                && !source.contains("interface " + expectedType)
+                && !source.contains("enum " + expectedType)
+                && !source.contains("record " + expectedType);
+        if (noTypeDeclaredYet && afterWordRest != null && !afterWordRest.contains("{")) {
+            String lowerTrim = trimmedLine.toLowerCase(Locale.ROOT);
+            if (lowerTrim.startsWith("public ") && !prefix.isEmpty() && "class".startsWith(prefix.toLowerCase(Locale.ROOT))) {
+                String snippet = "class " + expectedType + " {\n    $0\n}";
+                CompletionItem clsItem = new CompletionItem("class " + expectedType);
+                clsItem.setKind(CompletionItemKind.Snippet);
+                clsItem.setDetail("public class " + expectedType + " { ... }");
+                clsItem.setInsertText(snippet);
+                clsItem.setInsertTextFormat(InsertTextFormat.Snippet);
+                if (identifierRange != null) {
+                    clsItem.setTextEdit(Either.forLeft(new TextEdit(identifierRange, snippet)));
+                }
+                clsItem.setFilterText("class");
+                clsItem.setSortText("00_000_class_" + expectedType);
+                items.add(clsItem);
+            }
+        }
+        return items;
+    }
+
+    private static boolean isTypeDeclarationNameContext(String beforePrefix) {
+        return beforePrefix != null && TYPE_DECL_NAME_PREFIX.matcher(beforePrefix).matches();
+    }
+
+    private static String extractExpectedJavaFileTypeName(URI normalizedUri) {
+        if (normalizedUri == null || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return null;
+        }
+        Path fileNamePath = Path.of(normalizedUri).getFileName();
+        if (fileNamePath == null) {
+            return null;
+        }
+        String fileName = fileNamePath.toString();
+        if (!fileName.endsWith(".java") || "package-info.java".equals(fileName) || "module-info.java".equals(fileName)) {
+            return null;
+        }
+        String expectedTypeName = fileName.substring(0, fileName.length() - ".java".length());
+        return isValidJavaIdentifier(expectedTypeName) ? expectedTypeName : null;
+    }
+
+    private static List<CompletionItem> completeTypeDeclarationName(
+            URI normalizedUri,
+            String prefix,
+            Range identifierRange,
+            String afterWordRest
+    ) {
+        String expectedTypeName = extractExpectedJavaFileTypeName(normalizedUri);
+        if (expectedTypeName == null || expectedTypeName.equals(prefix)) {
+            return List.of();
+        }
+        if (!prefix.isEmpty() && !expectedTypeName.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))) {
+            return List.of();
+        }
+        List<CompletionItem> items = new ArrayList<>(2);
+        CompletionItem item = new CompletionItem(expectedTypeName);
+        item.setKind(CompletionItemKind.Class);
+        item.setDetail("File type name");
+        item.setInsertText(expectedTypeName);
+        if (identifierRange != null) {
+            item.setTextEdit(Either.forLeft(new TextEdit(identifierRange, expectedTypeName)));
+        }
+        item.setFilterText(expectedTypeName);
+        item.setSortText("00_000_" + expectedTypeName);
+        items.add(item);
+
+        if (afterWordRest == null || !afterWordRest.contains("{")) {
+            CompletionItem bodyItem = new CompletionItem(expectedTypeName + " { ... }");
+            bodyItem.setKind(CompletionItemKind.Snippet);
+            bodyItem.setDetail("Declare " + expectedTypeName + " with body");
+            String snippet = expectedTypeName + " {\n    $0\n}";
+            bodyItem.setInsertText(snippet);
+            bodyItem.setInsertTextFormat(InsertTextFormat.Snippet);
+            if (identifierRange != null) {
+                bodyItem.setTextEdit(Either.forLeft(new TextEdit(identifierRange, snippet)));
+            }
+            bodyItem.setFilterText(expectedTypeName);
+            bodyItem.setSortText("00_001_" + expectedTypeName);
+            items.add(bodyItem);
+        }
+        return items;
+    }
+
+    private static boolean isEntryFromSameFile(GlobalClassIndex.ClassEntry entry, URI normalizedUri) {
+        if (entry == null || normalizedUri == null || entry.locationUri() == null || entry.locationUri().isBlank()) {
+            return false;
+        }
+        try {
+            return normalizeUri(URI.create(entry.locationUri())).equals(normalizedUri);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean isKnownTypeForCompletion(URI normalizedUri, String sourceText, String coreType) {
+        if (coreType == null || coreType.isBlank()) {
+            return false;
+        }
+        int lastDot = coreType.lastIndexOf('.');
+        String simpleName = lastDot >= 0 ? coreType.substring(lastDot + 1) : coreType;
+        if (simpleName.isEmpty()) {
+            return false;
+        }
+
+        // 1. Check types and generic type parameters declared in the current file
+        Set<String> localTypes = collectDeclaredTypesAndTypeParams(normalizedUri, sourceText);
+        if (localTypes.contains(simpleName)) {
+            return true;
+        }
+        if (lastDot > 0) {
+            String firstSegment = coreType.substring(0, coreType.indexOf('.'));
+            if (localTypes.contains(firstSegment)) {
+                return true;
+            }
+        }
+
+        // 2. Check visible workspace classes, dependency JARs, and JDK classes
+        if (globalClassIndex == null) {
+            return true;
+        }
+        List<GlobalClassIndex.ClassEntry> matches = globalClassIndex.findExactBySimpleName(
+                simpleName,
+                visibleSourceRootsForFile(normalizedUri),
+                visibleJarsForFile(normalizedUri)
+        );
+        if (matches.isEmpty()) {
+            return false;
+        }
+        if (lastDot < 0) {
+            return true;
+        }
+        for (GlobalClassIndex.ClassEntry entry : matches) {
+            if (coreType.equals(entry.fqn()) || entry.fqn().endsWith("." + coreType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> collectDeclaredTypesAndTypeParams(URI normalizedUri, String sourceText) {
+        Set<String> names = new java.util.HashSet<>();
+        if (sourceText == null || sourceText.isBlank()) {
+            return names;
+        }
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            return names;
+        }
+        try {
+            URI javaFileUri = isVirtualUri(normalizedUri) ? toSyntheticJavaUri(normalizedUri) : normalizedUri;
+            JavaFileObject fileObj = new SimpleJavaFileObject(javaFileUri, JavaFileObject.Kind.SOURCE) {
+                @Override
+                public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                    return sourceText;
+                }
+            };
+            JavacTask task = (JavacTask) compiler.getTask(null, null, d -> {}, List.of(), null, List.of(fileObj));
+            for (CompilationUnitTree unit : task.parse()) {
+                new TreePathScanner<Void, Void>() {
+                    @Override
+                    public Void visitClass(ClassTree node, Void unused) {
+                        String n = node.getSimpleName().toString();
+                        if (!n.isEmpty() && !n.contains("<")) {
+                            names.add(n);
+                        }
+                        return super.visitClass(node, unused);
+                    }
+
+                    @Override
+                    public Void visitTypeParameter(TypeParameterTree node, Void unused) {
+                        if (node.getName() != null) {
+                            names.add(node.getName().toString());
+                        }
+                        return super.visitTypeParameter(node, unused);
+                    }
+                }.scan(unit, null);
+            }
+        } catch (Exception ignored) {
+        }
+        return names;
     }
 
     private static Range computeDiagnosticRange(
@@ -4394,14 +6263,8 @@ public class JavaCompilerEngine {
             long endPos = diag.getEndPosition();
             if (startPos >= 0 && endPos > startPos) {
                 LineMap lm = unit.getLineMap();
-                Position s = new Position(
-                        (int) Math.max(0, lm.getLineNumber(startPos) - 1),
-                        (int) Math.max(0, lm.getColumnNumber(startPos) - 1)
-                );
-                Position e = new Position(
-                        (int) Math.max(0, lm.getLineNumber(endPos) - 1),
-                        (int) Math.max(0, lm.getColumnNumber(endPos) - 1)
-                );
+                Position s = offsetToPosition(lm, startPos);
+                Position e = offsetToPosition(lm, endPos);
                 if (e.getLine() > s.getLine() || e.getCharacter() > s.getCharacter()) {
                     return new Range(s, e);
                 }
@@ -4409,6 +6272,11 @@ public class JavaCompilerEngine {
         }
         int line = (int) Math.max(0, diag.getLineNumber() - 1);
         int col = (int) Math.max(0, diag.getColumnNumber() - 1);
+        if (unit != null && unit.getLineMap() != null && diag.getPosition() >= 0) {
+            Position pos = offsetToPosition(unit.getLineMap(), diag.getPosition());
+            line = pos.getLine();
+            col = pos.getCharacter();
+        }
         int endCol = col + 1;
         if (sourceText != null) {
             String[] lines = sourceText.split("\n", -1);
@@ -4495,6 +6363,183 @@ public class JavaCompilerEngine {
         return findMemberIdentifierRange(unit, node, positions, lm, sourceText, name);
     }
 
+    static Range findMemberReferenceNameRangePublic(
+            CompilationUnitTree unit,
+            MemberReferenceTree node,
+            SourcePositions positions,
+            LineMap lm,
+            String sourceText
+    ) {
+        return findMemberReferenceNameRange(unit, node, positions, lm, sourceText);
+    }
+
+    private static Range findMemberReferenceNameRange(
+            CompilationUnitTree unit,
+            MemberReferenceTree node,
+            SourcePositions positions,
+            LineMap lm,
+            String sourceText
+    ) {
+        String name = node.getMode() == MemberReferenceTree.ReferenceMode.NEW
+                ? "new"
+                : node.getName().toString();
+        if (name.isEmpty()) {
+            return null;
+        }
+        long exprEnd = positions.getEndPosition(unit, node.getQualifierExpression());
+        long nodeEnd = positions.getEndPosition(unit, node);
+        if (exprEnd >= 0 && nodeEnd >= exprEnd && sourceText != null) {
+            int searchFrom = (int) Math.min(exprEnd, sourceText.length());
+            int searchTo = (int) Math.min(nodeEnd, sourceText.length());
+            int colons = sourceText.indexOf("::", searchFrom);
+            int afterColons = (colons >= searchFrom && colons + 2 <= searchTo) ? colons + 2 : searchFrom;
+            int idx = sourceText.indexOf(name, afterColons);
+            if (idx >= afterColons && idx + name.length() <= searchTo) {
+                return new Range(
+                        offsetToPosition(lm, idx),
+                        offsetToPosition(lm, idx + name.length())
+                );
+            }
+        }
+        return toRange(unit, node, positions, lm);
+    }
+
+    private static Element resolveMemberReferenceFallback(
+            Trees trees,
+            Elements elements,
+            TreePath path,
+            MemberReferenceTree mr
+    ) {
+        if (elements == null || mr.getQualifierExpression() == null) {
+            return null;
+        }
+        TreePath qualifierPath = new TreePath(path, mr.getQualifierExpression());
+        Element qEl = trees.getElement(qualifierPath);
+        TypeElement owner = null;
+        if (qEl instanceof TypeElement te) {
+            owner = te;
+        } else {
+            TypeMirror qType = trees.getTypeMirror(qualifierPath);
+            if (qType instanceof DeclaredType dt && dt.asElement() instanceof TypeElement te) {
+                owner = te;
+            }
+        }
+        if (owner == null) {
+            return null;
+        }
+        if (mr.getMode() == MemberReferenceTree.ReferenceMode.NEW) {
+            for (Element member : owner.getEnclosedElements()) {
+                if (member.getKind() == ElementKind.CONSTRUCTOR) {
+                    return member;
+                }
+            }
+            return owner;
+        }
+        String targetName = mr.getName().toString();
+        for (Element member : owner.getEnclosedElements()) {
+            if (member.getKind() == ElementKind.METHOD && member.getSimpleName().toString().equals(targetName)) {
+                return member;
+            }
+        }
+        for (Element member : elements.getAllMembers(owner)) {
+            if (member.getKind() == ElementKind.METHOD && member.getSimpleName().toString().equals(targetName)) {
+                return member;
+            }
+        }
+        return null;
+    }
+
+    private static int findMemberReferenceColonIndex(String beforeCursor) {
+        int i = beforeCursor.length() - 1;
+        while (i >= 0 && Character.isJavaIdentifierPart(beforeCursor.charAt(i))) {
+            i--;
+        }
+        if (i >= 1 && beforeCursor.charAt(i) == ':' && beforeCursor.charAt(i - 1) == ':') {
+            return i - 1;
+        }
+        return -1;
+    }
+
+    private List<CompletionItem> completeMethodReferences(
+            URI normalizedUri,
+            String source,
+            int lineIdx,
+            int colonIdx,
+            String prefix
+    ) {
+        try {
+            Path targetPath = Path.of(normalizedUri);
+            WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
+            ResolvedCompletionReceiver resolved = resolveCompletionReceiver(
+                    normalizedUri, source, lineIdx, colonIdx, 2, prefix, workspace
+            );
+            if (resolved == null) {
+                return List.of();
+            }
+            AnalysisSession session = resolved.session();
+            TreePath receiverPath = resolved.receiverPath();
+            boolean isTypeQualifier = resolved.isTypeQualifier();
+            TypeElement typeElement = resolved.typeElement();
+
+            String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
+            Range replaceRange = new Range(
+                    new Position(lineIdx, colonIdx + 2),
+                    new Position(lineIdx, colonIdx + 2 + prefix.length())
+            );
+            List<CompletionItem> items = new ArrayList<>();
+            Set<String> seen = new java.util.LinkedHashSet<>();
+
+            if (isTypeQualifier && typeElement.getKind() == ElementKind.CLASS
+                    && !typeElement.getModifiers().contains(Modifier.ABSTRACT)
+                    && "new".startsWith(lowerPrefix)) {
+                CompletionItem newItem = new CompletionItem("new");
+                newItem.setKind(CompletionItemKind.Constructor);
+                newItem.setDetail(typeElement.getSimpleName().toString() + "::new");
+                newItem.setTextEdit(Either.forLeft(new TextEdit(replaceRange, "new")));
+                newItem.setSortText("0_new");
+                items.add(newItem);
+            }
+
+            boolean isThisQualifier = "this".equals(receiverPath.getLeaf().toString());
+            List<Element> candidates = new ArrayList<>();
+            if (isThisQualifier) {
+                candidates.addAll(typeElement.getEnclosedElements());
+            }
+            candidates.addAll(session.elements.getAllMembers(typeElement));
+            for (Element member : candidates) {
+                if (member.getKind() != ElementKind.METHOD) {
+                    continue;
+                }
+                if (!isThisQualifier && member.getModifiers().contains(Modifier.PRIVATE)) {
+                    continue;
+                }
+                String mName = member.getSimpleName().toString();
+                int score = CamelCaseMatcher.matchScore(mName, prefix);
+                if (score < 0) {
+                    continue;
+                }
+                ExecutableElement exec = (ExecutableElement) member;
+                String dedupKey = mName + "(" + exec.getParameters().size() + ")";
+                if (!seen.add(dedupKey)) {
+                    continue;
+                }
+                CompletionItem item = new CompletionItem(mName);
+                item.setKind(CompletionItemKind.Method);
+                item.setDetail(exec.getReturnType() + " " + mName + "(" + exec.getParameters().size() + ")");
+                item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, mName)));
+                item.setFilterText(mName);
+                int originTier = memberOriginTier(member, typeElement);
+                int rankScore = combineMemberRankScore(score, originTier, prefix.isEmpty(), mName.length());
+                item.setSortText(String.format("1_%06d_%s", rankScore, mName));
+                items.add(item);
+            }
+            return items;
+        } catch (Exception e) {
+            System.err.println("[kb-java-server] completeMethodReferences failed: " + e.getMessage());
+            return List.of();
+        }
+    }
+
     static Range findDeclNameRangePublic(
             CompilationUnitTree unit,
             Tree node,
@@ -4513,7 +6558,9 @@ public class JavaCompilerEngine {
             Trees trees,
             Elements elements,
             Types types,
-            Map<String, VirtualJavaStub> kotlinStubs
+            Map<String, VirtualJavaStub> kotlinStubs,
+            boolean parseErrorsPresent,
+            boolean annotationProcessingFallback
     ) implements AutoCloseable {
         AnalysisSession(
                 StandardJavaFileManager fileManager,
@@ -4523,7 +6570,7 @@ public class JavaCompilerEngine {
                 Elements elements,
                 Types types
         ) {
-            this(fileManager, diagnostics, units, trees, elements, types, Map.of());
+            this(fileManager, diagnostics, units, trees, elements, types, Map.of(), false, false);
         }
 
         SourcePositions positions() {

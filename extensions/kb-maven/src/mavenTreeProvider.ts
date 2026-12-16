@@ -23,6 +23,7 @@ export type {
 
 export type MavenNode =
   | { kind: 'workspace'; context: WorkspaceContext }
+  | { kind: 'syncWarning'; context: WorkspaceContext }
   | { kind: 'profilesFolder'; context: WorkspaceContext }
   | { kind: 'profile'; context: WorkspaceContext; profileId: string; active: boolean }
   | { kind: 'module'; context: WorkspaceContext; module: ModuleInfo }
@@ -212,15 +213,52 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           path.basename(element.context.projectRoot),
           vscode.TreeItemCollapsibleState.Expanded
         );
-        const flags: string[] = [];
-        if (this.offlineMode) flags.push('-o');
-        if (this.skipTests) flags.push('-DskipTests');
-        item.description = flags.length > 0 ? `Maven (${flags.join(' ')})` : 'Maven';
-        item.tooltip = element.context.effectiveLocalRepository
-          ? `${element.context.projectRoot}\nRepo: ${element.context.effectiveLocalRepository}`
-          : element.context.projectRoot;
-        item.iconPath = new vscode.ThemeIcon('project');
+        if (element.context.stale) {
+          const hasModules = element.context.modules.length > 0;
+          item.description = hasModules ? 'sync failed (using last good)' : 'sync failed';
+          const lastTime = element.context.lastSyncedAtEpochMs
+            ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
+            : '';
+          const errLine = element.context.syncError || 'Maven import failed';
+          item.tooltip = `${element.context.projectRoot}${lastTime}\nError: ${errLine}`;
+          item.iconPath = new vscode.ThemeIcon(
+            'warning',
+            new vscode.ThemeColor('problemsWarningIcon.foreground')
+          );
+        } else {
+          const flags: string[] = [];
+          if (this.offlineMode) flags.push('-o');
+          if (this.skipTests) flags.push('-DskipTests');
+          item.description = flags.length > 0 ? `Maven (${flags.join(' ')})` : 'Maven';
+          item.tooltip = element.context.effectiveLocalRepository
+            ? `${element.context.projectRoot}\nRepo: ${element.context.effectiveLocalRepository}`
+            : element.context.projectRoot;
+          item.iconPath = new vscode.ThemeIcon('project');
+        }
         item.contextValue = 'mavenWorkspace';
+        return item;
+      }
+      case 'syncWarning': {
+        const err = element.context.syncError || 'Maven import failed';
+        const firstLine = err.split('\n')[0]?.trim() || err;
+        const hasModules = element.context.modules.length > 0;
+        const item = new vscode.TreeItem(
+          hasModules ? 'Sync failed (using last good config)' : 'Maven import failed',
+          vscode.TreeItemCollapsibleState.None
+        );
+        item.description = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
+        const lastTime = element.context.lastSyncedAtEpochMs
+          ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
+          : '';
+        item.tooltip = `${err}${lastTime}\n\nClick to view KB Maven output.`;
+        item.iconPath = new vscode.ThemeIcon(
+          'warning',
+          new vscode.ThemeColor('problemsWarningIcon.foreground')
+        );
+        item.command = {
+          command: 'kb.maven.showOutput',
+          title: 'Show Maven Output',
+        };
         return item;
       }
       case 'profilesFolder': {
@@ -474,6 +512,9 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           element.context.modules.find((m) => path.resolve(m.rootDir) === rootNorm) ??
           element.context.modules[0];
         const children: MavenNode[] = [];
+        if (element.context.stale) {
+          children.push({ kind: 'syncWarning', context: element.context });
+        }
         if ((element.context.availableProfiles?.length ?? 0) > 0) {
           children.push({ kind: 'profilesFolder', context: element.context });
         }

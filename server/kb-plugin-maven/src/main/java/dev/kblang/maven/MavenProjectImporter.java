@@ -70,6 +70,8 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import javax.xml.XMLConstants;
@@ -85,6 +87,7 @@ public class MavenProjectImporter implements ProjectImporter {
     private static final RemoteRepository MAVEN_CENTRAL = new RemoteRepository.Builder(
             "central", "default", "https://repo.maven.apache.org/maven2/"
     ).build();
+    private static final Pattern PROPERTY_REF_PATTERN = Pattern.compile("\\$\\{([^${}]+)}");
     private final ConcurrentMap<String, List<PluginGoalInfo>> pluginGoalCache = new ConcurrentHashMap<>();
     private final MavenLifecycleProvider lifecycleProvider;
 
@@ -133,100 +136,125 @@ public class MavenProjectImporter implements ProjectImporter {
                 getBuildTool()
         );
 
-        Path settingsPath = resolveSettingsPath(params);
-        MavenSettingsParser.ParsedSettings settings = MavenSettingsParser.parse(settingsPath);
-        System.err.println("[kb-maven-server] settings.xml=" + (settingsPath != null ? settingsPath : "<default>")
-                + ", localRepository=" + settings.localRepository
-                + ", mirrors=" + settings.mirrors.size()
-                + ", settingsOffline=" + settings.offline);
+        try {
+            Path settingsPath = resolveSettingsPath(params);
+            MavenSettingsParser.ParsedSettings settings = MavenSettingsParser.parse(settingsPath);
+            System.err.println("[kb-maven-server] settings.xml=" + (settingsPath != null ? settingsPath : "<default>")
+                    + ", localRepository=" + settings.localRepository
+                    + ", mirrors=" + settings.mirrors.size()
+                    + ", settingsOffline=" + settings.offline);
 
-        RepositorySystem repoSystem = new RepositorySystemSupplier().get();
-        DefaultRepositorySystemSession session = MavenRepositorySystemUtils.newSession();
-        // Aether's DefaultArtifactDescriptorReader needs system properties (especially java.version)
-        // to evaluate <jdk> profile activators in parent/BOM POMs (e.g. spring-boot, apache, jboss, flowable).
-        session.setSystemProperties(System.getProperties());
-        session.setTransferListener(new StderrTransferListener());
-        boolean offline = (params != null && params.isOffline()) || settings.offline;
-        session.setOffline(offline);
+            RepositorySystem repoSystem = new RepositorySystemSupplier().get();
+            DefaultRepositorySystemSession session = MavenRepositorySystemUtils.newSession();
+            // Aether's DefaultArtifactDescriptorReader needs system properties (especially java.version)
+            // to evaluate <jdk> profile activators in parent/BOM POMs (e.g. spring-boot, apache, jboss, flowable).
+            session.setSystemProperties(System.getProperties());
+            session.setTransferListener(new StderrTransferListener());
+            boolean offline = (params != null && params.isOffline()) || settings.offline;
+            session.setOffline(offline);
 
-        Path localRepoDir = resolveLocalRepoDir(params, settings);
-        context.setEffectiveLocalRepository(localRepoDir.toString());
-        // Use SimpleLocalRepositoryManager (like mvn -llr / IDEA) so artifacts already cached in ~/.m2/repository
-        // are always trusted regardless of which mirror/repository ID recorded in _remote.repositories downloaded them.
-        session.setLocalRepositoryManager(
-                new SimpleLocalRepositoryManagerFactory().newInstance(session, new LocalRepository(localRepoDir.toFile()))
-        );
+            Path localRepoDir = resolveLocalRepoDir(params, settings);
+            context.setEffectiveLocalRepository(localRepoDir.toString());
+            // Use SimpleLocalRepositoryManager (like mvn -llr / IDEA) so artifacts already cached in ~/.m2/repository
+            // are always trusted regardless of which mirror/repository ID recorded in _remote.repositories downloaded them.
+            session.setLocalRepositoryManager(
+                    new SimpleLocalRepositoryManagerFactory().newInstance(session, new LocalRepository(localRepoDir.toFile()))
+            );
 
-        List<String> activeProfiles = (params != null && params.getProfiles() != null && !params.getProfiles().isEmpty())
-                ? new ArrayList<>(params.getProfiles())
-                : new ArrayList<>(settings.activeProfiles);
-        MavenWorkerModel workerModel = lifecycleProvider.inspect(
-                normalizedRoot,
-                params,
-                settingsPath,
-                localRepoDir
-        );
+            List<String> activeProfiles = (params != null && params.getProfiles() != null && !params.getProfiles().isEmpty())
+                    ? new ArrayList<>(params.getProfiles())
+                    : new ArrayList<>(settings.activeProfiles);
+            Properties settingsProperties = settings.activeProperties(activeProfiles);
+            MavenWorkerModel workerModel = lifecycleProvider.inspect(
+                    normalizedRoot,
+                    params,
+                    settingsPath,
+                    localRepoDir
+            );
 
-        DefaultModelBuilder modelBuilder = new DefaultModelBuilderFactory().newInstance();
-        Set<Path> visitedPoms = new LinkedHashSet<>();
-        Map<Path, Model> resolvedModels = new LinkedHashMap<>();
-        Set<String> availableProfiles = new LinkedHashSet<>();
+            DefaultModelBuilder modelBuilder = new DefaultModelBuilderFactory().newInstance();
+            Set<Path> visitedPoms = new LinkedHashSet<>();
+            Map<Path, Model> resolvedModels = new LinkedHashMap<>();
+            Set<String> availableProfiles = new LinkedHashSet<>();
 
-        List<RemoteRepository> baseRemoteRepos = MavenSettingsParser.applyMirrors(List.of(MAVEN_CENTRAL), settings);
-        System.err.println("[kb-maven-server] Remote repositories: " + baseRemoteRepos.stream()
-                .map(repo -> repo.getId() + " -> " + safeRepositoryUrl(repo.getUrl()))
-                .toList());
-        collectModuleModels(
-                normalizedRoot.resolve("pom.xml"),
-                repoSystem,
-                session,
-                modelBuilder,
-                baseRemoteRepos,
-                activeProfiles,
-                availableProfiles,
-                visitedPoms,
-                resolvedModels
-        );
-
-        context.getAvailableProfiles().addAll(availableProfiles);
-        context.getActiveProfiles().addAll(activeProfiles);
-
-        // Register multi-module reactor WorkspaceReader so Aether resolves sibling modules
-        // and all of their transitive third-party dependencies directly from workspace POMs.
-        session.setWorkspaceReader(new ReactorWorkspaceReader(resolvedModels));
-
-        boolean downloadSources = params != null && params.isDownloadSources();
-
-        for (Map.Entry<Path, Model> entry : resolvedModels.entrySet()) {
-            Path moduleDir = entry.getKey().getParent();
-            Model model = entry.getValue();
-
-            if (context.getTargetJavaVersion() == null) {
-                context.setTargetJavaVersion(extractJavaVersion(model));
-            }
-
-            // Keep root POM (even if packaging=pom) so the Maven panel can expose root-level global lifecycle goals.
-            boolean isRootPom = entry.getKey().equals(normalizedRoot.resolve("pom.xml"));
-            boolean hasSources = Files.isDirectory(moduleDir.resolve("src/main/java"))
-                    || Files.isDirectory(moduleDir.resolve("src/test/java"));
-            if (!isRootPom && "pom".equals(model.getPackaging()) && !hasSources) {
-                continue;
-            }
-
-            ModuleInfo moduleInfo = buildModuleInfo(
-                    moduleDir,
-                    model,
+            List<RemoteRepository> baseRemoteRepos = MavenSettingsParser.applyMirrors(List.of(MAVEN_CENTRAL), settings);
+            System.err.println("[kb-maven-server] Remote repositories: " + baseRemoteRepos.stream()
+                    .map(repo -> repo.getId() + " -> " + safeRepositoryUrl(repo.getUrl()))
+                    .toList());
+            collectModuleModels(
+                    normalizedRoot.resolve("pom.xml"),
                     repoSystem,
                     session,
-                    settings,
-                    resolvedModels,
-                    downloadSources,
-                    workerModel
+                    modelBuilder,
+                    baseRemoteRepos,
+                    activeProfiles,
+                    settingsProperties,
+                    availableProfiles,
+                    visitedPoms,
+                    resolvedModels
             );
-            mergeRepositories(context, model, settings, localRepoDir);
-            context.getModules().add(moduleInfo);
+
+            context.getAvailableProfiles().addAll(availableProfiles);
+            context.getActiveProfiles().addAll(activeProfiles);
+
+            // Register multi-module reactor WorkspaceReader so Aether resolves sibling modules
+            // and all of their transitive third-party dependencies directly from workspace POMs.
+            session.setWorkspaceReader(new ReactorWorkspaceReader(resolvedModels));
+
+            boolean downloadSources = params != null && params.isDownloadSources();
+
+            for (Map.Entry<Path, Model> entry : resolvedModels.entrySet()) {
+                Path moduleDir = entry.getKey().getParent();
+                Model model = entry.getValue();
+
+                if (context.getTargetJavaVersion() == null) {
+                    context.setTargetJavaVersion(extractJavaVersion(model, moduleDir, settingsProperties));
+                }
+
+                // Keep root POM (even if packaging=pom) so the Maven panel can expose root-level global lifecycle goals.
+                boolean isRootPom = entry.getKey().equals(normalizedRoot.resolve("pom.xml"));
+                boolean hasSources = Files.isDirectory(moduleDir.resolve("src/main/java"))
+                        || Files.isDirectory(moduleDir.resolve("src/test/java"));
+                if (!isRootPom && "pom".equals(model.getPackaging()) && !hasSources) {
+                    continue;
+                }
+
+                ModuleInfo moduleInfo = buildModuleInfo(
+                        moduleDir,
+                        model,
+                        repoSystem,
+                        session,
+                        settings,
+                        settingsProperties,
+                        resolvedModels,
+                        downloadSources,
+                        workerModel
+                );
+                mergeRepositories(context, model, settings, localRepoDir);
+                context.getModules().add(moduleInfo);
+            }
+        } catch (Exception importError) {
+            String summary = extractRootCauseSummary(importError);
+            Optional<WorkspaceContext> lastKnownGood = WorkspaceSnapshotCache.tryLoadLastKnownGood(
+                    getBuildTool(), normalizedRoot
+            );
+            if (lastKnownGood.isPresent()) {
+                WorkspaceContext fallback = lastKnownGood.get();
+                fallback.setFromCache(true);
+                fallback.setStale(true);
+                fallback.setSyncError(summary);
+                fallback.setImportDurationMs(System.currentTimeMillis() - startMs);
+                System.err.println("[kb-maven-server] Sync failed for " + normalizedRoot
+                        + " (" + summary + "); falling back to last-known-good snapshot ("
+                        + fallback.getModules().size() + " module(s))");
+                return fallback;
+            }
+            throw importError;
         }
 
+        context.setStale(false);
+        context.setSyncError(null);
+        context.setLastSyncedAtEpochMs(System.currentTimeMillis());
         context.setImportDurationMs(System.currentTimeMillis() - startMs);
         WorkspaceSnapshotCache.save(getBuildTool(), normalizedRoot, params, context);
         System.err.println("[kb-maven-server] Import complete: " + context.getModules().size()
@@ -316,6 +344,7 @@ public class MavenProjectImporter implements ProjectImporter {
             DefaultModelBuilder modelBuilder,
             List<RemoteRepository> baseRemoteRepos,
             List<String> activeProfiles,
+            Properties settingsProperties,
             Set<String> availableProfiles,
             Set<Path> visitedPoms,
             Map<Path, Model> resolvedModels
@@ -331,6 +360,9 @@ public class MavenProjectImporter implements ProjectImporter {
         request.setProcessPlugins(false);
         request.setTwoPhaseBuilding(false);
         request.setSystemProperties(System.getProperties());
+        if (settingsProperties != null && !settingsProperties.isEmpty()) {
+            request.setUserProperties(settingsProperties);
+        }
         if (!activeProfiles.isEmpty()) {
             request.setActiveProfileIds(activeProfiles);
         }
@@ -364,6 +396,7 @@ public class MavenProjectImporter implements ProjectImporter {
                     modelBuilder,
                     baseRemoteRepos,
                     activeProfiles,
+                    settingsProperties,
                     availableProfiles,
                     visitedPoms,
                     resolvedModels
@@ -377,6 +410,7 @@ public class MavenProjectImporter implements ProjectImporter {
             RepositorySystem repoSystem,
             DefaultRepositorySystemSession session,
             MavenSettingsParser.ParsedSettings settings,
+            Properties settingsProperties,
             Map<Path, Model> reactorModels,
             boolean downloadSources,
             MavenWorkerModel workerModel
@@ -421,7 +455,7 @@ public class MavenProjectImporter implements ProjectImporter {
 
         List<org.eclipse.aether.graph.Dependency> aetherDeps = new ArrayList<>();
         for (Dependency dep : model.getDependencies()) {
-            org.eclipse.aether.graph.Dependency aetherDep = toAetherDependency(dep);
+            org.eclipse.aether.graph.Dependency aetherDep = toAetherDependency(dep, model, moduleDir, settingsProperties);
             if (aetherDep != null) {
                 aetherDeps.add(aetherDep);
             }
@@ -430,7 +464,7 @@ public class MavenProjectImporter implements ProjectImporter {
         List<org.eclipse.aether.graph.Dependency> managedDeps = new ArrayList<>();
         if (model.getDependencyManagement() != null && model.getDependencyManagement().getDependencies() != null) {
             for (Dependency dep : model.getDependencyManagement().getDependencies()) {
-                org.eclipse.aether.graph.Dependency aetherDep = toAetherDependency(dep);
+                org.eclipse.aether.graph.Dependency aetherDep = toAetherDependency(dep, model, moduleDir, settingsProperties);
                 if (aetherDep != null) {
                     managedDeps.add(aetherDep);
                 }
@@ -538,7 +572,7 @@ public class MavenProjectImporter implements ProjectImporter {
         info.getSourceJars().addAll(sourceJars);
 
         // Extract maven-compiler-plugin <annotationProcessorPaths> and <generatedSourcesDirectory>
-        CompilerPluginAptConfig aptConfig = extractCompilerPluginAptConfig(model, moduleDir, managedDeps);
+        CompilerPluginAptConfig aptConfig = extractCompilerPluginAptConfig(model, moduleDir, managedDeps, settingsProperties);
         info.getGeneratedSourceRoots().addAll(aptConfig.generatedSourceRoots());
         if (!aptConfig.processorDeps().isEmpty()) {
             Set<String> resolvedAptJars = resolveAnnotationProcessorJars(
@@ -643,7 +677,8 @@ public class MavenProjectImporter implements ProjectImporter {
     private static CompilerPluginAptConfig extractCompilerPluginAptConfig(
             Model model,
             Path moduleDir,
-            List<org.eclipse.aether.graph.Dependency> managedDeps
+            List<org.eclipse.aether.graph.Dependency> managedDeps,
+            Properties extraProps
     ) {
         Map<String, String> managedVersions = new HashMap<>();
         for (org.eclipse.aether.graph.Dependency md : managedDeps) {
@@ -655,7 +690,12 @@ public class MavenProjectImporter implements ProjectImporter {
         // Also index direct dependency versions as fallback when <annotationProcessorPaths> omits <version>
         for (Dependency d : model.getDependencies()) {
             if (d.getGroupId() != null && d.getArtifactId() != null && d.getVersion() != null) {
-                managedVersions.putIfAbsent(d.getGroupId() + ":" + d.getArtifactId(), d.getVersion());
+                String g = interpolateProperties(d.getGroupId(), model, moduleDir, extraProps);
+                String a = interpolateProperties(d.getArtifactId(), model, moduleDir, extraProps);
+                String v = interpolateProperties(d.getVersion(), model, moduleDir, extraProps);
+                if (g != null && a != null && v != null) {
+                    managedVersions.putIfAbsent(g + ":" + a, v);
+                }
             }
         }
 
@@ -691,34 +731,40 @@ public class MavenProjectImporter implements ProjectImporter {
             if (!customMainFound) {
                 Xpp3Dom genMain = config.getChild("generatedSourcesDirectory");
                 if (genMain != null && genMain.getValue() != null && !genMain.getValue().isBlank()) {
-                    generatedMain = resolvePath(moduleDir, genMain.getValue().trim()).toAbsolutePath().normalize();
-                    customMainFound = true;
+                    String resolvedMain = interpolateProperties(genMain.getValue().trim(), model, moduleDir, extraProps);
+                    if (resolvedMain != null && !resolvedMain.isBlank()) {
+                        generatedMain = resolvePath(moduleDir, resolvedMain).toAbsolutePath().normalize();
+                        customMainFound = true;
+                    }
                 }
             }
             if (!customTestFound) {
                 Xpp3Dom genTest = config.getChild("generatedTestSourcesDirectory");
                 if (genTest != null && genTest.getValue() != null && !genTest.getValue().isBlank()) {
-                    generatedTest = resolvePath(moduleDir, genTest.getValue().trim()).toAbsolutePath().normalize();
-                    customTestFound = true;
+                    String resolvedTest = interpolateProperties(genTest.getValue().trim(), model, moduleDir, extraProps);
+                    if (resolvedTest != null && !resolvedTest.isBlank()) {
+                        generatedTest = resolvePath(moduleDir, resolvedTest).toAbsolutePath().normalize();
+                        customTestFound = true;
+                    }
                 }
             }
             Xpp3Dom pathsNode = config.getChild("annotationProcessorPaths");
             if (pathsNode != null) {
                 for (Xpp3Dom child : pathsNode.getChildren()) {
-                    String g = childText(child, "groupId");
-                    String a = childText(child, "artifactId");
+                    String g = interpolateProperties(childText(child, "groupId"), model, moduleDir, extraProps);
+                    String a = interpolateProperties(childText(child, "artifactId"), model, moduleDir, extraProps);
                     if (g == null || a == null) {
                         continue;
                     }
-                    String v = childText(child, "version");
+                    String v = interpolateProperties(childText(child, "version"), model, moduleDir, extraProps);
                     if (v == null) {
                         v = managedVersions.get(g + ":" + a);
                     }
                     if (v == null || v.isBlank()) {
                         continue;
                     }
-                    String classifier = childText(child, "classifier");
-                    String type = childText(child, "type");
+                    String classifier = interpolateProperties(childText(child, "classifier"), model, moduleDir, extraProps);
+                    String type = interpolateProperties(childText(child, "type"), model, moduleDir, extraProps);
                     String coordKey = g + ":" + a + ":" + (classifier != null ? classifier : "");
                     if (!aptDeps.containsKey(coordKey)) {
                         Artifact art = new DefaultArtifact(
@@ -1338,28 +1384,124 @@ public class MavenProjectImporter implements ProjectImporter {
         return repositories;
     }
 
-    private static String extractJavaVersion(Model model) {
+    private static String extractJavaVersion(Model model, Path moduleDir, Properties extraProps) {
         Properties props = model.getProperties();
         if (props == null) {
             return null;
         }
-        String release = props.getProperty("maven.compiler.release");
+        String release = interpolateProperties(props.getProperty("maven.compiler.release"), model, moduleDir, extraProps);
         if (release != null && !release.isBlank()) {
             return release.trim();
         }
-        String target = props.getProperty("maven.compiler.target");
+        String target = interpolateProperties(props.getProperty("maven.compiler.target"), model, moduleDir, extraProps);
         if (target != null && !target.isBlank()) {
             return target.trim();
         }
-        String source = props.getProperty("maven.compiler.source");
+        String source = interpolateProperties(props.getProperty("maven.compiler.source"), model, moduleDir, extraProps);
         if (source != null && !source.isBlank()) {
             return source.trim();
         }
-        String javaVersion = props.getProperty("java.version");
+        String javaVersion = interpolateProperties(props.getProperty("java.version"), model, moduleDir, extraProps);
         if (javaVersion != null && !javaVersion.isBlank()) {
             return javaVersion.trim();
         }
         return null;
+    }
+
+    static String interpolateProperties(String raw, Model model, Path moduleDir, Properties extraProps) {
+        if (raw == null || !raw.contains("${")) {
+            return raw;
+        }
+        String current = raw;
+        for (int depth = 0; depth < 8 && current.contains("${"); depth++) {
+            Matcher matcher = PROPERTY_REF_PATTERN.matcher(current);
+            StringBuilder sb = new StringBuilder();
+            boolean replacedAny = false;
+            while (matcher.find()) {
+                String key = matcher.group(1).trim();
+                String resolved = resolvePropertyValue(key, model, moduleDir, extraProps);
+                if (resolved != null) {
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(resolved));
+                    replacedAny = true;
+                } else {
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group(0)));
+                }
+            }
+            matcher.appendTail(sb);
+            current = sb.toString();
+            if (!replacedAny) {
+                break;
+            }
+        }
+        return current;
+    }
+
+    private static String resolvePropertyValue(String key, Model model, Path moduleDir, Properties extraProps) {
+        if (key == null || key.isEmpty()) {
+            return null;
+        }
+        if (extraProps != null) {
+            String fromSettings = extraProps.getProperty(key);
+            if (fromSettings != null) {
+                return fromSettings;
+            }
+        }
+        if (model != null && model.getProperties() != null) {
+            String fromModel = model.getProperties().getProperty(key);
+            if (fromModel != null) {
+                return fromModel;
+            }
+        }
+        if (model != null) {
+            switch (key) {
+                case "project.version", "pom.version", "version" -> {
+                    if (model.getVersion() != null) return model.getVersion();
+                    if (model.getParent() != null) return model.getParent().getVersion();
+                }
+                case "project.groupId", "pom.groupId", "groupId" -> {
+                    if (model.getGroupId() != null) return model.getGroupId();
+                    if (model.getParent() != null) return model.getParent().getGroupId();
+                }
+                case "project.artifactId", "pom.artifactId", "artifactId" -> {
+                    return model.getArtifactId();
+                }
+                case "project.packaging", "pom.packaging" -> {
+                    return model.getPackaging();
+                }
+                case "project.parent.version" -> {
+                    return model.getParent() != null ? model.getParent().getVersion() : null;
+                }
+                case "project.parent.groupId" -> {
+                    return model.getParent() != null ? model.getParent().getGroupId() : null;
+                }
+                case "project.parent.artifactId" -> {
+                    return model.getParent() != null ? model.getParent().getArtifactId() : null;
+                }
+                case "project.basedir", "basedir" -> {
+                    return moduleDir != null ? moduleDir.toAbsolutePath().normalize().toString() : null;
+                }
+                default -> {}
+            }
+        }
+        return System.getProperty(key);
+    }
+
+    static String extractRootCauseSummary(Throwable error) {
+        if (error == null) {
+            return "Unknown Maven import error";
+        }
+        String best = null;
+        Throwable cur = error;
+        int depth = 0;
+        while (cur != null && depth < 16) {
+            String msg = cur.getMessage();
+            if (msg != null && !msg.isBlank()) {
+                best = msg.trim();
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return best != null ? best : error.getClass().getSimpleName();
     }
 
     private static Path resolveSettingsPath(ImportProjectParams params) {
@@ -1464,24 +1606,40 @@ public class MavenProjectImporter implements ProjectImporter {
         }
     }
 
-    private static org.eclipse.aether.graph.Dependency toAetherDependency(Dependency dep) {
-        if (dep == null || dep.getGroupId() == null || dep.getArtifactId() == null || dep.getVersion() == null) {
+    private static org.eclipse.aether.graph.Dependency toAetherDependency(
+            Dependency dep,
+            Model model,
+            Path moduleDir,
+            Properties extraProps
+    ) {
+        if (dep == null) {
             return null;
         }
-        String scope = dep.getScope() != null ? dep.getScope() : JavaScopes.COMPILE;
-        String type = dep.getType() != null ? dep.getType() : "jar";
+        String groupId = interpolateProperties(dep.getGroupId(), model, moduleDir, extraProps);
+        String artifactId = interpolateProperties(dep.getArtifactId(), model, moduleDir, extraProps);
+        String version = interpolateProperties(dep.getVersion(), model, moduleDir, extraProps);
+        if (groupId == null || artifactId == null || version == null) {
+            return null;
+        }
+        String rawScope = interpolateProperties(dep.getScope(), model, moduleDir, extraProps);
+        String scope = rawScope != null ? rawScope : JavaScopes.COMPILE;
+        String rawType = interpolateProperties(dep.getType(), model, moduleDir, extraProps);
+        String type = rawType != null ? rawType : "jar";
+        String classifier = interpolateProperties(dep.getClassifier(), model, moduleDir, extraProps);
         Artifact artifact = new DefaultArtifact(
-                dep.getGroupId(),
-                dep.getArtifactId(),
-                dep.getClassifier() != null ? dep.getClassifier() : "",
+                groupId,
+                artifactId,
+                classifier != null ? classifier : "",
                 type,
-                dep.getVersion()
+                version
         );
         List<Exclusion> exclusions = new ArrayList<>();
         if (dep.getExclusions() != null) {
             for (org.apache.maven.model.Exclusion ex : dep.getExclusions()) {
-                if (ex.getGroupId() != null && ex.getArtifactId() != null) {
-                    exclusions.add(new Exclusion(ex.getGroupId(), ex.getArtifactId(), "*", "*"));
+                String exG = interpolateProperties(ex.getGroupId(), model, moduleDir, extraProps);
+                String exA = interpolateProperties(ex.getArtifactId(), model, moduleDir, extraProps);
+                if (exG != null && exA != null) {
+                    exclusions.add(new Exclusion(exG, exA, "*", "*"));
                 }
             }
         }

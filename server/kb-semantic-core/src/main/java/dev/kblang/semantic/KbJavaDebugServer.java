@@ -1,6 +1,5 @@
 package dev.kblang.semantic;
 
-import com.microsoft.java.debug.core.IEvaluatableBreakpoint;
 import com.microsoft.java.debug.core.JavaBreakpointLocation;
 import com.microsoft.java.debug.core.DebugSettings;
 import com.microsoft.java.debug.core.adapter.HotCodeReplaceEvent;
@@ -14,10 +13,6 @@ import com.microsoft.java.debug.core.adapter.ProtocolServer;
 import com.microsoft.java.debug.core.adapter.ProviderContext;
 import com.microsoft.java.debug.core.protocol.Types;
 import com.sun.jdi.Bootstrap;
-import com.sun.jdi.ObjectReference;
-import com.sun.jdi.StackFrame;
-import com.sun.jdi.ThreadReference;
-import com.sun.jdi.Value;
 import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.VirtualMachineManager;
 import com.sun.jdi.connect.Connector;
@@ -129,51 +124,9 @@ public final class KbJavaDebugServer {
                 return Observable.empty();
             }
         });
-        context.registerProvider(IEvaluationProvider.class, new IEvaluationProvider() {
-            @Override
-            public boolean isInEvaluation(ThreadReference thread) {
-                return false;
-            }
-
-            @Override
-            public java.util.concurrent.CompletableFuture<Value> evaluate(
-                    String expression, ThreadReference thread, int depth) {
-                return java.util.concurrent.CompletableFuture.failedFuture(
-                        new UnsupportedOperationException("Expression evaluation is not supported yet"));
-            }
-
-            @Override
-            public java.util.concurrent.CompletableFuture<Value> evaluate(
-                    String expression, ObjectReference thisContext, ThreadReference thread) {
-                return java.util.concurrent.CompletableFuture.failedFuture(
-                        new UnsupportedOperationException("Expression evaluation is not supported yet"));
-            }
-
-            @Override
-            public java.util.concurrent.CompletableFuture<Value> evaluateForBreakpoint(
-                    IEvaluatableBreakpoint breakpoint, ThreadReference thread) {
-                return java.util.concurrent.CompletableFuture.failedFuture(
-                        new UnsupportedOperationException("Conditional breakpoint evaluation is not supported yet"));
-            }
-
-            @Override
-            public java.util.concurrent.CompletableFuture<Value> invokeMethod(
-                    ObjectReference thisContext, String methodName, String methodSignature,
-                    Value[] args, ThreadReference thread, boolean invokeSuper) {
-                return java.util.concurrent.CompletableFuture.failedFuture(
-                        new UnsupportedOperationException("Method invocation is not supported yet"));
-            }
-
-            @Override
-            public void clearState(ThreadReference thread) {
-            }
-        });
-        context.registerProvider(ICompletionsProvider.class, new ICompletionsProvider() {
-            @Override
-            public List<Types.CompletionItem> codeComplete(StackFrame frame, String snippet, int line, int column) {
-                return List.of();
-            }
-        });
+        KbJdiEvaluationProvider evaluationProvider = new KbJdiEvaluationProvider();
+        context.registerProvider(IEvaluationProvider.class, evaluationProvider);
+        context.registerProvider(ICompletionsProvider.class, new KbDebugCompletionsProvider(evaluationProvider));
         return context;
     }
 

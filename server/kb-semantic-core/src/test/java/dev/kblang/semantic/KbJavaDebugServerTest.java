@@ -405,6 +405,298 @@ class KbJavaDebugServerTest {
         assertTrue(resolved.getContent().contains("return 42"));
     }
 
+    @Test
+    void dapDebugConsoleEvaluateCompletionsConditionalAndLogpoint(@TempDir Path tmp) throws Exception {
+        Path sourceRoot = tmp.resolve("src");
+        Path packageDir = sourceRoot.resolve("demo");
+        Path classes = tmp.resolve("classes");
+        Files.createDirectories(packageDir);
+        Files.createDirectories(classes);
+        Path source = packageDir.resolve("EvalApp.java");
+        Files.writeString(source, """
+                package demo;
+
+                import java.util.Arrays;
+                import java.util.List;
+
+                public class EvalApp {
+                    private static final int STATIC_BASE = 10;
+                    private int instanceFactor = 3;
+
+                    private int multiply(int x) {
+                        return x * instanceFactor;
+                    }
+
+                    public void run() {
+                        int marker = 41;
+                        String label = "hello";
+                        int[] nums = new int[]{2, 4, 6};
+                        List<String> items = Arrays.asList("a", "b");
+                        int sum = 0;
+                        for (int i = 0; i < 5; i++) {
+                            sum += i;
+                            marker = marker + 1;
+                        }
+                        System.out.println(label + ":" + marker + ":" + sum + ":" + nums.length + ":" + items.size());
+                    }
+
+                    public static void main(String[] args) {
+                        new EvalApp().run();
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        Path javac = Path.of(System.getProperty("java.home"), "bin", "javac");
+        Process compile = new ProcessBuilder(
+                javac.toString(), "-g", "-d", classes.toString(), source.toString())
+                .redirectErrorStream(true)
+                .start();
+        assertTrue(compile.waitFor(15, TimeUnit.SECONDS));
+        assertEquals(0, compile.exitValue(),
+                new String(compile.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+
+        WorkspaceIndex workspaceIndex = new WorkspaceIndex();
+        ModuleInfo module = new ModuleInfo("sample", tmp.toString());
+        module.setSourceRoots(List.of(sourceRoot.toString()));
+        module.setClasspath(List.of(classes.toString()));
+        module.setOutputDir(classes.toString());
+        WorkspaceContext workspace = new WorkspaceContext("sample", tmp.toString(), "unmanaged");
+        workspace.setModules(List.of(module));
+        workspaceIndex.updateWorkspace(workspace);
+
+        GlobalClassIndex globalClassIndex = new GlobalClassIndex();
+        JarSourceResolver jarSourceResolver = new JarSourceResolver(workspaceIndex);
+        JavaCompilerEngine compilerEngine =
+                new JavaCompilerEngine(workspaceIndex, jarSourceResolver, globalClassIndex);
+        KbJavaDebugServer debugServer =
+                new KbJavaDebugServer(workspaceIndex, globalClassIndex, jarSourceResolver, compilerEngine);
+        int port = debugServer.startDebugSession();
+
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(15_000);
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            BufferedWriter writer = new BufferedWriter(
+                    new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+
+            int seq = 1;
+            JsonObject initialize = new JsonObject();
+            initialize.addProperty("clientID", "kb-java-test");
+            initialize.addProperty("adapterID", "kb-java");
+            initialize.addProperty("pathFormat", "path");
+            initialize.addProperty("linesStartAt1", true);
+            initialize.addProperty("columnsStartAt1", true);
+            initialize.addProperty("supportsRunInTerminalRequest", false);
+            sendDap(writer, seq, "initialize", initialize);
+            assertTrue(readDap(reader, "response", seq++).get("success").getAsBoolean());
+
+            JsonObject launch = new JsonObject();
+            launch.addProperty("type", "kb-java");
+            launch.addProperty("name", "Eval test");
+            launch.addProperty("request", "launch");
+            launch.addProperty("mainClass", "demo.EvalApp");
+            launch.addProperty("cwd", tmp.toString());
+            launch.addProperty("args", "");
+            launch.addProperty("vmArgs", "-Dfile.encoding=UTF-8");
+            launch.addProperty("console", "internalConsole");
+            JsonArray classPaths = new JsonArray();
+            classPaths.add(classes.toString());
+            launch.add("classPaths", classPaths);
+            JsonArray sourcePaths = new JsonArray();
+            sourcePaths.add(sourceRoot.toString());
+            launch.add("sourcePaths", sourcePaths);
+            sendDap(writer, seq, "launch", launch);
+            assertTrue(readDap(reader, "response", seq++).get("success").getAsBoolean());
+
+            // Line 21: `sum += i;` -> logpoint; Line 22: `marker = marker + 1;` -> conditional breakpoint `i == 3`
+            JsonObject breakpointSource = new JsonObject();
+            breakpointSource.addProperty("name", source.getFileName().toString());
+            breakpointSource.addProperty("path", source.toString());
+            breakpointSource.addProperty("sourceReference", 0);
+
+            JsonObject logBp = new JsonObject();
+            logBp.addProperty("line", 21);
+            logBp.addProperty("logMessage", "LOOP_LOG i={i} sum={sum}");
+
+            JsonObject condBp = new JsonObject();
+            condBp.addProperty("line", 22);
+            condBp.addProperty("condition", "i == 3");
+
+            JsonArray breakpoints = new JsonArray();
+            breakpoints.add(logBp);
+            breakpoints.add(condBp);
+            JsonObject setBreakpoints = new JsonObject();
+            setBreakpoints.add("source", breakpointSource);
+            setBreakpoints.add("breakpoints", breakpoints);
+            setBreakpoints.addProperty("sourceModified", false);
+            sendDap(writer, seq, "setBreakpoints", setBreakpoints);
+            JsonObject setBpResp = readDap(reader, "response", seq++);
+            assertTrue(setBpResp.get("success").getAsBoolean(), setBpResp.toString());
+
+            sendDap(writer, seq++, "configurationDone", new JsonObject());
+
+            // Collect console output events (logpoints) until conditional breakpoint stops at i == 3
+            StringBuilder consoleLogs = new StringBuilder();
+            JsonObject stopped = readDapUntilStopped(reader, consoleLogs);
+            assertEquals("breakpoint", stopped.getAsJsonObject("body").get("reason").getAsString());
+            assertTrue(consoleLogs.toString().contains("LOOP_LOG i=0 sum=0"), "Missing logpoint i=0: " + consoleLogs);
+            assertTrue(consoleLogs.toString().contains("LOOP_LOG i=3 sum=3"), "Missing logpoint i=3: " + consoleLogs);
+
+            // Fetch top stack frame id
+            sendDap(writer, seq, "threads", new JsonObject());
+            JsonObject threadsResp = readDap(reader, "response", seq++);
+            long threadId = threadsResp.getAsJsonObject("body")
+                    .getAsJsonArray("threads").get(0).getAsJsonObject().get("id").getAsLong();
+
+            JsonObject stackTrace = new JsonObject();
+            stackTrace.addProperty("threadId", threadId);
+            stackTrace.addProperty("startFrame", 0);
+            stackTrace.addProperty("levels", 1);
+            sendDap(writer, seq, "stackTrace", stackTrace);
+            JsonObject stackResp = readDap(reader, "response", seq++);
+            JsonObject topFrame = stackResp.getAsJsonObject("body")
+                    .getAsJsonArray("stackFrames").get(0).getAsJsonObject();
+            assertEquals(22, topFrame.get("line").getAsInt());
+            int frameId = topFrame.get("id").getAsInt();
+
+            // 1. Evaluate locals, fields, arithmetic, string ops, method calls, arrays, static calls, new object, assignment
+            assertEquals("3", evalInFrame(writer, reader, seq++, frameId, "i"));
+            assertEquals("6", evalInFrame(writer, reader, seq++, frameId, "sum"));
+            assertEquals("54", evalInFrame(writer, reader, seq++, frameId, "marker + STATIC_BASE"));
+            assertEquals("9", evalInFrame(writer, reader, seq++, frameId, "this.multiply(i)"));
+            assertEquals("3", evalInFrame(writer, reader, seq++, frameId, "nums.length"));
+            assertEquals("4", evalInFrame(writer, reader, seq++, frameId, "nums[1]"));
+            assertEquals("2", evalInFrame(writer, reader, seq++, frameId, "items.size()"));
+            assertEquals("\"HELLO\"", evalInFrame(writer, reader, seq++, frameId, "label.toUpperCase()"));
+            // Regression: local variable access AFTER a method invocation (which invalidates prior JDI StackFrame)
+            assertEquals("\"HELLO:44\"", evalInFrame(writer, reader, seq++, frameId, "label.toUpperCase() + \":\" + marker"));
+            assertEquals("46", evalInFrame(writer, reader, seq++, frameId, "items.size() + marker"));
+            // Regression: array creation with short reference type name and primitive type
+            assertEquals("2", evalInFrame(writer, reader, seq++, frameId, "new String[2].length"));
+            assertEquals("\"y\"", evalInFrame(writer, reader, seq++, frameId, "new String[]{\"x\", \"y\"}[1]"));
+            assertEquals("8", evalInFrame(writer, reader, seq++, frameId, "new int[]{7, 8}[1]"));
+            assertEquals("44", evalInFrame(writer, reader, seq++, frameId, "Math.max(marker, 10)"));
+            assertEquals("true", evalInFrame(writer, reader, seq++, frameId, "label instanceof String"));
+            assertEquals("\"hi!\"", evalInFrame(writer, reader, seq++, frameId, "new StringBuilder(\"hi\").append(\"!\").toString()"));
+            assertEquals("100", evalInFrame(writer, reader, seq++, frameId, "marker = 100"));
+            assertEquals("100", evalInFrame(writer, reader, seq++, frameId, "marker"));
+            // Audit regressions: nested class static access, array cast/instanceof/class literals, trailing comment, bad-type assign
+            assertEquals("\"RUNNABLE\"", evalInFrame(writer, reader, seq++, frameId, "Thread.State.RUNNABLE.name()"));
+            assertEquals("true", evalInFrame(writer, reader, seq++, frameId, "nums instanceof int[]"));
+            assertEquals("6", evalInFrame(writer, reader, seq++, frameId, "((int[]) nums)[2]"));
+            assertEquals("\"String[]\"", evalInFrame(writer, reader, seq++, frameId, "String[].class.getSimpleName()"));
+            assertEquals("\"int\"", evalInFrame(writer, reader, seq++, frameId, "int.class.getName()"));
+            assertEquals("101", evalInFrame(writer, reader, seq++, frameId, "marker + 1 // trailing comment"));
+            JsonObject badAssign = new JsonObject();
+            badAssign.addProperty("expression", "marker = \"not-an-int\"");
+            badAssign.addProperty("frameId", frameId);
+            badAssign.addProperty("context", "repl");
+            sendDap(writer, seq, "evaluate", badAssign);
+            JsonObject badAssignResp = readDap(reader, "response", seq++);
+            assertFalse(badAssignResp.get("success").getAsBoolean(),
+                    "Assigning String to int local must fail with type error: " + badAssignResp);
+            assertTrue(badAssignResp.toString().contains("ClassCastException")
+                            || badAssignResp.toString().contains("Cannot convert"),
+                    "Expected ClassCastException, not unresolved symbol: " + badAssignResp);
+
+            // 2. Debug Console completions: verify exact label, text, and type fields
+            JsonObject topComp = new JsonObject();
+            topComp.addProperty("frameId", frameId);
+            topComp.addProperty("text", "mar");
+            topComp.addProperty("line", 1);
+            topComp.addProperty("column", 4);
+            sendDap(writer, seq, "completions", topComp);
+            JsonObject topCompResp = readDap(reader, "response", seq++);
+            assertTrue(topCompResp.get("success").getAsBoolean(), topCompResp.toString());
+            JsonArray topTargets = topCompResp.getAsJsonObject("body").getAsJsonArray("targets");
+            boolean foundMarkerItem = false;
+            for (var el : topTargets) {
+                JsonObject item = el.getAsJsonObject();
+                if ("marker".equals(item.get("label").getAsString())) {
+                    assertEquals("marker", item.get("text").getAsString());
+                    assertEquals("variable", item.get("type").getAsString());
+                    foundMarkerItem = true;
+                }
+            }
+            assertTrue(foundMarkerItem, "Expected 'marker' completion with text='marker' and type='variable', got: " + topTargets);
+
+            JsonObject memberComp = new JsonObject();
+            memberComp.addProperty("frameId", frameId);
+            memberComp.addProperty("text", "label.toUp");
+            memberComp.addProperty("line", 1);
+            memberComp.addProperty("column", 11);
+            sendDap(writer, seq, "completions", memberComp);
+            JsonObject memberCompResp = readDap(reader, "response", seq++);
+            assertTrue(memberCompResp.get("success").getAsBoolean(), memberCompResp.toString());
+            JsonArray memberTargets = memberCompResp.getAsJsonObject("body").getAsJsonArray("targets");
+            boolean foundToUpperItem = false;
+            for (var el : memberTargets) {
+                JsonObject item = el.getAsJsonObject();
+                if ("toUpperCase()".equals(item.get("label").getAsString())) {
+                    assertEquals("toUpperCase()", item.get("text").getAsString());
+                    assertEquals("method", item.get("type").getAsString());
+                    foundToUpperItem = true;
+                }
+            }
+            assertTrue(foundToUpperItem, "Expected 'toUpperCase()' completion with text='toUpperCase()' and type='method', got: " + memberTargets);
+
+            JsonObject disconnect = new JsonObject();
+            disconnect.addProperty("terminateDebuggee", true);
+            sendDap(writer, seq, "disconnect", disconnect);
+            assertTrue(readDap(reader, "response", seq).get("success").getAsBoolean());
+        }
+    }
+
+    private static String evalInFrame(
+            BufferedWriter writer,
+            BufferedReader reader,
+            int seq,
+            int frameId,
+            String expression
+    ) throws Exception {
+        JsonObject args = new JsonObject();
+        args.addProperty("expression", expression);
+        args.addProperty("frameId", frameId);
+        args.addProperty("context", "repl");
+        sendDap(writer, seq, "evaluate", args);
+        JsonObject resp = readDap(reader, "response", seq);
+        assertTrue(resp.get("success").getAsBoolean(),
+                "Evaluate failed for '" + expression + "': " + resp);
+        return resp.getAsJsonObject("body").get("result").getAsString();
+    }
+
+    private static JsonObject readDapUntilStopped(BufferedReader reader, StringBuilder consoleLogs) throws Exception {
+        while (true) {
+            int contentLength = -1;
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                if (line.startsWith("Content-Length:")) {
+                    contentLength = Integer.parseInt(line.substring("Content-Length:".length()).trim());
+                }
+            }
+            assertTrue(contentLength >= 0, "Missing DAP Content-Length header");
+            char[] body = new char[contentLength];
+            int offset = 0;
+            while (offset < contentLength) {
+                int read = reader.read(body, offset, contentLength - offset);
+                assertTrue(read > 0, "Unexpected end of DAP message");
+                offset += read;
+            }
+            JsonObject message = JsonParser.parseString(new String(body)).getAsJsonObject();
+            if ("event".equals(message.get("type").getAsString())) {
+                String evt = message.get("event").getAsString();
+                if ("output".equals(evt) && message.has("body")) {
+                    JsonObject b = message.getAsJsonObject("body");
+                    if (b.has("output")) {
+                        consoleLogs.append(b.get("output").getAsString());
+                    }
+                } else if ("stopped".equals(evt)) {
+                    return message;
+                }
+            }
+        }
+    }
+
     private static void createJar(Path classes, Path jar) throws Exception {
         try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(jar));
              Stream<Path> paths = Files.walk(classes)) {

@@ -4,11 +4,13 @@ import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import org.eclipse.lsp4j.CompletionItem;
+import org.eclipse.lsp4j.CompletionItemKind;
 import org.eclipse.lsp4j.CompletionList;
 import org.eclipse.lsp4j.CompletionParams;
 import org.eclipse.lsp4j.DidChangeTextDocumentParams;
 import org.eclipse.lsp4j.DidOpenTextDocumentParams;
 import org.eclipse.lsp4j.Position;
+import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.TextDocumentContentChangeEvent;
 import org.eclipse.lsp4j.TextDocumentIdentifier;
 import org.eclipse.lsp4j.TextDocumentItem;
@@ -301,6 +303,192 @@ class GroupCCompletionSpecTest {
                 """);
         changeDoc(f, file, 4, postfixCs.text());
         assertTrue(labelsOf(complete(f, file, postfixCs.position())).contains("sout"));
+    }
+
+    @Test
+    @DisplayName("C11: Member completion uses real member filterText, avoids short-prefix noise, and stays consistent under concurrent didChange")
+    void c11_memberCompletionFilterTextPrecisionAndConcurrency(@TempDir Path tempDir) throws Exception {
+        Fixture f = createFixture(tempDir);
+        Path builderFile = f.corePkg.resolve("AuthBuilderDemo.java");
+        String builderSrc = """
+                package core;
+                public class AuthBuilderDemo {
+                    public String getConfigurer() { return ""; }
+                    public String getDefaultUserDetailsService() { return ""; }
+                    public void eraseCredentials() {}
+                    public void apply(Object o) {}
+
+                    void demo(AuthBuilderDemo authenticationManagerBuilder) {
+                        authenticationManagerBuilder.getConfig
+                    }
+                }
+                """;
+        Files.writeString(builderFile, builderSrc);
+        openDoc(f, builderFile, builderSrc);
+
+        // 1. Short prefix `.g` must not include unrelated Object/builder methods like wait()/notify()/equals()
+        CursorSource oneChar = CursorSource.parse("""
+                package core;
+                public class AuthBuilderDemo {
+                    public String getConfigurer() { return ""; }
+                    public String getDefaultUserDetailsService() { return ""; }
+                    public void eraseCredentials() {}
+                    public void apply(Object o) {}
+
+                    void demo(AuthBuilderDemo authenticationManagerBuilder) {
+                        authenticationManagerBuilder.g$0
+                    }
+                }
+                """);
+        changeDoc(f, builderFile, 2, oneChar.text());
+        CompletionList oneCharList = complete(f, builderFile, oneChar.position());
+        List<String> oneCharLabels = labelsOf(oneCharList);
+        assertTrue(oneCharLabels.stream().anyMatch(l -> l.startsWith("getConfigurer(")),
+                "Expected getConfigurer for .g, got: " + oneCharLabels);
+        assertTrue(oneCharLabels.stream().noneMatch(l -> l.startsWith("wait(") || l.startsWith("equals(") || l.startsWith("apply(")),
+                "Short prefix .g must not match unrelated methods via typo distance, got: " + oneCharLabels);
+
+        // 2. Prefix `.get` & subsequence `.getCfg` must keep filterText = actual member name
+        CursorSource getPrefix = CursorSource.parse("""
+                package core;
+                public class AuthBuilderDemo {
+                    public String getConfigurer() { return ""; }
+                    public String getDefaultUserDetailsService() { return ""; }
+                    public void eraseCredentials() {}
+                    public void apply(Object o) {}
+
+                    void demo(AuthBuilderDemo authenticationManagerBuilder) {
+                        authenticationManagerBuilder.get$0
+                    }
+                }
+                """);
+        changeDoc(f, builderFile, 3, getPrefix.text());
+        CompletionList getList = complete(f, builderFile, getPrefix.position());
+        CompletionItem cfgFromGet = getList.getItems().stream()
+                .filter(i -> i.getLabel().startsWith("getConfigurer("))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Expected getConfigurer for .get, got: " + labelsOf(getList)));
+        assertEquals("getConfigurer", cfgFromGet.getFilterText(),
+                "Normal prefix match must keep filterText=memberName so VS Code does not filter it out on next keystroke");
+
+        CursorSource subseq = CursorSource.parse("""
+                package core;
+                public class AuthBuilderDemo {
+                    public String getConfigurer() { return ""; }
+                    public String getDefaultUserDetailsService() { return ""; }
+                    public void eraseCredentials() {}
+                    public void apply(Object o) {}
+
+                    void demo(AuthBuilderDemo authenticationManagerBuilder) {
+                        authenticationManagerBuilder.getCfg$0
+                    }
+                }
+                """);
+        changeDoc(f, builderFile, 4, subseq.text());
+        CompletionList subseqList = complete(f, builderFile, subseq.position());
+        CompletionItem cfgFromSubseq = subseqList.getItems().stream()
+                .filter(i -> i.getLabel().startsWith("getConfigurer("))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Expected getConfigurer for .getCfg, got: " + labelsOf(subseqList)));
+        assertEquals("getConfigurer", cfgFromSubseq.getFilterText());
+
+        // 3. Concurrent didChange + completion must never lose edits or leak synthetic `.__kb()` into openDocuments
+        String typedPrefix = "getConfigurer";
+        List<java.util.concurrent.CompletableFuture<Either<List<CompletionItem>, CompletionList>>> inFlight = new java.util.ArrayList<>();
+        int version = 5;
+        String lastText = "";
+        Position lastPos = null;
+        for (int len = 1; len <= typedPrefix.length(); len++) {
+            String curPrefix = typedPrefix.substring(0, len);
+            CursorSource step = CursorSource.parse("""
+                    package core;
+                    public class AuthBuilderDemo {
+                        public String getConfigurer() { return ""; }
+                        public String getDefaultUserDetailsService() { return ""; }
+                        public void eraseCredentials() {}
+                        public void apply(Object o) {}
+
+                        void demo(AuthBuilderDemo authenticationManagerBuilder) {
+                            authenticationManagerBuilder.%s$0
+                        }
+                    }
+                    """.formatted(curPrefix));
+            lastText = step.text();
+            lastPos = step.position();
+            changeDoc(f, builderFile, version++, lastText);
+            inFlight.add(f.server.getTextDocumentService().completion(
+                    new CompletionParams(new TextDocumentIdentifier(builderFile.toUri().toString()), lastPos)
+            ));
+        }
+        for (var fut : inFlight) {
+            fut.get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        }
+        assertEquals(lastText, f.server.getCompilerEngine().getDocumentContent(builderFile.toUri()),
+                "Concurrent completion must not overwrite or corrupt in-memory document content");
+        CompletionList finalList = complete(f, builderFile, lastPos);
+        assertTrue(labelsOf(finalList).stream().anyMatch(l -> l.startsWith("getConfigurer(")),
+                "Expected getConfigurer after rapid typing, got: " + labelsOf(finalList));
+    }
+
+    @Test
+    @DisplayName("C12: Type-slot completion on pasted declaration prioritizes class auto-import and suppresses variable-name suggestions")
+    void c12_pastedDeclarationTypeCompletionAndAutoImport(@TempDir Path tempDir) throws Exception {
+        Fixture f = createFixture(tempDir);
+        Path pasteFile = f.corePkg.resolve("PasteImportDemo.java");
+
+        // 1. Cursor at end of unimported type name: `SysUser| sysUser = null;`
+        CursorSource endOfType = CursorSource.parse("""
+                package core;
+                public class PasteImportDemo {
+                    void demo() {
+                        SysUser$0 sysUser = null;
+                    }
+                }
+                """);
+        Files.writeString(pasteFile, endOfType.text());
+        openDoc(f, pasteFile, endOfType.text());
+        CompletionList endList = complete(f, pasteFile, endOfType.position());
+        List<String> endLabels = labelsOf(endList);
+        assertTrue(endLabels.contains("SysUser"),
+                "Expected SysUser class completion for auto-import, got: " + endLabels);
+        assertFalse(endLabels.contains("sysUser"),
+                "Type declaration slot must not suggest local variable name 'sysUser', got: " + endLabels);
+        CompletionItem sysUserItem = findItem(endList, "SysUser");
+        assertEquals(CompletionItemKind.Class, sysUserItem.getKind());
+        assertNotNull(sysUserItem.getAdditionalTextEdits(), "Expected auto-import edit for system.SysUser");
+        assertTrue(sysUserItem.getAdditionalTextEdits().stream().anyMatch(e -> e.getNewText().contains("import system.SysUser;")),
+                "Expected import system.SysUser; edit");
+
+        // 2. Cursor in the middle of unimported type name: `Sys|User sysUser = null;`
+        CursorSource midType = CursorSource.parse("""
+                package core;
+                public class PasteImportDemo {
+                    void demo() {
+                        Sys$0User sysUser = null;
+                    }
+                }
+                """);
+        changeDoc(f, pasteFile, 2, midType.text());
+        CompletionList midList = complete(f, pasteFile, midType.position());
+        CompletionItem midItem = findItem(midList, "SysUser");
+        assertNotNull(midItem.getTextEdit(), "Expected full-identifier textEdit when cursor is inside type name");
+        Range editRange = midItem.getTextEdit().getLeft().getRange();
+        assertEquals(8, editRange.getStart().getCharacter());
+        assertEquals(15, editRange.getEnd().getCharacter());
+
+        // 3. Cursor after space when variable name already exists: `SysUser |sysUser = null;`
+        CursorSource afterSpace = CursorSource.parse("""
+                package core;
+                public class PasteImportDemo {
+                    void demo() {
+                        SysUser $0sysUser = null;
+                    }
+                }
+                """);
+        changeDoc(f, pasteFile, 3, afterSpace.text());
+        List<String> afterSpaceLabels = labelsOf(complete(f, pasteFile, afterSpace.position()));
+        assertFalse(afterSpaceLabels.contains("user"),
+                "VariableNameSuggester must not suggest variable names when an identifier already follows cursor: " + afterSpaceLabels);
     }
 
     @Test

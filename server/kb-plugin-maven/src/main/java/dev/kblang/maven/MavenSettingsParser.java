@@ -10,13 +10,27 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
 
 /**
  * Lightweight parser for Maven {@code settings.xml} extracting localRepository,
- * offline flag, mirrors, and default activeProfiles.
+ * offline flag, mirrors, default activeProfiles, and profile properties.
  */
 final class MavenSettingsParser {
+
+    static final class ProfileConfig {
+        final String id;
+        final boolean activeByDefault;
+        final Map<String, String> properties = new LinkedHashMap<>();
+
+        ProfileConfig(String id, boolean activeByDefault) {
+            this.id = id;
+            this.activeByDefault = activeByDefault;
+        }
+    }
 
     static final class MirrorConfig {
         final String id;
@@ -48,6 +62,24 @@ final class MavenSettingsParser {
         boolean offline;
         final List<MirrorConfig> mirrors = new ArrayList<>();
         final List<String> activeProfiles = new ArrayList<>();
+        final List<ProfileConfig> profiles = new ArrayList<>();
+
+        Properties activeProperties(List<String> requestedActiveProfiles) {
+            Properties props = new Properties();
+            List<String> effectiveActive = (requestedActiveProfiles != null && !requestedActiveProfiles.isEmpty())
+                    ? requestedActiveProfiles
+                    : activeProfiles;
+            for (ProfileConfig profile : profiles) {
+                boolean enabled = profile.activeByDefault
+                        || (profile.id != null && effectiveActive.contains(profile.id));
+                if (enabled) {
+                    for (Map.Entry<String, String> entry : profile.properties.entrySet()) {
+                        props.setProperty(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+            return props;
+        }
     }
 
     private MavenSettingsParser() {
@@ -104,6 +136,37 @@ final class MavenSettingsParser {
                         if (profile != null && !profile.isBlank()) {
                             result.activeProfiles.add(profile.trim());
                         }
+                    }
+                }
+            }
+
+            Element profilesEl = firstChildElement(root, "profiles");
+            if (profilesEl != null) {
+                NodeList children = profilesEl.getChildNodes();
+                for (int i = 0; i < children.getLength(); i++) {
+                    if (children.item(i) instanceof Element profileEl && "profile".equals(profileEl.getTagName())) {
+                        String id = childText(profileEl, "id");
+                        Element activationEl = firstChildElement(profileEl, "activation");
+                        boolean activeByDefault = activationEl != null
+                                && Boolean.parseBoolean(String.valueOf(childText(activationEl, "activeByDefault")).trim());
+                        ProfileConfig profile = new ProfileConfig(
+                                id != null ? id.trim() : "",
+                                activeByDefault
+                        );
+                        Element propsEl = firstChildElement(profileEl, "properties");
+                        if (propsEl != null) {
+                            NodeList propNodes = propsEl.getChildNodes();
+                            for (int j = 0; j < propNodes.getLength(); j++) {
+                                if (propNodes.item(j) instanceof Element propEl) {
+                                    String key = propEl.getTagName();
+                                    String val = propEl.getTextContent();
+                                    if (key != null && !key.isBlank() && val != null) {
+                                        profile.properties.put(key.trim(), val.trim());
+                                    }
+                                }
+                            }
+                        }
+                        result.profiles.add(profile);
                     }
                 }
             }

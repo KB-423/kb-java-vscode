@@ -119,6 +119,252 @@ function shouldDelegateToGradle(ws: WorkspaceContext | undefined, explicitRunUsi
   return globalMode === 'gradle';
 }
 
+const autoRenamingPaths = new Set<string>();
+const JAVA_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const JAVA_RESERVED_KEYWORDS = new Set([
+  'abstract', 'assert', 'boolean', 'break', 'byte', 'case', 'catch', 'char', 'class', 'const',
+  'continue', 'default', 'do', 'double', 'else', 'enum', 'extends', 'final', 'finally', 'float',
+  'for', 'goto', 'if', 'implements', 'import', 'instanceof', 'int', 'interface', 'long', 'native',
+  'new', 'package', 'private', 'protected', 'public', 'return', 'short', 'static', 'strictfp',
+  'super', 'switch', 'synchronized', 'this', 'throw', 'throws', 'transient', 'try', 'void',
+  'volatile', 'while', 'true', 'false', 'null',
+]);
+
+function isValidJavaIdentifier(name: string): boolean {
+  return JAVA_IDENT_RE.test(name) && !JAVA_RESERVED_KEYWORDS.has(name);
+}
+
+function inferJavaPackageForFile(fsPath: string): string {
+  const parentDir = path.dirname(path.resolve(fsPath));
+  const { ws, mod } = findWorkspaceAndModule(fsPath);
+  const candidateRoots: string[] = [];
+  if (mod) {
+    candidateRoots.push(
+      ...(mod.sourceRoots ?? []),
+      ...(mod.testSourceRoots ?? []),
+      ...(mod.generatedSourceRoots ?? []),
+      ...(mod.testGeneratedSourceRoots ?? [])
+    );
+  } else if (ws) {
+    for (const m of ws.modules) {
+      candidateRoots.push(...(m.sourceRoots ?? []), ...(m.testSourceRoots ?? []));
+    }
+  }
+
+  let bestRoot: string | undefined;
+  for (const rawRoot of candidateRoots) {
+    if (!rawRoot) {
+      continue;
+    }
+    const normRoot = path.resolve(rawRoot);
+    if (
+      (parentDir === normRoot || parentDir.startsWith(normRoot + path.sep)) &&
+      (!bestRoot || normRoot.length > bestRoot.length)
+    ) {
+      bestRoot = normRoot;
+    }
+  }
+
+  let relPath: string | undefined;
+  if (bestRoot) {
+    relPath = path.relative(bestRoot, parentDir);
+  } else {
+    const slashParent = parentDir.replace(/\\/g, '/');
+    for (const marker of ['/src/main/java/', '/src/test/java/', '/src/main/kotlin/', '/src/test/kotlin/', '/src/']) {
+      const idx = slashParent.lastIndexOf(marker);
+      if (idx >= 0) {
+        relPath = slashParent.slice(idx + marker.length);
+        break;
+      }
+    }
+  }
+
+  if (!relPath) {
+    return '';
+  }
+  const parts = relPath.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length === 0 || !parts.every((p) => isValidJavaIdentifier(p))) {
+    return '';
+  }
+  return parts.join('.');
+}
+
+function stripCommentsAndStringsForTopLevelScan(source: string): string {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const c = source[i];
+    const next = i + 1 < n ? source[i + 1] : '';
+    if (c === '/' && next === '/') {
+      while (i < n && source[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n) {
+        if (source[i] === '*' && i + 1 < n && source[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += source[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      const quote = c;
+      out += ' ';
+      i++;
+      while (i < n) {
+        if (source[i] === '\\' && i + 1 < n) {
+          out += '  ';
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) {
+          out += ' ';
+          i++;
+          break;
+        }
+        out += source[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+function extractTopLevelPublicTypeName(source: string): string | undefined {
+  const cleaned = stripCommentsAndStringsForTopLevelScan(source);
+  let depth = 0;
+  let topLevelBuf = '';
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '{') {
+      if (depth === 0) {
+        topLevelBuf += ' { ';
+      }
+      depth++;
+      continue;
+    }
+    if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth === 0) {
+      topLevelBuf += ch;
+    }
+  }
+  const match = /\bpublic\s+(?:(?:abstract|final|sealed|non-sealed|static|strictfp)\s+)*(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/.exec(
+    topLevelBuf
+  );
+  return match ? match[1] : undefined;
+}
+
+async function scaffoldNewJavaFiles(files: readonly vscode.Uri[]): Promise<void> {
+  const enabled = vscode.workspace
+    .getConfiguration('kb.java')
+    .get<boolean>('autoScaffoldNewFile', true);
+  if (!enabled) {
+    return;
+  }
+  for (const uri of files) {
+    if (uri.scheme !== 'file' || !uri.fsPath.endsWith('.java')) {
+      continue;
+    }
+    const baseName = path.basename(uri.fsPath);
+    if (baseName === 'package-info.java' || baseName === 'module-info.java') {
+      continue;
+    }
+    const className = baseName.slice(0, -'.java'.length);
+    if (!isValidJavaIdentifier(className)) {
+      continue;
+    }
+    try {
+      const stat = await fs.promises.stat(uri.fsPath);
+      if (!stat.isFile() || stat.size > 0) {
+        continue;
+      }
+      const pkg = inferJavaPackageForFile(uri.fsPath);
+      const skeleton = pkg
+        ? `package ${pkg};\n\npublic class ${className} {\n    \n}\n`
+        : `public class ${className} {\n    \n}\n`;
+
+      const openDoc = vscode.workspace.textDocuments.find(
+        (d) => d.uri.scheme === 'file' && path.resolve(d.uri.fsPath) === path.resolve(uri.fsPath)
+      );
+      if (openDoc) {
+        if (openDoc.getText().trim().length > 0) {
+          continue;
+        }
+        const edit = new vscode.WorkspaceEdit();
+        edit.insert(openDoc.uri, new vscode.Position(0, 0), skeleton);
+        await vscode.workspace.applyEdit(edit);
+        await openDoc.save();
+      } else {
+        await fs.promises.writeFile(uri.fsPath, skeleton, 'utf8');
+      }
+
+      const activeEditor = vscode.window.activeTextEditor;
+      if (
+        activeEditor &&
+        activeEditor.document.uri.scheme === 'file' &&
+        path.resolve(activeEditor.document.uri.fsPath) === path.resolve(uri.fsPath)
+      ) {
+        const bodyLine = pkg ? 3 : 1;
+        const pos = new vscode.Position(bodyLine, 4);
+        activeEditor.selection = new vscode.Selection(pos, pos);
+      }
+    } catch {
+      // Ignore transient FS errors
+    }
+  }
+}
+
+async function maybeAutoRenameFileForPublicClass(doc: vscode.TextDocument): Promise<void> {
+  if (doc.uri.scheme !== 'file' || !doc.uri.fsPath.endsWith('.java')) {
+    return;
+  }
+  const enabled = vscode.workspace
+    .getConfiguration('kb.java', doc.uri)
+    .get<boolean>('autoRenameFileOnPublicClassChange', true);
+  if (!enabled) {
+    return;
+  }
+  const baseName = path.basename(doc.uri.fsPath);
+  if (baseName === 'package-info.java' || baseName === 'module-info.java') {
+    return;
+  }
+  const currentTypeName = baseName.slice(0, -'.java'.length);
+  const declaredPublicName = extractTopLevelPublicTypeName(doc.getText());
+  if (!declaredPublicName || !isValidJavaIdentifier(declaredPublicName) || declaredPublicName === currentTypeName) {
+    return;
+  }
+
+  const currentFsPath = path.resolve(doc.uri.fsPath);
+  const targetFsPath = path.join(path.dirname(currentFsPath), `${declaredPublicName}.java`);
+  if (fs.existsSync(targetFsPath) || autoRenamingPaths.has(currentFsPath)) {
+    return;
+  }
+  autoRenamingPaths.add(currentFsPath);
+  try {
+    const edit = new vscode.WorkspaceEdit();
+    edit.renameFile(doc.uri, vscode.Uri.file(targetFsPath));
+    await vscode.workspace.applyEdit(edit);
+  } finally {
+    autoRenamingPaths.delete(currentFsPath);
+  }
+}
+
 function isTestSourcePath(fsPath: string | undefined, mod: ModuleInfo | undefined): boolean {
   if (!fsPath) {
     return false;
@@ -832,6 +1078,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     vscode.workspace.registerTextDocumentContentProvider('kb-class', jarContentProvider),
     vscode.workspace.registerTextDocumentContentProvider('kb-kt-jar', jarContentProvider),
     vscode.workspace.onDidOpenTextDocument(ensureVirtualJvmLanguage),
+    vscode.workspace.onDidCreateFiles((event) => {
+      void scaffoldNewJavaFiles(event.files);
+    }),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      void maybeAutoRenameFileForPublicClass(doc);
+    }),
     outputChannel,
     statusBarItem,
     jvmWatcher,

@@ -8,6 +8,7 @@ import dev.kblang.api.KotlinDslScriptInfo;
 import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
+import dev.kblang.api.cron.CronExpressionAnalyzer;
 import dev.kblang.api.plugin.CrossLanguageBridge;
 import dev.kblang.api.plugin.SharedDocumentStore;
 import dev.kblang.api.plugin.VirtualJavaStub;
@@ -777,6 +778,20 @@ public class KotlinCompilerEngine {
         int offset = positionToOffset(text, position);
         if (offset < 0) {
             return null;
+        }
+        for (CronExpressionAnalyzer.StringLiteralSpan span : CronExpressionAnalyzer.scanStringLiterals(text)) {
+            if (offset >= span.startOffset() && offset <= span.endOffset()) {
+                Optional<CronExpressionAnalyzer.CronAnalysis> analysisOpt =
+                        CronExpressionAnalyzer.analyzeStandalone(span.value());
+                if (analysisOpt.isPresent()) {
+                    Range range = new Range(
+                            offsetToPositionPublic(text, span.startOffset()),
+                            offsetToPositionPublic(text, span.endOffset())
+                    );
+                    return new Hover(new MarkupContent(MarkupKind.MARKDOWN, analysisOpt.get().toHoverMarkdown()), range);
+                }
+                break;
+            }
         }
         return hoverWithK2(normalized, text, position, offset);
     }

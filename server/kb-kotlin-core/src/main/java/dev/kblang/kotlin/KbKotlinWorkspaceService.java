@@ -39,6 +39,13 @@ public class KbKotlinWorkspaceService implements WorkspaceService {
 
     @Override
     public void didChangeWatchedFiles(DidChangeWatchedFilesParams params) {
+        if (params != null && params.getChanges() != null) {
+            for (org.eclipse.lsp4j.FileEvent change : params.getChanges()) {
+                if (change != null && change.getType() == org.eclipse.lsp4j.FileChangeType.Deleted) {
+                    textDocumentService.handleFileDeleted(change.getUri());
+                }
+            }
+        }
         textDocumentService.recheckOpenDocuments();
     }
 }

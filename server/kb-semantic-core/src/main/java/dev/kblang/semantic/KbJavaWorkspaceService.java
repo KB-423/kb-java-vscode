@@ -4,7 +4,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import org.eclipse.lsp4j.DidChangeConfigurationParams;
 import org.eclipse.lsp4j.DidChangeWatchedFilesParams;
+import org.eclipse.lsp4j.RenameFilesParams;
 import org.eclipse.lsp4j.SymbolInformation;
+import org.eclipse.lsp4j.WorkspaceEdit;
 import org.eclipse.lsp4j.WorkspaceSymbol;
 import org.eclipse.lsp4j.WorkspaceSymbolParams;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
@@ -108,8 +110,18 @@ public class KbJavaWorkspaceService implements WorkspaceService {
     }
 
     @Override
+    public CompletableFuture<WorkspaceEdit> willRenameFiles(RenameFilesParams params) {
+        return CompletableFuture.supplyAsync(() -> JavaMoveRefactor.computeWillRenameEdits(compilerEngine, params));
+    }
+
+    @Override
     public void didChangeWatchedFiles(DidChangeWatchedFilesParams params) {
         if (params != null && params.getChanges() != null && !params.getChanges().isEmpty()) {
+            for (org.eclipse.lsp4j.FileEvent change : params.getChanges()) {
+                if (change != null && change.getType() == org.eclipse.lsp4j.FileChangeType.Deleted) {
+                    textDocumentService.handleFileDeleted(change.getUri());
+                }
+            }
             compilerEngine.invalidateSessionCache();
             compilerEngine.getGlobalClassIndex().reindexWorkspaceAsync(compilerEngine.getWorkspaceIndex());
             textDocumentService.recheckOpenDocuments();

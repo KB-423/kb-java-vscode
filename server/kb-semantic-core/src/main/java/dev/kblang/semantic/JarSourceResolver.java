@@ -16,6 +16,10 @@ import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
 
+import javax.lang.model.element.Element;
+import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.ExecutableElement;
+import javax.lang.model.element.VariableElement;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileObject;
 import javax.tools.SimpleJavaFileObject;
@@ -51,6 +55,7 @@ public class JarSourceResolver {
     private volatile SharedDecompiler sharedDecompiler = VineflowerSharedDecompiler.defaultInstance();
     private final Set<String> sourceMissCache = ConcurrentHashMap.newKeySet();
     private final Map<String, Map<String, Range>> symbolRangeCache = new ConcurrentHashMap<>();
+    private final Map<String, ParsedSymbolIndex> parsedIndexCache = new ConcurrentHashMap<>();
 
     public JarSourceResolver(WorkspaceIndex workspaceIndex) {
         this.workspaceIndex = workspaceIndex;
@@ -70,6 +75,7 @@ public class JarSourceResolver {
         sharedDecompiler.clearEntryCache();
         sourceMissCache.clear();
         symbolRangeCache.clear();
+        parsedIndexCache.clear();
     }
 
     /**
@@ -255,24 +261,54 @@ public class JarSourceResolver {
      */
     public Range locateSymbolFast(String rawUri, String targetSymbolName) {
         String uri = normalizeKbJarUri(rawUri);
-        ResolveJarEntryResult cached = sharedDecompiler.getCachedEntry(uri).orElse(null);
-        if (cached == null && uri.startsWith(CLASS_SCHEME + ":")) {
+        String content = resolveFastContent(uri);
+        if (content != null) {
+            return lookupCachedSymbolRange(uri, content, targetSymbolName);
+        }
+        return new Range(new Position(0, 0), new Position(0, 0));
+    }
+
+    /**
+     * Fast element-aware location for {@code goToDefinition} / {@code hover}:
+     * distinguishes constructors (and overloaded constructors/methods by parameter count &amp; simple types)
+     * from their enclosing class declaration.
+     */
+    public Range locateElementFast(String rawUri, Element element) {
+        if (element == null) {
+            return new Range(new Position(0, 0), new Position(0, 0));
+        }
+        String uri = normalizeKbJarUri(rawUri);
+        String content = resolveFastContent(uri);
+        if (content == null) {
+            return new Range(new Position(0, 0), new Position(0, 0));
+        }
+        ParsedSymbolIndex parsed = parsedIndexCache.computeIfAbsent(uri, k -> buildParsedSymbolIndex(content));
+        Range matched = parsed.locate(element);
+        if (matched != null) {
+            return matched;
+        }
+        String fallbackName = element.getKind() == ElementKind.CONSTRUCTOR && element.getEnclosingElement() != null
+                ? element.getEnclosingElement().getSimpleName().toString()
+                : element.getSimpleName().toString();
+        return lookupCachedSymbolRange(uri, content, fallbackName);
+    }
+
+    private String resolveFastContent(String normalizedUri) {
+        ResolveJarEntryResult cached = sharedDecompiler.getCachedEntry(normalizedUri).orElse(null);
+        if (cached == null && normalizedUri.startsWith(CLASS_SCHEME + ":")) {
             try {
-                cached = resolve(uri);
+                cached = resolve(normalizedUri);
             } catch (IOException e) {
                 System.err.println("[kb-java-server] Failed to resolve class file "
-                        + uri + ": " + e.getMessage());
-                return new Range(new Position(0, 0), new Position(0, 0));
+                        + normalizedUri + ": " + e.getMessage());
+                return null;
             }
         }
         if (cached != null) {
-            return lookupCachedSymbolRange(uri, cached.getContent(), targetSymbolName);
+            return cached.getContent();
         }
-        Optional<ResolveJarEntryResult> src = resolveFromSourcesOnly(uri);
-        if (src.isPresent()) {
-            return lookupCachedSymbolRange(uri, src.get().getContent(), targetSymbolName);
-        }
-        return new Range(new Position(0, 0), new Position(0, 0));
+        Optional<ResolveJarEntryResult> src = resolveFromSourcesOnly(normalizedUri);
+        return src.map(ResolveJarEntryResult::getContent).orElse(null);
     }
 
     /**
@@ -562,11 +598,222 @@ public class JarSourceResolver {
         }
         long start = positions.getStartPosition(unit, node);
         if (start >= 0) {
-            int line = (int) lineMap.getLineNumber(start) - 1;
-            int col = (int) lineMap.getColumnNumber(start) - 1;
-            Position pos = new Position(Math.max(0, line), Math.max(0, col));
+            Position pos = JavaCompilerEngine.offsetToPosition(lineMap, start);
             index.put(name, new Range(pos, pos));
         }
+    }
+
+    private record MethodDeclEntry(
+            String ownerSimpleName,
+            boolean isConstructor,
+            String name,
+            List<String> paramSimpleTypes,
+            Range range
+    ) {
+    }
+
+    private record FieldDeclEntry(
+            String ownerSimpleName,
+            String name,
+            Range range
+    ) {
+    }
+
+    private static final class ParsedSymbolIndex {
+        private final Map<String, Range> classes = new HashMap<>();
+        private final List<MethodDeclEntry> methods = new ArrayList<>();
+        private final List<FieldDeclEntry> fields = new ArrayList<>();
+
+        Range locate(Element element) {
+            ElementKind kind = element.getKind();
+            String ownerSimple = element.getEnclosingElement() != null
+                    ? element.getEnclosingElement().getSimpleName().toString()
+                    : "";
+
+            if (kind == ElementKind.CLASS || kind == ElementKind.INTERFACE
+                    || kind == ElementKind.ENUM || kind == ElementKind.RECORD
+                    || kind == ElementKind.ANNOTATION_TYPE) {
+                return classes.get(element.getSimpleName().toString());
+            }
+
+            if ((kind == ElementKind.CONSTRUCTOR || kind == ElementKind.METHOD)
+                    && element instanceof ExecutableElement exec) {
+                boolean isCtor = kind == ElementKind.CONSTRUCTOR;
+                String targetName = isCtor ? "<init>" : exec.getSimpleName().toString();
+                List<String> expectedParams = new ArrayList<>(exec.getParameters().size());
+                for (VariableElement param : exec.getParameters()) {
+                    expectedParams.add(simplifyTypeForMatch(param.asType().toString()));
+                }
+
+                Range exactMatch = null;
+                Range arityMatch = null;
+                Range firstMatch = null;
+                for (MethodDeclEntry entry : methods) {
+                    if (entry.isConstructor() != isCtor) {
+                        continue;
+                    }
+                    if (!isCtor && !targetName.equals(entry.name())) {
+                        continue;
+                    }
+                    if (!ownerSimple.isEmpty() && !ownerSimple.equals(entry.ownerSimpleName())) {
+                        continue;
+                    }
+                    if (firstMatch == null) {
+                        firstMatch = entry.range();
+                    }
+                    if (entry.paramSimpleTypes().size() == expectedParams.size()) {
+                        if (arityMatch == null) {
+                            arityMatch = entry.range();
+                        }
+                        if (paramsMatch(entry.paramSimpleTypes(), expectedParams)) {
+                            exactMatch = entry.range();
+                            break;
+                        }
+                    }
+                }
+                if (exactMatch != null) return exactMatch;
+                if (arityMatch != null) return arityMatch;
+                if (firstMatch != null) return firstMatch;
+                if (isCtor && !ownerSimple.isEmpty()) {
+                    return classes.get(ownerSimple);
+                }
+                return null;
+            }
+
+            if (kind == ElementKind.FIELD || kind == ElementKind.ENUM_CONSTANT
+                    || kind == ElementKind.RECORD_COMPONENT) {
+                String name = element.getSimpleName().toString();
+                for (FieldDeclEntry f : fields) {
+                    if (name.equals(f.name()) && (ownerSimple.isEmpty() || ownerSimple.equals(f.ownerSimpleName()))) {
+                        return f.range();
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private static ParsedSymbolIndex buildParsedSymbolIndex(String sourceContent) {
+        ParsedSymbolIndex parsed = new ParsedSymbolIndex();
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null || sourceContent == null || sourceContent.isBlank()) {
+            return parsed;
+        }
+        JavaFileObject fileObj = new SimpleJavaFileObject(
+                URI.create("string:///Decompiled.java"), JavaFileObject.Kind.SOURCE) {
+            @Override
+            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                return sourceContent;
+            }
+        };
+        try {
+            JavacTask task = (JavacTask) compiler.getTask(null, null, d -> {}, List.of(), null, List.of(fileObj));
+            Iterable<? extends CompilationUnitTree> units = task.parse();
+            Trees trees = Trees.instance(task);
+            SourcePositions positions = trees.getSourcePositions();
+
+            for (CompilationUnitTree unit : units) {
+                LineMap lineMap = unit.getLineMap();
+                java.util.Deque<String> ownerStack = new java.util.ArrayDeque<>();
+                new TreeScanner<Void, Void>() {
+                    @Override
+                    public Void visitClass(ClassTree node, Void unused) {
+                        String clsName = node.getSimpleName().toString();
+                        if (!clsName.isEmpty()) {
+                            Range r = JavaCompilerEngine.findDeclNameRangePublic(
+                                    unit, node, positions, lineMap, sourceContent, clsName);
+                            parsed.classes.putIfAbsent(clsName, r);
+                        }
+                        ownerStack.push(clsName);
+                        try {
+                            return super.visitClass(node, unused);
+                        } finally {
+                            ownerStack.pop();
+                        }
+                    }
+
+                    @Override
+                    public Void visitMethod(MethodTree node, Void unused) {
+                        String owner = ownerStack.isEmpty() ? "" : ownerStack.peek();
+                        String n = node.getName().toString();
+                        boolean isCtor = "<init>".equals(n);
+                        String declName = isCtor ? owner : n;
+                        List<String> paramTypes = new ArrayList<>(node.getParameters().size());
+                        for (VariableTree p : node.getParameters()) {
+                            String rawType = p.getType() != null ? p.getType().toString() : "";
+                            paramTypes.add(simplifyTypeForMatch(rawType));
+                        }
+                        Range r = JavaCompilerEngine.findDeclNameRangePublic(
+                                unit, node, positions, lineMap, sourceContent, declName);
+                        parsed.methods.add(new MethodDeclEntry(owner, isCtor, n, paramTypes, r));
+                        return super.visitMethod(node, unused);
+                    }
+
+                    @Override
+                    public Void visitVariable(VariableTree node, Void unused) {
+                        String owner = ownerStack.isEmpty() ? "" : ownerStack.peek();
+                        String n = node.getName().toString();
+                        if (!n.isEmpty()) {
+                            Range r = JavaCompilerEngine.findDeclNameRangePublic(
+                                    unit, node, positions, lineMap, sourceContent, n);
+                            parsed.fields.add(new FieldDeclEntry(owner, n, r));
+                        }
+                        return super.visitVariable(node, unused);
+                    }
+                }.scan(unit, null);
+            }
+        } catch (Exception ignored) {
+        }
+        return parsed;
+    }
+
+    static String simplifyTypeForMatch(String rawType) {
+        if (rawType == null || rawType.isBlank()) {
+            return "";
+        }
+        // Strip annotations like @Nullable and generics like <String, Integer>
+        String s = rawType.replaceAll("@[A-Za-z0-9_$.]+(?:\\([^)]*\\))?\\s*", "").trim();
+        s = stripGenericsBalanced(s);
+        // Normalize varargs `...` to `[]`
+        s = s.replace("...", "[]").replaceAll("\\s+", "");
+        int arrayIdx = s.indexOf('[');
+        String base = arrayIdx >= 0 ? s.substring(0, arrayIdx) : s;
+        String suffix = arrayIdx >= 0 ? s.substring(arrayIdx) : "";
+        int lastDot = base.lastIndexOf('.');
+        if (lastDot >= 0) {
+            base = base.substring(lastDot + 1);
+        }
+        return base + suffix;
+    }
+
+    private static String stripGenericsBalanced(String type) {
+        StringBuilder sb = new StringBuilder(type.length());
+        int depth = 0;
+        for (int i = 0; i < type.length(); i++) {
+            char c = type.charAt(i);
+            if (c == '<') {
+                depth++;
+            } else if (c == '>') {
+                if (depth > 0) depth--;
+            } else if (depth == 0) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    static boolean paramsMatch(List<String> declared, List<String> expected) {
+        if (declared.size() != expected.size()) {
+            return false;
+        }
+        for (int i = 0; i < declared.size(); i++) {
+            String d = declared.get(i);
+            String e = expected.get(i);
+            if (!d.equals(e)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void deleteRecursively(Path dir) {

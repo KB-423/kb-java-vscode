@@ -14,6 +14,7 @@
     "package:vsix": "node ./scripts/package-vsix.mjs",
     "test:launch-plan": "node ./scripts/test-launch-plan.mjs",
     "test:workspace-bus": "node ./scripts/test-workspace-bus.mjs",
+    "test:contracts": "node ./scripts/test-vscode-contracts.mjs",
     "test:e2e": "node ./scripts/test-vscode-e2e.mjs"
   },
   "devDependencies": {

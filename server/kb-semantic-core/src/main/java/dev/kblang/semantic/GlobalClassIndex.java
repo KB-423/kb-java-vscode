@@ -196,15 +196,15 @@ public class GlobalClassIndex {
             Set<Path> visibleJars
     ) {
         ensureJdkIndexed();
-        String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        String query = prefix == null ? "" : prefix;
         Map<String, ClassEntry> dedup = new LinkedHashMap<>();
-        collectVisible(visibleSourceRoots, sourceRootClasses, workspaceClasses, lower, false, dedup);
-        collectVisible(visibleJars, jarFileClasses, jarClasses, lower, false, dedup);
-        collectMatchingDedup(jdkClasses, lower, false, dedup);
+        collectVisible(visibleSourceRoots, sourceRootClasses, workspaceClasses, query, false, dedup);
+        collectVisible(visibleJars, jarFileClasses, jarClasses, query, false, dedup);
+        collectMatchingDedup(jdkClasses, query, false, dedup);
 
         List<ClassEntry> candidates = new ArrayList<>(dedup.values());
         candidates.sort(Comparator
-                .comparingInt((ClassEntry e) -> score(e, lower, currentPackage))
+                .comparingInt((ClassEntry e) -> score(e, query, currentPackage))
                 .thenComparing(ClassEntry::simpleName)
                 .thenComparing(ClassEntry::fqn));
 
@@ -218,11 +218,11 @@ public class GlobalClassIndex {
      * Searches only source classes.
      */
     public List<ClassEntry> searchWorkspaceByPrefix(String prefix, String currentPackage, int limit) {
-        String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        String query = prefix == null ? "" : prefix;
         List<ClassEntry> candidates = new ArrayList<>();
-        collectMatching(workspaceClasses, lower, candidates);
+        collectMatching(workspaceClasses, query, candidates);
         candidates.sort(Comparator
-                .comparingInt((ClassEntry e) -> score(e, lower, currentPackage))
+                .comparingInt((ClassEntry e) -> score(e, query, currentPackage))
                 .thenComparing(ClassEntry::simpleName)
                 .thenComparing(ClassEntry::fqn));
         if (candidates.size() > limit) {
@@ -243,15 +243,15 @@ public class GlobalClassIndex {
             Set<Path> visibleJars
     ) {
         ensureJdkIndexed();
-        String lower = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        String query = prefix == null ? "" : prefix;
         Map<String, ClassEntry> dedup = new LinkedHashMap<>();
-        collectVisible(visibleSourceRoots, sourceRootClasses, workspaceClasses, lower, true, dedup);
-        collectVisible(visibleJars, jarFileClasses, jarClasses, lower, true, dedup);
-        collectMatchingDedup(jdkClasses, lower, true, dedup);
+        collectVisible(visibleSourceRoots, sourceRootClasses, workspaceClasses, query, true, dedup);
+        collectVisible(visibleJars, jarFileClasses, jarClasses, query, true, dedup);
+        collectMatchingDedup(jdkClasses, query, true, dedup);
 
         List<ClassEntry> candidates = new ArrayList<>(dedup.values());
         candidates.sort(Comparator
-                .comparingInt((ClassEntry e) -> scoreAnnotation(e, lower, currentPackage))
+                .comparingInt((ClassEntry e) -> scoreAnnotation(e, query, currentPackage))
                 .thenComparing(ClassEntry::simpleName)
                 .thenComparing(ClassEntry::fqn));
 
@@ -265,25 +265,25 @@ public class GlobalClassIndex {
             Set<Path> visibleKeys,
             Map<Path, Map<String, ClassEntry>> scopedMap,
             Map<String, ClassEntry> fallbackAll,
-            String lowerPrefix,
+            String query,
             boolean annotationsOnly,
             Map<String, ClassEntry> out
     ) {
         if (visibleKeys == null) {
-            collectMatchingDedup(fallbackAll, lowerPrefix, annotationsOnly, out);
+            collectMatchingDedup(fallbackAll, query, annotationsOnly, out);
             return;
         }
         for (Path key : visibleKeys) {
             Map<String, ClassEntry> bucket = scopedMap.get(key.toAbsolutePath().normalize());
             if (bucket != null) {
-                collectMatchingDedup(bucket, lowerPrefix, annotationsOnly, out);
+                collectMatchingDedup(bucket, query, annotationsOnly, out);
             }
         }
     }
 
     private static void collectMatchingDedup(
             Map<String, ClassEntry> map,
-            String lowerPrefix,
+            String query,
             boolean annotationsOnly,
             Map<String, ClassEntry> out
     ) {
@@ -291,19 +291,19 @@ public class GlobalClassIndex {
             if (annotationsOnly && !e.isAnnotation()) {
                 continue;
             }
-            if (lowerPrefix.isEmpty() || e.simpleName().toLowerCase(Locale.ROOT).startsWith(lowerPrefix)) {
+            if (query.isEmpty() || CamelCaseMatcher.matches(e.simpleName(), query)) {
                 out.putIfAbsent(e.fqn(), e);
             }
         }
     }
 
-    private static int scoreAnnotation(ClassEntry e, String lowerPrefix, String currentPackage) {
-        int s = score(e, lowerPrefix, currentPackage);
+    private static int scoreAnnotation(ClassEntry e, String query, String currentPackage) {
+        int s = score(e, query, currentPackage);
         if ("java.lang.Override".equals(e.fqn())
                 || "java.lang.SuppressWarnings".equals(e.fqn())
                 || "java.lang.Deprecated".equals(e.fqn())
                 || "java.lang.FunctionalInterface".equals(e.fqn())) {
-            s -= 20;
+            s -= 120;
         }
         return s;
     }
@@ -360,16 +360,23 @@ public class GlobalClassIndex {
     }
 
     public List<ClassEntry> searchWorkspaceSymbols(String query, int limit) {
-        String lower = query == null ? "" : query.toLowerCase(Locale.ROOT);
+        String raw = query == null ? "" : query.trim();
+        String lower = raw.toLowerCase(Locale.ROOT);
         List<ClassEntry> matches = new ArrayList<>();
         for (ClassEntry e : workspaceClasses.values()) {
-            if (lower.isEmpty()
+            if (raw.isEmpty()
+                    || CamelCaseMatcher.matches(e.simpleName(), raw)
                     || e.simpleName().toLowerCase(Locale.ROOT).contains(lower)
                     || e.fqn().toLowerCase(Locale.ROOT).contains(lower)) {
                 matches.add(e);
             }
         }
-        matches.sort(Comparator.comparing(ClassEntry::simpleName));
+        matches.sort(Comparator
+                .comparingInt((ClassEntry e) -> {
+                    int camel = CamelCaseMatcher.matchScore(e.simpleName(), raw);
+                    return camel >= 0 ? camel : 10_000;
+                })
+                .thenComparing(ClassEntry::simpleName));
         if (matches.size() > limit) {
             return matches.subList(0, limit);
         }
@@ -378,34 +385,51 @@ public class GlobalClassIndex {
 
     private static void collectMatching(
             Map<String, ClassEntry> map,
-            String lowerPrefix,
+            String query,
             List<ClassEntry> out
     ) {
         for (ClassEntry e : map.values()) {
-            if (lowerPrefix.isEmpty() || e.simpleName().toLowerCase(Locale.ROOT).startsWith(lowerPrefix)) {
+            if (query.isEmpty() || CamelCaseMatcher.matches(e.simpleName(), query)) {
                 out.add(e);
             }
         }
     }
 
-    private static int score(ClassEntry e, String lowerPrefix, String currentPackage) {
+    private static int score(ClassEntry e, String query, String currentPackage) {
         int s = 0;
-        if (!e.simpleName().toLowerCase(Locale.ROOT).equals(lowerPrefix)) {
-            s += 10;
+        if (query != null && !query.isEmpty()) {
+            int match = CamelCaseMatcher.matchScore(e.simpleName(), query);
+            if (match < 0) {
+                s += 50_000;
+            } else if (match < CamelCaseMatcher.TIER_PREFIX_CS) {
+                // Exact match
+                s += 0;
+            } else if (match < CamelCaseMatcher.TIER_CAMEL_CS) {
+                // Prefix match (case-sensitive slightly preferred over case-insensitive)
+                s += 10_000 + (match >= CamelCaseMatcher.TIER_PREFIX_IC ? 100 : 0) + (match % 1000) / 10;
+            } else if (match < CamelCaseMatcher.TIER_CAMEL_IC) {
+                // Case-sensitive CamelCase match
+                s += 20_000 + (match - CamelCaseMatcher.TIER_CAMEL_CS);
+            } else {
+                // Case-insensitive / lowercase CamelCase match
+                s += 30_000 + (match - CamelCaseMatcher.TIER_CAMEL_IC);
+            }
         }
         if (currentPackage != null && !currentPackage.isEmpty() && e.packageName().equals(currentPackage)) {
-            s -= 5;
+            s -= 500;
         }
         switch (e.origin()) {
             case WORKSPACE -> s += 0;
-            case DEPENDENCY_JAR -> s += 2;
+            case DEPENDENCY_JAR -> s += 200;
             case JDK -> {
-                if (e.packageName().equals("java.lang") || e.packageName().equals("java.util")) {
-                    s += 1;
+                if ("java.lang.Object".equals(e.fqn()) && !"Object".equals(query)) {
+                    s += 900;
+                } else if (e.packageName().equals("java.lang") || e.packageName().equals("java.util")) {
+                    s += 100;
                 } else if (e.packageName().startsWith("java.")) {
-                    s += 3;
+                    s += 300;
                 } else {
-                    s += 6;
+                    s += 600;
                 }
             }
         }

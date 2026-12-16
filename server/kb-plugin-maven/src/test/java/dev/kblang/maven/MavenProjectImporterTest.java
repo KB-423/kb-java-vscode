@@ -424,6 +424,107 @@ class MavenProjectImporterTest {
                 "Expected test dep junit-jupiter-api in testRuntimeClasspath: " + mod.getTestRuntimeClasspath());
     }
 
+    @Test
+    void resolvesPropertyReferencesInDependenciesAndAnnotationProcessorPaths(@TempDir Path tempDir) throws Exception {
+        Path settingsFile = tempDir.resolve("settings.xml");
+        Files.writeString(settingsFile, """
+                <settings>
+                  <profiles>
+                    <profile>
+                      <id>versions</id>
+                      <activation>
+                        <activeByDefault>true</activeByDefault>
+                      </activation>
+                      <properties>
+                        <ext.slf4j.version>2.0.16</ext.slf4j.version>
+                      </properties>
+                    </profile>
+                  </profiles>
+                </settings>
+                """);
+        Files.writeString(tempDir.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>dev.kblang.props</groupId>
+                    <artifactId>props-demo</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <apt.slf4j.version>${ext.slf4j.version}</apt.slf4j.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.slf4j</groupId>
+                            <artifactId>slf4j-api</artifactId>
+                            <version>${ext.slf4j.version}</version>
+                        </dependency>
+                    </dependencies>
+                    <build>
+                        <plugins>
+                            <plugin>
+                                <groupId>org.apache.maven.plugins</groupId>
+                                <artifactId>maven-compiler-plugin</artifactId>
+                                <configuration>
+                                    <annotationProcessorPaths>
+                                        <path>
+                                            <groupId>org.slf4j</groupId>
+                                            <artifactId>slf4j-api</artifactId>
+                                            <version>${apt.slf4j.version}</version>
+                                        </path>
+                                    </annotationProcessorPaths>
+                                </configuration>
+                            </plugin>
+                        </plugins>
+                    </build>
+                </project>
+                """);
+        Files.createDirectories(tempDir.resolve("src/main/java/demo"));
+        Files.writeString(tempDir.resolve("src/main/java/demo/App.java"), "package demo; public class App {}");
+
+        var params = new dev.kblang.api.rpc.ImportProjectParams(tempDir.toString());
+        params.setUserSettingsFile(settingsFile.toString());
+        params.setForceRefresh(true);
+
+        MavenProjectImporter importer = newImporter();
+        WorkspaceContext ctx = importer.importProject(tempDir, params);
+
+        var mod = ctx.getModules().get(0);
+        assertTrue(mod.getClasspath().stream().anyMatch(cp -> cp.contains("slf4j-api-2.0.16")),
+                "Expected ${ext.slf4j.version} resolved in classpath, got: " + mod.getClasspath());
+        assertTrue(mod.getAnnotationProcessorPath().stream().anyMatch(p -> p.contains("slf4j-api-2.0.16")),
+                "Expected ${apt.slf4j.version} resolved in annotationProcessorPath, got: " + mod.getAnnotationProcessorPath());
+    }
+
+    @Test
+    void fallsBackToLastKnownGoodSnapshotWhenPomBecomesInvalid(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>dev.kblang.fallback</groupId>
+                    <artifactId>fallback-demo</artifactId>
+                    <version>1.0.0</version>
+                </project>
+                """);
+        Files.createDirectories(tempDir.resolve("src/main/java/demo"));
+        Files.writeString(tempDir.resolve("src/main/java/demo/App.java"), "package demo; public class App {}");
+
+        MavenProjectImporter importer = newImporter();
+        WorkspaceContext good = importer.importProject(tempDir);
+        assertFalse(good.isStale());
+        assertEquals(1, good.getModules().size());
+
+        // Break pom.xml syntax
+        Files.writeString(tempDir.resolve("pom.xml"), "<project><broken");
+
+        var refreshParams = new dev.kblang.api.rpc.ImportProjectParams(tempDir.toString());
+        refreshParams.setForceRefresh(true);
+        WorkspaceContext fallback = importer.importProject(tempDir, refreshParams);
+        assertTrue(fallback.isStale(), "Expected stale=true on fallback");
+        assertTrue(fallback.isFromCache(), "Expected fromCache=true on fallback");
+        assertNotNull(fallback.getSyncError(), "Expected syncError populated");
+        assertEquals(1, fallback.getModules().size());
+        assertEquals("fallback-demo", fallback.getModules().get(0).getName());
+    }
+
     private static MavenProjectImporter newImporter() {
         return new MavenProjectImporter(new TestMavenLifecycleProvider());
     }

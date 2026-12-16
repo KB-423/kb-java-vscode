@@ -6,6 +6,7 @@ import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.LineMap;
+import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
@@ -103,6 +104,21 @@ public final class JavaIdeaFeatures {
                                 DocumentHighlightKind.Read));
                     }
                     return super.visitMemberSelect(node, unused);
+                }
+
+                @Override
+                public Void visitMemberReference(MemberReferenceTree node, Void unused) {
+                    boolean matchesName = node.getMode() == MemberReferenceTree.ReferenceMode.INVOKE
+                            ? node.getName().toString().equals(targetName)
+                            : target.getKind() == ElementKind.CONSTRUCTOR;
+                    if (matchesName && target.equals(session.trees().getElement(getCurrentPath()))) {
+                        Range r = JavaCompilerEngine.findMemberReferenceNameRangePublic(
+                                unit, node, session.positions(), lm, unitText);
+                        if (r != null) {
+                            highlights.add(new DocumentHighlight(r, DocumentHighlightKind.Read));
+                        }
+                    }
+                    return super.visitMemberReference(node, unused);
                 }
 
                 @Override

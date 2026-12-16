@@ -14,6 +14,7 @@ import org.eclipse.lsp4j.CodeActionParams;
 import org.eclipse.lsp4j.Diagnostic;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
+import org.eclipse.lsp4j.RenameFile;
 import org.eclipse.lsp4j.TextEdit;
 import org.eclipse.lsp4j.WorkspaceEdit;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
@@ -44,6 +45,12 @@ public final class CodeActionProvider {
 
     private static final Pattern EN_SYMBOL = Pattern.compile("symbol:\\s+(?:class|variable|interface)\\s+([A-Za-z_][A-Za-z0-9_]*)");
     private static final Pattern ZH_SYMBOL = Pattern.compile("符号:\\s*(?:类|变量|接口)\\s+([A-Za-z_][A-Za-z0-9_]*)");
+    private static final Pattern EN_PUBLIC_CLASS_FILE = Pattern.compile(
+            "(?:class|interface|enum|record)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s+is public,\\s+should be declared in a file named\\s+([A-Za-z_$][A-Za-z0-9_$]*\\.java)"
+    );
+    private static final Pattern ZH_PUBLIC_CLASS_FILE = Pattern.compile(
+            "(?:类|接口|枚举|记录)\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*是公共的[,，]\\s*应在名为\\s*([A-Za-z_$][A-Za-z0-9_$]*\\.java)\\s*的文件中声明"
+    );
 
     private CodeActionProvider() {
     }
@@ -95,6 +102,46 @@ public final class CodeActionProvider {
             List<Either<org.eclipse.lsp4j.Command, CodeAction>> actions
     ) {
         String msg = diag.getMessage() != null ? diag.getMessage() : "";
+
+        // 0a. Package path mismatch quick fix
+        if (isPackageMismatchDiagnostic(diag)) {
+            engine.resolveExpectedPackageName(normalizedUri).ifPresent(expectedPkg -> {
+                TextEdit fixEdit = JavaImportManager.createFixPackageEdit(sourceText, expectedPkg);
+                if (fixEdit != null) {
+                    String currentPkg = JavaCompilerEngine.extractPackageName(sourceText);
+                    String title;
+                    if (expectedPkg.isEmpty()) {
+                        title = "Remove package declaration";
+                    } else if (currentPkg.isEmpty()) {
+                        title = "Add package declaration '" + expectedPkg + "'";
+                    } else {
+                        title = "Change package declaration to '" + expectedPkg + "'";
+                    }
+                    CodeAction fixAction = new CodeAction(title);
+                    fixAction.setKind(CodeActionKind.QuickFix);
+                    fixAction.setIsPreferred(true);
+                    fixAction.setDiagnostics(List.of(diag));
+                    fixAction.setEdit(new WorkspaceEdit(Map.of(rawUri, List.of(fixEdit))));
+                    actions.add(Either.forRight(fixAction));
+                }
+            });
+            return;
+        }
+
+        // 0b. Unused / redundant import quick fix
+        if (isUnusedImportDiagnostic(diag) && diag.getRange() != null) {
+            int importLine = diag.getRange().getStart().getLine();
+            TextEdit removeEdit = JavaImportManager.createRemoveImportLineEdit(sourceText, importLine);
+            if (removeEdit != null) {
+                CodeAction removeAction = new CodeAction("Remove unused import");
+                removeAction.setKind(CodeActionKind.QuickFix);
+                removeAction.setIsPreferred(true);
+                removeAction.setDiagnostics(List.of(diag));
+                removeAction.setEdit(new WorkspaceEdit(Map.of(rawUri, List.of(removeEdit))));
+                actions.add(Either.forRight(removeAction));
+            }
+            return;
+        }
 
         // 1. Auto-import & Create local variable for unresolved symbols
         String symbol = extractSymbolName(msg);
@@ -157,6 +204,71 @@ public final class CodeActionProvider {
             if (implAction != null) {
                 actions.add(Either.forRight(implAction));
             }
+        }
+
+        // 3. Public class name does not match file name -> Rename file to '<DeclaredName>.java' / Rename type to '<FileName>'
+        addPublicClassFileMismatchQuickFixes(rawUri, normalizedUri, sourceText, diag, msg, actions);
+    }
+
+    private static void addPublicClassFileMismatchQuickFixes(
+            String rawUri,
+            URI normalizedUri,
+            String sourceText,
+            Diagnostic diag,
+            String msg,
+            List<Either<org.eclipse.lsp4j.Command, CodeAction>> actions
+    ) {
+        String declaredName = null;
+        String expectedFileName = null;
+        Matcher en = EN_PUBLIC_CLASS_FILE.matcher(msg);
+        if (en.find()) {
+            declaredName = en.group(1);
+            expectedFileName = en.group(2);
+        } else {
+            Matcher zh = ZH_PUBLIC_CLASS_FILE.matcher(msg);
+            if (zh.find()) {
+                declaredName = zh.group(1);
+                expectedFileName = zh.group(2);
+            }
+        }
+        if (declaredName == null || expectedFileName == null) {
+            return;
+        }
+        try {
+            Path currentPath = Path.of(normalizedUri).toAbsolutePath().normalize();
+            Path targetPath = currentPath.resolveSibling(expectedFileName);
+            if (!java.nio.file.Files.exists(targetPath)) {
+                WorkspaceEdit renameFileEdit = new WorkspaceEdit();
+                renameFileEdit.setDocumentChanges(List.of(
+                        Either.forRight(new RenameFile(rawUri, targetPath.toUri().toString()))
+                ));
+                CodeAction renameFileAction = new CodeAction("Rename file to '" + expectedFileName + "'");
+                renameFileAction.setKind(CodeActionKind.QuickFix);
+                renameFileAction.setIsPreferred(true);
+                renameFileAction.setDiagnostics(List.of(diag));
+                renameFileAction.setEdit(renameFileEdit);
+                actions.add(Either.forRight(renameFileAction));
+            }
+
+            // Also offer renaming the declared type back to match the existing file name
+            Path fileNamePath = currentPath.getFileName();
+            if (fileNamePath != null && fileNamePath.toString().endsWith(".java") && diag.getRange() != null) {
+                String currentSimple = fileNamePath.toString().substring(0, fileNamePath.toString().length() - ".java".length());
+                int line = diag.getRange().getStart().getLine();
+                String[] lines = sourceText.split("\n", -1);
+                if (line >= 0 && line < lines.length && !currentSimple.isEmpty() && !currentSimple.equals(declaredName)) {
+                    int col = lines[line].indexOf(declaredName);
+                    if (col >= 0) {
+                        Range nameRange = new Range(new Position(line, col), new Position(line, col + declaredName.length()));
+                        CodeAction renameTypeAction = new CodeAction("Rename type to '" + currentSimple + "'");
+                        renameTypeAction.setKind(CodeActionKind.QuickFix);
+                        renameTypeAction.setDiagnostics(List.of(diag));
+                        renameTypeAction.setEdit(new WorkspaceEdit(Map.of(rawUri, List.of(new TextEdit(nameRange, currentSimple)))));
+                        actions.add(Either.forRight(renameTypeAction));
+                    }
+                }
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -291,22 +403,17 @@ public final class CodeActionProvider {
                 return null;
             }
 
-            Set<String> usedIdentifiers = new HashSet<>();
-            new TreePathScanner<Void, Void>() {
-                @Override
-                public Void visitImport(ImportTree node, Void unused) {
-                    return null; // Do not count identifiers inside import statements themselves
+            String currentPkg = unit.getPackageName() != null ? unit.getPackageName().toString() : "";
+            Set<String> usedIdentifiers = JavaImportManager.collectUsedIdentifiers(unit, sourceText);
+            boolean hasWildcardImport = false;
+            for (ImportTree imp : unit.getImports()) {
+                if (!imp.isStatic() && imp.getQualifiedIdentifier().toString().endsWith(".*")) {
+                    hasWildcardImport = true;
+                    break;
                 }
+            }
 
-                @Override
-                public Void visitIdentifier(IdentifierTree node, Void unused) {
-                    usedIdentifiers.add(node.getName().toString());
-                    return super.visitIdentifier(node, unused);
-                }
-            }.scan(unit, null);
-
-            TreeSet<String> keptStatic = new TreeSet<>();
-            TreeSet<String> keptNormal = new TreeSet<>();
+            List<JavaImportManager.ImportEntry> kept = new ArrayList<>();
             LineMap lm = unit.getLineMap();
             SourcePositions positions = session.positions();
 
@@ -319,18 +426,18 @@ public final class CodeActionProvider {
                 if (e >= 0) lastImportEnd = Math.max(lastImportEnd, e);
 
                 String qid = imp.getQualifiedIdentifier().toString();
+                boolean isStatic = imp.isStatic();
                 boolean keep = qid.endsWith(".*");
                 if (!keep) {
                     int lastDot = qid.lastIndexOf('.');
+                    String ownerPrefix = lastDot > 0 ? qid.substring(0, lastDot) : "";
                     String simple = lastDot >= 0 ? qid.substring(lastDot + 1) : qid;
-                    keep = usedIdentifiers.contains(simple);
+                    boolean redundantSamePkg = !isStatic && !currentPkg.isEmpty() && ownerPrefix.equals(currentPkg);
+                    boolean redundantJavaLang = !isStatic && !hasWildcardImport && "java.lang".equals(ownerPrefix);
+                    keep = !redundantSamePkg && !redundantJavaLang && usedIdentifiers.contains(simple);
                 }
                 if (keep) {
-                    if (imp.isStatic()) {
-                        keptStatic.add("import static " + qid + ";");
-                    } else {
-                        keptNormal.add("import " + qid + ";");
-                    }
+                    kept.add(new JavaImportManager.ImportEntry(isStatic, qid));
                 }
             }
 
@@ -338,16 +445,8 @@ public final class CodeActionProvider {
                 return null;
             }
 
-            StringBuilder organized = new StringBuilder();
-            for (String s : keptNormal) {
-                organized.append(s).append("\n");
-            }
-            if (!keptNormal.isEmpty() && !keptStatic.isEmpty()) {
-                organized.append("\n");
-            }
-            for (String s : keptStatic) {
-                organized.append(s).append("\n");
-            }
+            String lineSep = sourceText.contains("\r\n") ? "\r\n" : "\n";
+            String newText = JavaImportManager.formatImports(kept, lineSep);
 
             int startLine = (int) Math.max(0, lm.getLineNumber(firstImportStart) - 1);
             int endLine = (int) Math.max(startLine, lm.getLineNumber(lastImportEnd) - 1);
@@ -356,7 +455,6 @@ public final class CodeActionProvider {
             // Include trailing newline if replacing whole import block
             Range range = new Range(new Position(startLine, 0), new Position(endLine + 1 < lines.length ? endLine + 1 : endLine, endLine + 1 < lines.length ? 0 : endCol));
 
-            String newText = organized.toString();
             CodeAction action = new CodeAction("Organize Imports");
             action.setKind(CodeActionKind.SourceOrganizeImports);
             action.setEdit(new WorkspaceEdit(Map.of(rawUri, List.of(new TextEdit(range, newText)))));
@@ -364,6 +462,26 @@ public final class CodeActionProvider {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static boolean isPackageMismatchDiagnostic(Diagnostic diag) {
+        return diag != null
+                && diag.getCode() != null
+                && diag.getCode().isLeft()
+                && JavaImportManager.PACKAGE_MISMATCH_CODE.equals(diag.getCode().getLeft());
+    }
+
+    private static boolean isUnusedImportDiagnostic(Diagnostic diag) {
+        if (diag == null) {
+            return false;
+        }
+        if (diag.getCode() != null && diag.getCode().isLeft()
+                && JavaImportManager.UNUSED_IMPORT_CODE.equals(diag.getCode().getLeft())) {
+            return true;
+        }
+        return diag.getTags() != null
+                && diag.getTags().contains(org.eclipse.lsp4j.DiagnosticTag.Unnecessary)
+                && JavaImportManager.DIAGNOSTIC_SOURCE.equals(diag.getSource());
     }
 
     private static String methodKey(ExecutableElement exec) {

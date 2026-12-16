@@ -6,6 +6,7 @@ import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.LineMap;
+import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
@@ -103,7 +104,8 @@ public final class SemanticTokensCollector {
             public Void visitIdentifier(IdentifierTree node, Void unused) {
                 long start = positions.getStartPosition(unit, node);
                 String name = node.getName().toString();
-                if (start >= 0 && !name.isEmpty() && !"<error>".equals(name)) {
+                if (start >= 0 && !name.isEmpty() && !"<error>".equals(name)
+                        && matchesIdentifierAt(sourceText, start, name)) {
                     TreePath path = getCurrentPath();
                     Tree parentLeaf = path.getParentPath() != null ? path.getParentPath().getLeaf() : null;
                     if (parentLeaf instanceof AnnotationTree) {
@@ -133,10 +135,8 @@ public final class SemanticTokensCollector {
                     long exprEnd = positions.getEndPosition(unit, node.getExpression());
                     long nodeEnd = positions.getEndPosition(unit, node);
                     if (exprEnd >= 0 && nodeEnd >= exprEnd) {
-                        int searchFrom = (int) Math.min(exprEnd, sourceText.length());
-                        int searchTo = (int) Math.min(nodeEnd, sourceText.length());
-                        int idx = sourceText.indexOf(name, searchFrom);
-                        if (idx >= searchFrom && idx + name.length() <= searchTo) {
+                        long idx = findDeclarationNamePos(sourceText, exprEnd, nodeEnd, name);
+                        if (idx >= exprEnd && idx + name.length() <= nodeEnd) {
                             TreePath path = getCurrentPath();
                             Tree parentLeaf = path.getParentPath() != null ? path.getParentPath().getLeaf() : null;
                             if (parentLeaf instanceof AnnotationTree) {
@@ -159,13 +159,35 @@ public final class SemanticTokensCollector {
             }
 
             @Override
+            public Void visitMemberReference(MemberReferenceTree node, Void unused) {
+                if (node.getMode() == MemberReferenceTree.ReferenceMode.INVOKE) {
+                    String name = node.getName().toString();
+                    if (!name.isEmpty() && !"<error>".equals(name) && !"<init>".equals(name)) {
+                        long exprEnd = positions.getEndPosition(unit, node.getQualifierExpression());
+                        long nodeEnd = positions.getEndPosition(unit, node);
+                        if (exprEnd >= 0 && nodeEnd >= exprEnd) {
+                            long idx = findDeclarationNamePos(sourceText, exprEnd, nodeEnd, name);
+                            if (idx >= exprEnd && idx + name.length() <= nodeEnd) {
+                                Element el = trees.getElement(getCurrentPath());
+                                int mods = el != null ? mapModifiers(el, false) : 0;
+                                addToken(tokens, lineMap, idx, name.length(), TYPE_METHOD, mods);
+                            }
+                        }
+                    }
+                }
+                return super.visitMemberReference(node, unused);
+            }
+
+            @Override
             public Void visitClass(ClassTree node, Void unused) {
                 String name = node.getSimpleName().toString();
                 if (!name.isEmpty()) {
                     Element el = trees.getElement(getCurrentPath());
                     if (el != null) {
                         long start = positions.getStartPosition(unit, node);
-                        long bodyStart = findDeclarationNamePos(sourceText, start, name);
+                        long end = positions.getEndPosition(unit, node);
+                        long searchFrom = advancePast(unit, positions, start, node.getModifiers());
+                        long bodyStart = findDeclarationNamePos(sourceText, searchFrom, end, name);
                         if (bodyStart >= 0) {
                             addToken(tokens, lineMap, bodyStart, name.length(),
                                     mapElementKind(el), mapModifiers(el, true));
@@ -182,7 +204,13 @@ public final class SemanticTokensCollector {
                     Element el = trees.getElement(getCurrentPath());
                     if (el != null) {
                         long start = positions.getStartPosition(unit, node);
-                        long namePos = findDeclarationNamePos(sourceText, start, name);
+                        long end = positions.getEndPosition(unit, node);
+                        long searchFrom = advancePast(unit, positions, start, node.getModifiers());
+                        for (Tree tp : node.getTypeParameters()) {
+                            searchFrom = advancePast(unit, positions, searchFrom, tp);
+                        }
+                        searchFrom = advancePast(unit, positions, searchFrom, node.getReturnType());
+                        long namePos = findDeclarationNamePos(sourceText, searchFrom, end, name);
                         if (namePos >= 0) {
                             addToken(tokens, lineMap, namePos, name.length(),
                                     TYPE_METHOD, mapModifiers(el, true));
@@ -199,7 +227,10 @@ public final class SemanticTokensCollector {
                     Element el = trees.getElement(getCurrentPath());
                     if (el != null) {
                         long start = positions.getStartPosition(unit, node);
-                        long namePos = findDeclarationNamePos(sourceText, start, name);
+                        long end = positions.getEndPosition(unit, node);
+                        long searchFrom = advancePast(unit, positions, start, node.getModifiers());
+                        searchFrom = advancePast(unit, positions, searchFrom, node.getType());
+                        long namePos = findDeclarationNamePos(sourceText, searchFrom, end, name);
                         if (namePos >= 0) {
                             int type = mapElementKind(el);
                             if (type >= 0) {
@@ -246,27 +277,129 @@ public final class SemanticTokensCollector {
         if (offset < 0 || length <= 0) {
             return;
         }
-        int line = (int) Math.max(0, lineMap.getLineNumber(offset) - 1);
-        int col = (int) Math.max(0, lineMap.getColumnNumber(offset) - 1);
+        long line1 = lineMap.getLineNumber(offset);
+        if (line1 <= 0) {
+            return;
+        }
+        long lineStart = lineMap.getStartPosition(line1);
+        int line = (int) (line1 - 1);
+        int col = lineStart >= 0
+                ? (int) Math.max(0, offset - lineStart)
+                : (int) Math.max(0, lineMap.getColumnNumber(offset) - 1);
         tokens.add(new RawToken(line, col, length, type, modifiers));
     }
 
-    private static long findDeclarationNamePos(String sourceText, long declStart, String name) {
-        if (declStart < 0 || declStart >= sourceText.length()) {
+    private static boolean matchesIdentifierAt(String sourceText, long offset, String name) {
+        if (offset < 0 || name == null || name.isEmpty()) {
+            return false;
+        }
+        int start = (int) offset;
+        int end = start + name.length();
+        if (end > sourceText.length()) {
+            return false;
+        }
+        if (!sourceText.regionMatches(start, name, 0, name.length())) {
+            return false;
+        }
+        boolean leftOk = start == 0 || !Character.isJavaIdentifierPart(sourceText.charAt(start - 1));
+        boolean rightOk = end >= sourceText.length() || !Character.isJavaIdentifierPart(sourceText.charAt(end));
+        return leftOk && rightOk;
+    }
+
+    private static long advancePast(
+            CompilationUnitTree unit,
+            SourcePositions positions,
+            long current,
+            Tree child
+    ) {
+        if (child == null) {
+            return current;
+        }
+        long childEnd = positions.getEndPosition(unit, child);
+        return childEnd > current ? childEnd : current;
+    }
+
+    /**
+     * Locates the declaration identifier {@code name} within {@code [declStart, declEnd)} while
+     * skipping Java comments, string literals, text blocks, and character literals so annotation
+     * arguments such as {@code @GetMapping("/areas/counties")} never match the method name {@code counties}.
+     */
+    private static long findDeclarationNamePos(String sourceText, long declStart, long declEnd, String name) {
+        if (declStart < 0 || declStart >= sourceText.length() || name == null || name.isEmpty()) {
             return -1;
         }
         int from = (int) declStart;
-        int limit = Math.min(sourceText.length(), from + 200);
-        String window = sourceText.substring(from, limit);
-        int idx = 0;
-        while ((idx = window.indexOf(name, idx)) >= 0) {
-            boolean leftOk = idx == 0 || !Character.isJavaIdentifierPart(window.charAt(idx - 1));
-            int after = idx + name.length();
-            boolean rightOk = after >= window.length() || !Character.isJavaIdentifierPart(window.charAt(after));
-            if (leftOk && rightOk) {
-                return from + idx;
+        int limit = (declEnd > declStart)
+                ? (int) Math.min(sourceText.length(), declEnd)
+                : Math.min(sourceText.length(), from + 512);
+        int nameLen = name.length();
+        int i = from;
+        while (i < limit) {
+            char c = sourceText.charAt(i);
+            // Line comment
+            if (c == '/' && i + 1 < limit && sourceText.charAt(i + 1) == '/') {
+                i += 2;
+                while (i < limit && sourceText.charAt(i) != '\n') {
+                    i++;
+                }
+                continue;
             }
-            idx += name.length();
+            // Block comment
+            if (c == '/' && i + 1 < limit && sourceText.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < limit && !(sourceText.charAt(i) == '*' && sourceText.charAt(i + 1) == '/')) {
+                    i++;
+                }
+                i = Math.min(limit, i + 2);
+                continue;
+            }
+            // Text block """..."""
+            if (c == '"' && i + 2 < limit && sourceText.charAt(i + 1) == '"' && sourceText.charAt(i + 2) == '"') {
+                i += 3;
+                while (i < limit) {
+                    if (sourceText.charAt(i) == '\\') {
+                        i += 2;
+                        continue;
+                    }
+                    if (sourceText.charAt(i) == '"' && i + 2 < limit
+                            && sourceText.charAt(i + 1) == '"' && sourceText.charAt(i + 2) == '"') {
+                        i += 3;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            // String literal "..."
+            if (c == '"') {
+                i++;
+                while (i < limit) {
+                    char sc = sourceText.charAt(i++);
+                    if (sc == '\\' && i < limit) {
+                        i++;
+                    } else if (sc == '"' || sc == '\n') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Character literal '...'
+            if (c == '\'') {
+                i++;
+                while (i < limit) {
+                    char sc = sourceText.charAt(i++);
+                    if (sc == '\\' && i < limit) {
+                        i++;
+                    } else if (sc == '\'' || sc == '\n') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (c == name.charAt(0) && i + nameLen <= limit && matchesIdentifierAt(sourceText, i, name)) {
+                return i;
+            }
+            i++;
         }
         return -1;
     }

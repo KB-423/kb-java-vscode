@@ -1085,4 +1085,318 @@ class SemanticTokensAndPerformanceTest {
         assertFalse(customOut.contains("java.util.Map"), "Expected unused import removed:\n" + customOut);
         assertTrue(customOut.contains("\tvoid f(int a, int b) {"), "Expected tab indentation:\n" + customOut);
     }
+
+    @Test
+    void annotationStringLiteralsAreNeverOverpaintedBySyntheticValueOrDeclarationNames(@TempDir Path tempDir) throws Exception {
+        Path projectRoot = tempDir.resolve("ann-strings");
+        Path srcDir = projectRoot.resolve("src/main/java/demo");
+        Files.createDirectories(srcDir);
+
+        Files.writeString(srcDir.resolve("RequestMapping.java"), """
+                package demo;
+                public @interface RequestMapping {
+                    String value() default "";
+                }
+                """);
+        Files.writeString(srcDir.resolve("GetMapping.java"), """
+                package demo;
+                public @interface GetMapping {
+                    String value() default "";
+                }
+                """);
+        Files.writeString(srcDir.resolve("RequestParam.java"), """
+                package demo;
+                public @interface RequestParam {
+                    String value() default "";
+                }
+                """);
+
+        Path controllerFile = srcDir.resolve("WlwkBizPurposeController.java");
+        String source = """
+                package demo;
+
+                @RequestMapping("/core/bizPurpose")
+                public class WlwkBizPurposeController {
+                    @GetMapping("/areas/counties")
+                    public String counties(@RequestParam("cityAreaCode") String cityAreaCode) {
+                        return cityAreaCode;
+                    }
+
+                    @GetMapping(value = "/areas/cities")
+                    public String cities() {
+                        return "";
+                    }
+                }
+                """;
+        Files.writeString(controllerFile, source);
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        WorkspaceContext ctx = new WorkspaceContext(projectRoot.toString(), projectRoot.toString(), "maven");
+        ctx.setTargetJavaVersion("21");
+        ModuleInfo module = new ModuleInfo("ann-strings", projectRoot.toString());
+        module.setSourceRoots(List.of(projectRoot.resolve("src/main/java").toString()));
+        ctx.setModules(List.of(module));
+        server.updateWorkspace(ctx);
+
+        SemanticTokens st = server.getCompilerEngine().semanticTokensFull(controllerFile.toUri());
+        assertNotNull(st);
+        List<Integer> data = st.getData();
+        String[] lines = source.split("\n", -1);
+
+        // Decode LSP delta-encoded semantic tokens into (line, col, len, type)
+        record DecodedToken(int line, int col, int len, String type) {}
+        List<DecodedToken> decoded = new java.util.ArrayList<>();
+        int curLine = 0;
+        int curCol = 0;
+        for (int i = 0; i + 4 < data.size(); i += 5) {
+            int dLine = data.get(i);
+            int dCol = data.get(i + 1);
+            int len = data.get(i + 2);
+            int typeIdx = data.get(i + 3);
+            curLine += dLine;
+            curCol = dLine == 0 ? (curCol + dCol) : dCol;
+            decoded.add(new DecodedToken(curLine, curCol, len, SemanticTokensCollector.TOKEN_TYPES.get(typeIdx)));
+        }
+
+        // 1. Line 2: @RequestMapping("/core/bizPurpose") -> no token may overlap the string literal
+        int reqStrStart = lines[2].indexOf("\"/core/bizPurpose\"");
+        int reqStrEnd = reqStrStart + "\"/core/bizPurpose\"".length();
+        assertTrue(decoded.stream().noneMatch(t -> t.line() == 2 && t.col() < reqStrEnd && (t.col() + t.len()) > reqStrStart),
+                "No semantic token should overlap \"/core/bizPurpose\", got: " + decoded.stream().filter(t -> t.line() == 2).toList());
+
+        // 2. Line 4: @GetMapping("/areas/counties") -> neither synthetic 'value' nor method name 'counties' may overlap the string
+        int getStrStart = lines[4].indexOf("\"/areas/counties\"");
+        int getStrEnd = getStrStart + "\"/areas/counties\"".length();
+        assertTrue(decoded.stream().noneMatch(t -> t.line() == 4 && t.col() < getStrEnd && (t.col() + t.len()) > getStrStart),
+                "No semantic token should overlap \"/areas/counties\", got: " + decoded.stream().filter(t -> t.line() == 4).toList());
+
+        // 3. Line 5: public String counties(@RequestParam("cityAreaCode") String cityAreaCode)
+        //    - 'counties' must be highlighted as method on line 5
+        //    - no token may overlap "cityAreaCode" string literal
+        //    - parameter 'cityAreaCode' must be highlighted at the actual parameter declaration
+        int countiesCol = lines[5].indexOf("counties");
+        assertTrue(decoded.stream().anyMatch(t -> t.line() == 5 && t.col() == countiesCol && t.len() == "counties".length() && "method".equals(t.type())),
+                "Expected 'counties' method token on line 5, got: " + decoded.stream().filter(t -> t.line() == 5).toList());
+        int paramStrStart = lines[5].indexOf("\"cityAreaCode\"");
+        int paramStrEnd = paramStrStart + "\"cityAreaCode\"".length();
+        assertTrue(decoded.stream().noneMatch(t -> t.line() == 5 && t.col() < paramStrEnd && (t.col() + t.len()) > paramStrStart),
+                "No semantic token should overlap \"cityAreaCode\", got: " + decoded.stream().filter(t -> t.line() == 5).toList());
+        int paramDeclCol = lines[5].lastIndexOf("cityAreaCode");
+        assertTrue(decoded.stream().anyMatch(t -> t.line() == 5 && t.col() == paramDeclCol && t.len() == "cityAreaCode".length() && "parameter".equals(t.type())),
+                "Expected 'cityAreaCode' parameter token at declaration on line 5, got: " + decoded.stream().filter(t -> t.line() == 5).toList());
+
+        // 4. Line 9: @GetMapping(value = "/areas/cities") -> explicit 'value' IS highlighted as method, string is untouched
+        int explicitValCol = lines[9].indexOf("value");
+        assertTrue(decoded.stream().anyMatch(t -> t.line() == 9 && t.col() == explicitValCol && t.len() == "value".length() && "method".equals(t.type())),
+                "Expected explicit 'value' attribute highlighted as method on line 9, got: " + decoded.stream().filter(t -> t.line() == 9).toList());
+        int citiesStrStart = lines[9].indexOf("\"/areas/cities\"");
+        int citiesStrEnd = citiesStrStart + "\"/areas/cities\"".length();
+        assertTrue(decoded.stream().noneMatch(t -> t.line() == 9 && t.col() < citiesStrEnd && (t.col() + t.len()) > citiesStrStart),
+                "No semantic token should overlap \"/areas/cities\", got: " + decoded.stream().filter(t -> t.line() == 9).toList());
+
+        server.shutdown();
+    }
+
+    @Test
+    void methodReferencesResolveForHoverDefinitionTokensReferencesHighlightsRenameAndCompletion(@TempDir Path tempDir) throws Exception {
+        Path projectRoot = tempDir.resolve("mref");
+        Path srcDir = projectRoot.resolve("src/main/java/demo");
+        Files.createDirectories(srcDir);
+
+        Path svcFile = srcDir.resolve("PurposeService.java");
+        String source = """
+                package demo;
+                import java.util.List;
+                import java.util.stream.Collectors;
+
+                public class PurposeService {
+                    public List<String> list(List<String> items) {
+                        return items.stream().map(this::toVO).collect(Collectors.toList());
+                    }
+
+                    private String toVO(String raw) {
+                        return raw.trim();
+                    }
+                }
+                """;
+        Files.writeString(svcFile, source);
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        WorkspaceContext ctx = new WorkspaceContext(projectRoot.toString(), projectRoot.toString(), "maven");
+        ctx.setTargetJavaVersion("21");
+        ModuleInfo module = new ModuleInfo("mref", projectRoot.toString());
+        module.setSourceRoots(List.of(projectRoot.resolve("src/main/java").toString()));
+        ctx.setModules(List.of(module));
+        server.updateWorkspace(ctx);
+
+        JavaCompilerEngine engine = server.getCompilerEngine();
+        URI uri = svcFile.toUri();
+        String[] lines = source.split("\n", -1);
+        int refLine = 6;
+        int refCol = lines[refLine].indexOf("toVO");
+        int declLine = 9;
+        Position refPos = new Position(refLine, refCol + 1);
+
+        // 1. Hover on this::toVO
+        Hover hover = engine.hover(uri, refPos);
+        assertNotNull(hover, "Expected hover on this::toVO");
+        assertTrue(hover.getContents().getRight().getValue().contains("toVO"),
+                "Hover should mention toVO: " + hover.getContents().getRight().getValue());
+
+        // 2. Go-to-Definition on this::toVO (with exact originSelectionRange = "toVO")
+        var links = engine.goToDefinitionLinks(uri, refPos);
+        assertFalse(links.isEmpty(), "Expected definition link for this::toVO");
+        assertEquals(declLine, links.get(0).getTargetSelectionRange().getStart().getLine());
+        assertNotNull(links.get(0).getOriginSelectionRange());
+        assertEquals(refCol, links.get(0).getOriginSelectionRange().getStart().getCharacter());
+        assertEquals(refCol + "toVO".length(), links.get(0).getOriginSelectionRange().getEnd().getCharacter());
+
+        // 3. Semantic Tokens on this::toVO -> 'toVO' highlighted as method
+        SemanticTokens st = engine.semanticTokensFull(uri);
+        List<Integer> data = st.getData();
+        boolean foundMethodToken = false;
+        int curLine = 0, curCol = 0;
+        for (int i = 0; i + 4 < data.size(); i += 5) {
+            int dLine = data.get(i), dCol = data.get(i + 1), len = data.get(i + 2), typeIdx = data.get(i + 3);
+            curLine += dLine;
+            curCol = dLine == 0 ? (curCol + dCol) : dCol;
+            if (curLine == refLine && curCol == refCol && len == "toVO".length()
+                    && "method".equals(SemanticTokensCollector.TOKEN_TYPES.get(typeIdx))) {
+                foundMethodToken = true;
+            }
+        }
+        assertTrue(foundMethodToken, "Expected 'toVO' in this::toVO to receive 'method' semantic token");
+
+        // 4. Find References from declaration finds this::toVO
+        int declCol = lines[declLine].indexOf("toVO");
+        List<Location> refs = engine.references(uri, new Position(declLine, declCol + 1), true);
+        assertTrue(refs.stream().anyMatch(r -> r.getRange().getStart().getLine() == refLine
+                        && r.getRange().getStart().getCharacter() == refCol),
+                "Expected references to include this::toVO, got: " + refs);
+
+        // 5. Document Highlight includes this::toVO
+        var highlights = JavaIdeaFeatures.documentHighlight(engine, uri, refPos);
+        assertTrue(highlights.size() >= 2, "Expected both declaration and this::toVO highlighted, got: " + highlights);
+
+        // 6. Prepare Rename on this::toVO returns exact 'toVO' range
+        Range renameRange = engine.prepareRename(uri, refPos);
+        assertNotNull(renameRange, "Expected prepareRename range on this::toVO");
+        assertEquals(refCol, renameRange.getStart().getCharacter());
+        assertEquals(refCol + "toVO".length(), renameRange.getEnd().getCharacter());
+
+        // 7. Completion after this::to suggests toVO without parentheses
+        String edited = source.replace("this::toVO", "this::to");
+        engine.openDocument(uri, edited);
+        int compCol = edited.split("\n", -1)[refLine].indexOf("this::to") + "this::to".length();
+        var completions = engine.complete(uri, new Position(refLine, compCol));
+        assertTrue(completions.stream().anyMatch(c -> "toVO".equals(c.getLabel())),
+                "Expected 'toVO' in method reference completion after 'this::to', got: " + completions);
+
+        server.shutdown();
+    }
+
+    @Test
+    void tabIndentedSourceHasExactUtf16ColumnsForTokensHoverAndDefinition(@TempDir Path tempDir) throws Exception {
+        Path srcDir = tempDir.resolve("src/main/java");
+        Path pkgDir = srcDir.resolve("com/demo/tab");
+        Files.createDirectories(pkgDir);
+
+        String source = "package com.demo.tab;\n"
+                + "import java.util.ArrayList;\n"
+                + "import java.util.List;\n"
+                + "public class AuthenticationManagerBuilder {\n"
+                + "\tprivate final List<String> authenticationProviders = new ArrayList<>();\n"
+                + "\tpublic AuthenticationManagerBuilder authenticationProvider(String authenticationProvider) {\n"
+                + "\t\tthis.authenticationProviders.add(authenticationProvider);\n"
+                + "\t\treturn this;\n"
+                + "\t}\n"
+                + "}\n";
+        Path file = pkgDir.resolve("AuthenticationManagerBuilder.java");
+        Files.writeString(file, source);
+
+        ModuleInfo mod = new ModuleInfo();
+        mod.setName("app");
+        mod.setRootDir(tempDir.toString());
+        mod.setSourceRoots(List.of(srcDir.toString()));
+        mod.setClasspath(List.of());
+
+        WorkspaceContext ctx = new WorkspaceContext();
+        ctx.setWorkspaceId("ws-tab-columns");
+        ctx.setBuildTool("gradle");
+        ctx.setProjectRoot(tempDir.toString());
+        ctx.setModules(List.of(mod));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        server.updateWorkspace(ctx);
+
+        JavaCompilerEngine engine = server.getCompilerEngine();
+        URI uri = file.toUri();
+        engine.openDocument(uri, source);
+
+        String[] lines = source.split("\n", -1);
+        int sigLine = 5;  // "\tpublic AuthenticationManagerBuilder authenticationProvider(String authenticationProvider) {"
+        int bodyLine = 6; // "\t\tthis.authenticationProviders.add(authenticationProvider);"
+
+        int retTypeCol = lines[sigLine].indexOf("AuthenticationManagerBuilder");
+        int methodNameCol = lines[sigLine].indexOf("authenticationProvider(");
+        int paramTypeCol = lines[sigLine].indexOf("String");
+        int paramNameCol = lines[sigLine].lastIndexOf("authenticationProvider");
+
+        int fieldAccessCol = lines[bodyLine].indexOf("authenticationProviders");
+        int addCallCol = lines[bodyLine].indexOf("add(");
+        int argCol = lines[bodyLine].indexOf("authenticationProvider)");
+
+        List<DecodedToken> tokens = decodeTokens(engine.semanticTokensFull(uri));
+
+        assertTrue(tokens.stream().anyMatch(t -> t.line() == sigLine
+                        && t.col() == retTypeCol
+                        && t.length() == "AuthenticationManagerBuilder".length()
+                        && "class".equals(t.type())),
+                "Expected exact UTF-16 column for return type on tab-indented line, got: " + tokens);
+        assertTrue(tokens.stream().anyMatch(t -> t.line() == sigLine
+                        && t.col() == methodNameCol
+                        && t.length() == "authenticationProvider".length()
+                        && "method".equals(t.type())),
+                "Expected exact UTF-16 column for method name on tab-indented line, got: " + tokens);
+        assertTrue(tokens.stream().anyMatch(t -> t.line() == sigLine
+                        && t.col() == paramTypeCol
+                        && t.length() == "String".length()
+                        && "class".equals(t.type())),
+                "Expected exact UTF-16 column for parameter type on tab-indented line, got: " + tokens);
+        assertTrue(tokens.stream().anyMatch(t -> t.line() == sigLine
+                        && t.col() == paramNameCol
+                        && t.length() == "authenticationProvider".length()
+                        && "parameter".equals(t.type())),
+                "Expected exact UTF-16 column for parameter name on tab-indented line, got: " + tokens);
+        assertTrue(tokens.stream().anyMatch(t -> t.line() == bodyLine
+                        && t.col() == fieldAccessCol
+                        && t.length() == "authenticationProviders".length()
+                        && "property".equals(t.type())),
+                "Expected exact UTF-16 column for field access on double-tab line, got: " + tokens);
+        assertTrue(tokens.stream().anyMatch(t -> t.line() == bodyLine
+                        && t.col() == addCallCol
+                        && t.length() == "add".length()
+                        && "method".equals(t.type())),
+                "Expected exact UTF-16 column for method call on double-tab line, got: " + tokens);
+        assertTrue(tokens.stream().anyMatch(t -> t.line() == bodyLine
+                        && t.col() == argCol
+                        && t.length() == "authenticationProvider".length()
+                        && "parameter".equals(t.type())),
+                "Expected exact UTF-16 column for parameter ref on double-tab line, got: " + tokens);
+
+        // Hover on double-tab line uses exact UTF-16 column
+        Hover hover = engine.hover(uri, new Position(bodyLine, argCol + 2));
+        assertNotNull(hover, "Expected hover on double-tab-indented parameter reference");
+        assertNotNull(hover.getRange(), "Expected hover range");
+        assertEquals(argCol, hover.getRange().getStart().getCharacter());
+        assertEquals(argCol + "authenticationProvider".length(), hover.getRange().getEnd().getCharacter());
+
+        // Go-to-Definition on double-tab line jumps to exact UTF-16 column on single-tab parameter declaration
+        var links = engine.goToDefinitionLinks(uri, new Position(bodyLine, argCol + 2));
+        assertFalse(links.isEmpty(), "Expected definition link on double-tab-indented parameter reference");
+        assertEquals(sigLine, links.get(0).getTargetSelectionRange().getStart().getLine());
+        assertEquals(paramNameCol, links.get(0).getTargetSelectionRange().getStart().getCharacter());
+
+        server.shutdown();
+    }
 }

@@ -111,12 +111,13 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           vscode.TreeItemCollapsibleState.Expanded
         );
         if (element.context.stale) {
-          item.description = 'sync failed (using last good)';
+          const hasModules = element.context.modules.length > 0;
+          item.description = hasModules ? 'sync failed (using last good)' : 'sync failed';
           const lastTime = element.context.lastSyncedAtEpochMs
-            ? new Date(element.context.lastSyncedAtEpochMs).toLocaleString()
-            : 'unknown';
+            ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
+            : '';
           const errLine = element.context.syncError || 'Gradle sync failed';
-          item.tooltip = `${element.context.projectRoot}\nLast good sync: ${lastTime}\nError: ${errLine}`;
+          item.tooltip = `${element.context.projectRoot}${lastTime}\nError: ${errLine}`;
           item.iconPath = new vscode.ThemeIcon(
             'warning',
             new vscode.ThemeColor('problemsWarningIcon.foreground')
@@ -132,8 +133,9 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
       case 'syncWarning': {
         const err = element.context.syncError || 'Gradle sync failed';
         const firstLine = err.split('\n')[0]?.trim() || err;
+        const hasModules = element.context.modules.length > 0;
         const item = new vscode.TreeItem(
-          'Sync failed (using last good config)',
+          hasModules ? 'Sync failed (using last good config)' : 'Gradle sync failed',
           vscode.TreeItemCollapsibleState.None
         );
         item.description = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;

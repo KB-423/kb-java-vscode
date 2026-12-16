@@ -1,5 +1,6 @@
 # Gradle
 .gradle/
+.kotlin/
 server/**/build/
 
 # Node / VS Code extensions

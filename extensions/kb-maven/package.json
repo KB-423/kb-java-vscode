@@ -169,6 +169,11 @@
         "command": "kb.maven.createGoalTask",
         "title": "Create Maven Goal Task",
         "icon": "$(tasklist)"
+      },
+      {
+        "command": "kb.maven.showOutput",
+        "title": "Show KB Maven Output",
+        "icon": "$(output)"
       }
     ],
     "menus": {

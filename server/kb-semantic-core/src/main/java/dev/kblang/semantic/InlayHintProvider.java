@@ -1,6 +1,7 @@
 package dev.kblang.semantic;
 
 import com.sun.source.tree.AnnotationTree;
+import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
@@ -13,8 +14,11 @@ import com.sun.source.tree.UnaryTree;
 import com.sun.source.util.SourcePositions;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
+import dev.kblang.api.cron.CronExpressionAnalyzer;
 import org.eclipse.lsp4j.InlayHint;
 import org.eclipse.lsp4j.InlayHintKind;
+import org.eclipse.lsp4j.MarkupContent;
+import org.eclipse.lsp4j.MarkupKind;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
@@ -24,9 +28,11 @@ import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.VariableElement;
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -88,6 +94,15 @@ public final class InlayHintProvider {
                     }
                     return super.visitNewClass(node, unused);
                 }
+
+                @Override
+                public Void visitLiteral(LiteralTree node, Void unused) {
+                    if (node.getKind() == Tree.Kind.STRING_LITERAL && node.getValue() instanceof String strVal) {
+                        addCronHintIfApplicable(unit, sourceText, lm, positions, getCurrentPath(), node, strVal,
+                                requestedRange, emittedPositions, hints);
+                    }
+                    return super.visitLiteral(node, unused);
+                }
             }.scan(unit, null);
 
             return hints;
@@ -138,8 +153,9 @@ public final class InlayHintProvider {
             if (sourceText.substring((int) callStart, (int) start).indexOf('(') < 0) {
                 continue;
             }
-            int line = (int) Math.max(0, lm.getLineNumber(start) - 1);
-            int col = (int) Math.max(0, lm.getColumnNumber(start) - 1);
+            Position argPos = JavaCompilerEngine.offsetToPosition(lm, start);
+            int line = argPos.getLine();
+            int col = argPos.getCharacter();
             if (requestedRange != null) {
                 if (line < requestedRange.getStart().getLine() || line > requestedRange.getEnd().getLine()) {
                     continue;
@@ -163,6 +179,93 @@ public final class InlayHintProvider {
             return true;
         }
         return false;
+    }
+
+    private static void addCronHintIfApplicable(
+            CompilationUnitTree unit,
+            String sourceText,
+            LineMap lm,
+            SourcePositions positions,
+            TreePath literalPath,
+            LiteralTree node,
+            String strVal,
+            Range requestedRange,
+            Set<String> emittedPositions,
+            List<InlayHint> out
+    ) {
+        long start = positions.getStartPosition(unit, node);
+        long end = positions.getEndPosition(unit, node);
+        if (start < 0 || end <= start || end > sourceText.length()) {
+            return;
+        }
+        Position endPos = JavaCompilerEngine.offsetToPosition(lm, end);
+        int line = endPos.getLine();
+        if (requestedRange != null
+                && (line < requestedRange.getStart().getLine() || line > requestedRange.getEnd().getLine())) {
+            return;
+        }
+        ZoneId zone = extractScheduledZone(literalPath);
+        CronExpressionAnalyzer.Dialect dialect = detectCronDialect(literalPath);
+        Optional<CronExpressionAnalyzer.CronAnalysis> analysisOpt =
+                CronExpressionAnalyzer.analyzeStandalone(strVal, dialect, zone, null, 5);
+        if (analysisOpt.isEmpty()) {
+            return;
+        }
+        CronExpressionAnalyzer.CronAnalysis analysis = analysisOpt.get();
+        String label = analysis.toInlayLabel();
+        if (label.isEmpty() || !emittedPositions.add("cron:" + line + ":" + endPos.getCharacter())) {
+            return;
+        }
+        InlayHint hint = new InlayHint(endPos, Either.forLeft(label));
+        hint.setPaddingLeft(true);
+        hint.setTooltip(Either.forRight(new MarkupContent(MarkupKind.MARKDOWN, analysis.toHoverMarkdown())));
+        out.add(hint);
+    }
+
+    static ZoneId extractScheduledZone(TreePath path) {
+        TreePath cur = path;
+        while (cur != null) {
+            if (cur.getLeaf() instanceof AnnotationTree ann) {
+                String annType = ann.getAnnotationType().toString();
+                if (annType.equals("Scheduled") || annType.endsWith(".Scheduled")) {
+                    for (ExpressionTree arg : ann.getArguments()) {
+                        if (arg instanceof AssignmentTree assign
+                                && assign.getVariable().toString().equals("zone")
+                                && assign.getExpression() instanceof LiteralTree lit
+                                && lit.getValue() instanceof String z && !z.isBlank()) {
+                            try {
+                                return ZoneId.of(z.trim());
+                            } catch (Exception ignored) {
+                                return ZoneId.systemDefault();
+                            }
+                        }
+                    }
+                }
+            }
+            cur = cur.getParentPath();
+        }
+        return ZoneId.systemDefault();
+    }
+
+    static CronExpressionAnalyzer.Dialect detectCronDialect(TreePath path) {
+        TreePath cur = path;
+        while (cur != null) {
+            Tree leaf = cur.getLeaf();
+            if (leaf instanceof MethodInvocationTree call) {
+                String sel = call.getMethodSelect().toString();
+                if (sel.contains("CronScheduleBuilder") || sel.contains("org.quartz")) {
+                    return CronExpressionAnalyzer.Dialect.QUARTZ;
+                }
+            } else if (leaf instanceof NewClassTree nc) {
+                String id = nc.getIdentifier().toString();
+                if (id.contains("org.quartz") || id.equals("CronExpression")) {
+                    // Spring's CronExpression uses parse(), Quartz uses new CronExpression(...)
+                    return CronExpressionAnalyzer.Dialect.QUARTZ;
+                }
+            }
+            cur = cur.getParentPath();
+        }
+        return CronExpressionAnalyzer.Dialect.SPRING;
     }
 
     private static boolean isInsideAnnotation(TreePath path) {
