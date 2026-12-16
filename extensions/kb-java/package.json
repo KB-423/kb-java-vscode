@@ -3,8 +3,26 @@
   "displayName": "KB Java & Kotlin Language Support",
   "description": "Unified Java & Kotlin/KTS LSP client and debugger powered by single-JVM kb-jvm-server",
   "version": "0.2.0",
-  "publisher": "kb-lang",
+  "publisher": "kb423",
   "license": "Apache-2.0",
+  "icon": "resources/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KB-423/kb-java-vscode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KB-423/kb-java-vscode/issues"
+  },
+  "homepage": "https://github.com/KB-423/kb-java-vscode#readme",
+  "keywords": [
+    "java",
+    "kotlin",
+    "kts",
+    "lsp",
+    "debugger",
+    "decompiler",
+    "lombok"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -132,15 +150,15 @@
         },
         "kb.java.format.style": {
           "type": "string",
-          "enum": ["palantir", "idea", "aosp", "google"],
+          "enum": ["idea", "palantir", "aosp", "google"],
           "enumDescriptions": [
-            "Palantir Java Format (4 spaces, 120 columns)",
-            "IDEA-like preset based on Palantir (4 spaces, 120 columns)",
+            "IntelliJ IDEA default style (4 spaces, preserves manual line breaks and blank lines, minimal diff with IDEA)",
+            "Palantir Java Format (4 spaces, 120 columns, opinionated re-wrapping)",
             "Android AOSP style (4 spaces, 100 columns)",
             "Google Java style (2 spaces, 100 columns)"
           ],
-          "default": "palantir",
-          "description": "Preset formatting style powered by palantir-java-format."
+          "default": "idea",
+          "description": "Java code formatting style preset. Defaults to IntelliJ IDEA style to avoid formatting diffs when switching from IDEA."
         },
         "kb.java.format.formatJavadoc": {
           "type": "boolean",
@@ -149,8 +167,8 @@
         },
         "kb.java.format.fixImports": {
           "type": "boolean",
-          "default": false,
-          "description": "Automatically organize and remove unused imports during full-document formatting."
+          "default": true,
+          "description": "Automatically organize, remove unused, and sort imports in IntelliJ IDEA layout during full-document formatting."
         },
         "kb.java.format.indentSize": {
           "type": "number",
@@ -187,7 +205,7 @@
             "properties": {
               "mainClass": {
                 "type": "string",
-                "description": "Fully qualified name of the main class (e.g. com.sgit.console.SgitConsoleApplication)."
+                "description": "Fully qualified name of the main class (e.g. com.example.App)."
               },
               "projectName": {
                 "type": "string",
@@ -269,7 +287,7 @@
             "properties": {
               "mainClass": {
                 "type": "string",
-                "description": "Fully qualified name of the main class (e.g. com.sgit.console.SgitConsoleApplication)."
+                "description": "Fully qualified name of the main class (e.g. com.example.App)."
               },
               "projectName": {
                 "type": "string",

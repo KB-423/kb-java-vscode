@@ -15,8 +15,9 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Zero-dependency Cron expression parser, validator, human-readable Chinese summarizer,
- * and next-execution calculator built on {@code java.time.*}.
+ * Zero-dependency Cron expression parser, validator, localized human-readable summarizer
+ * (Chinese for {@code zh} locales, English for all other locales), and next-execution calculator
+ * built on {@code java.time.*}.
  * <p>
  * Supports 5-field Unix cron, 6-field Spring/Quartz cron, 7-field Quartz cron, and Spring macros
  * ({@code @yearly}, {@code @annually}, {@code @monthly}, {@code @weekly}, {@code @daily},
@@ -37,32 +38,54 @@ public final class CronExpressionAnalyzer {
             String summary,
             List<ZonedDateTime> nextExecutions,
             ZoneId zone,
-            String errorMessage
+            String errorMessage,
+            Locale locale
     ) {
         public String toInlayLabel() {
             if (!valid || summary == null || summary.isBlank()) {
                 return "";
             }
-            return "↳ " + summary;
+            return summary;
         }
 
         public String toHoverMarkdown() {
+            boolean zh = isChineseLocale(locale);
             StringBuilder md = new StringBuilder();
             if (!valid) {
-                md.append("**Cron 表达式语法错误**\n\n");
-                md.append("`").append(expression).append("`\n\n");
-                md.append("⚠️ ").append(errorMessage != null ? errorMessage : "无效的 Cron 表达式");
+                if (zh) {
+                    md.append("**Cron 表达式语法错误**\n\n");
+                    md.append("`").append(expression).append("`\n\n");
+                    md.append("⚠️ ").append(errorMessage != null ? errorMessage : "无效的 Cron 表达式");
+                } else {
+                    md.append("**Invalid Cron Expression**\n\n");
+                    md.append("`").append(expression).append("`\n\n");
+                    md.append("⚠️ ").append(errorMessage != null ? errorMessage : "Invalid cron expression");
+                }
                 return md.toString();
             }
-            md.append("**Cron 表达式** (`").append(dialectLabel).append("`)\n\n");
-            md.append("- **含义**：").append(summary).append("\n");
-            md.append("- **表达式**：`").append(expression).append("`\n");
-            md.append("- **时区**：`").append(zone.getId()).append("`\n");
-            if (!nextExecutions.isEmpty()) {
-                md.append("\n**接下来 ").append(nextExecutions.size()).append(" 次执行时间：**\n");
-                for (ZonedDateTime dt : nextExecutions) {
-                    md.append("- `").append(EXEC_TIME_FMT.format(dt)).append("` (")
-                            .append(chineseDayOfWeek(dt.getDayOfWeek())).append(")\n");
+            if (zh) {
+                md.append("**Cron 表达式** (`").append(dialectLabel).append("`)\n\n");
+                md.append("- **含义**：").append(summary).append("\n");
+                md.append("- **表达式**：`").append(expression).append("`\n");
+                md.append("- **时区**：`").append(zone.getId()).append("`\n");
+                if (!nextExecutions.isEmpty()) {
+                    md.append("\n**接下来 ").append(nextExecutions.size()).append(" 次执行时间：**\n");
+                    for (ZonedDateTime dt : nextExecutions) {
+                        md.append("- `").append(EXEC_TIME_FMT.format(dt)).append("` (")
+                                .append(chineseDayOfWeek(dt.getDayOfWeek())).append(")\n");
+                    }
+                }
+            } else {
+                md.append("**Cron Expression** (`").append(dialectLabel).append("`)\n\n");
+                md.append("- **Schedule**: ").append(summary).append("\n");
+                md.append("- **Expression**: `").append(expression).append("`\n");
+                md.append("- **Time Zone**: `").append(zone.getId()).append("`\n");
+                if (!nextExecutions.isEmpty()) {
+                    md.append("\n**Next ").append(nextExecutions.size()).append(" executions:**\n");
+                    for (ZonedDateTime dt : nextExecutions) {
+                        md.append("- `").append(EXEC_TIME_FMT.format(dt)).append("` (")
+                                .append(englishDayOfWeekShort(dt.getDayOfWeek().getValue())).append(")\n");
+                    }
                 }
             }
             return md.toString().trim();
@@ -100,12 +123,20 @@ public final class CronExpressionAnalyzer {
     private CronExpressionAnalyzer() {
     }
 
+    public static boolean isChineseLocale(Locale locale) {
+        Locale effective = locale != null ? locale : Locale.getDefault();
+        return "zh".equalsIgnoreCase(effective.getLanguage());
+    }
+
     /**
      * Analyzes a standalone string literal only if it strictly represents a pure Cron expression
      * with no extraneous text. Returns {@link Optional#empty()} for non-cron strings.
      */
     public static Optional<CronAnalysis> analyzeStandalone(String raw) {
-        return analyzeStandalone(raw, Dialect.SPRING, ZoneId.systemDefault(), ZonedDateTime.now(ZoneId.systemDefault()), DEFAULT_NEXT_COUNT);
+        return analyzeStandalone(
+                raw, Dialect.SPRING, ZoneId.systemDefault(), ZonedDateTime.now(ZoneId.systemDefault()),
+                DEFAULT_NEXT_COUNT, Locale.getDefault()
+        );
     }
 
     public static Optional<CronAnalysis> analyzeStandalone(
@@ -115,6 +146,17 @@ public final class CronExpressionAnalyzer {
             ZonedDateTime referenceTime,
             int nextCount
     ) {
+        return analyzeStandalone(raw, preferredDialect, zone, referenceTime, nextCount, Locale.getDefault());
+    }
+
+    public static Optional<CronAnalysis> analyzeStandalone(
+            String raw,
+            Dialect preferredDialect,
+            ZoneId zone,
+            ZonedDateTime referenceTime,
+            int nextCount,
+            Locale locale
+    ) {
         if (raw == null || raw.isEmpty()) {
             return Optional.empty();
         }
@@ -123,18 +165,14 @@ public final class CronExpressionAnalyzer {
             return Optional.empty();
         }
         String trimmed = raw.trim();
-        if (trimmed.isEmpty() || !trimmed.equals(raw)) {
-            // Require the string itself to contain only the cron expression (allow trimming only if pure cron? Wait:
-            // trimming accidental spaces around a cron expression is harmless, so accept trimmed if valid).
-            if (trimmed.isEmpty()) {
-                return Optional.empty();
-            }
+        if (trimmed.isEmpty()) {
+            return Optional.empty();
         }
         if (trimmed.contains("${") || trimmed.contains("#{")) {
             return Optional.empty();
         }
 
-        CronAnalysis analysis = analyze(trimmed, preferredDialect, zone, referenceTime, nextCount);
+        CronAnalysis analysis = analyze(trimmed, preferredDialect, zone, referenceTime, nextCount, locale);
         return analysis.valid() ? Optional.of(analysis) : Optional.empty();
     }
 
@@ -148,6 +186,19 @@ public final class CronExpressionAnalyzer {
             ZonedDateTime referenceTime,
             int nextCount
     ) {
+        return analyze(raw, preferredDialect, zone, referenceTime, nextCount, Locale.getDefault());
+    }
+
+    public static CronAnalysis analyze(
+            String raw,
+            Dialect preferredDialect,
+            ZoneId zone,
+            ZonedDateTime referenceTime,
+            int nextCount,
+            Locale locale
+    ) {
+        Locale effectiveLocale = locale != null ? locale : Locale.getDefault();
+        boolean zh = isChineseLocale(effectiveLocale);
         ZoneId effectiveZone = zone != null ? zone : ZoneId.systemDefault();
         ZonedDateTime baseTime = referenceTime != null
                 ? referenceTime.withZoneSameInstant(effectiveZone)
@@ -155,28 +206,32 @@ public final class CronExpressionAnalyzer {
         int count = Math.max(1, Math.min(nextCount > 0 ? nextCount : DEFAULT_NEXT_COUNT, 20));
 
         if (raw == null || raw.isBlank()) {
-            return invalid(raw == null ? "" : raw, effectiveZone, "Cron 表达式不能为空");
+            return invalid(raw == null ? "" : raw, effectiveZone, effectiveLocale,
+                    zh ? "Cron 表达式不能为空" : "Cron expression must not be blank");
         }
         String trimmed = raw.trim();
         String lower = trimmed.toLowerCase(Locale.ROOT);
         if (SPRING_MACROS.containsKey(lower)) {
             String expanded = SPRING_MACROS.get(lower);
-            CronAnalysis expandedResult = analyze(expanded, Dialect.SPRING, effectiveZone, baseTime, count);
+            CronAnalysis expandedResult = analyze(expanded, Dialect.SPRING, effectiveZone, baseTime, count, effectiveLocale);
             return new CronAnalysis(
                     true,
                     trimmed,
                     "Spring Cron Macro",
-                    describeMacro(lower),
+                    describeMacro(lower, zh),
                     expandedResult.nextExecutions(),
                     effectiveZone,
-                    null
+                    null,
+                    effectiveLocale
             );
         }
 
         String[] parts = trimmed.split("\\s+");
         if (parts.length < 5 || parts.length > 7) {
-            return invalid(trimmed, effectiveZone,
-                    "Cron 表达式应包含 5、6 或 7 个空格分隔的字段，当前为 " + parts.length + " 个字段");
+            return invalid(trimmed, effectiveZone, effectiveLocale,
+                    zh
+                            ? "Cron 表达式应包含 5、6 或 7 个空格分隔的字段，当前为 " + parts.length + " 个字段"
+                            : "Cron expression must have 5, 6, or 7 whitespace-separated fields, found " + parts.length);
         }
 
         Dialect effectiveDialect;
@@ -226,26 +281,31 @@ public final class CronExpressionAnalyzer {
         }
 
         if ("?".equals(domRaw) && "?".equals(dowRaw)) {
-            return invalid(trimmed, effectiveZone, "日(day-of-month) 和 周(day-of-week) 不能同时为 '?'");
+            return invalid(trimmed, effectiveZone, effectiveLocale,
+                    zh
+                            ? "日(day-of-month) 和 周(day-of-week) 不能同时为 '?'"
+                            : "Day-of-month and day-of-week cannot both be '?'");
         }
 
         try {
-            FieldSpec sec = parseNumericField(secRaw, 0, 59, null, "秒");
-            FieldSpec min = parseNumericField(minRaw, 0, 59, null, "分");
-            FieldSpec hour = parseNumericField(hourRaw, 0, 23, null, "时");
+            FieldSpec sec = parseNumericField(secRaw, 0, 59, null, zh ? "秒" : "Second");
+            FieldSpec min = parseNumericField(minRaw, 0, 59, null, zh ? "分" : "Minute");
+            FieldSpec hour = parseNumericField(hourRaw, 0, 23, null, zh ? "时" : "Hour");
             DomFieldSpec dom = parseDomField(domRaw);
-            FieldSpec month = parseNumericField(monthRaw, 1, 12, MONTH_NAMES, "月");
+            FieldSpec month = parseNumericField(monthRaw, 1, 12, MONTH_NAMES, zh ? "月" : "Month");
             DowFieldSpec dow = parseDowField(dowRaw, effectiveDialect);
             FieldSpec year = parts.length == 7
-                    ? parseNumericField(yearRaw, 1970, MAX_SEARCH_YEAR, null, "年")
+                    ? parseNumericField(yearRaw, 1970, MAX_SEARCH_YEAR, null, zh ? "年" : "Year")
                     : FieldSpec.wildcard(1970, MAX_SEARCH_YEAR);
 
             ParsedCron cron = new ParsedCron(hasSeconds, sec, min, hour, dom, month, dow, year);
             List<ZonedDateTime> next = computeNextExecutions(cron, baseTime, count);
-            String summary = describeChinese(cron, secRaw, minRaw, hourRaw, domRaw, monthRaw, dowRaw, yearRaw, effectiveDialect);
-            return new CronAnalysis(true, trimmed, dialectLabel, summary, next, effectiveZone, null);
+            String summary = zh
+                    ? describeChinese(cron, secRaw, minRaw, hourRaw, domRaw, monthRaw, dowRaw, yearRaw, effectiveDialect)
+                    : describeEnglish(cron, secRaw, minRaw, hourRaw, domRaw, monthRaw, dowRaw, yearRaw);
+            return new CronAnalysis(true, trimmed, dialectLabel, summary, next, effectiveZone, null, effectiveLocale);
         } catch (CronParseException e) {
-            return invalid(trimmed, effectiveZone, e.getMessage());
+            return invalid(trimmed, effectiveZone, effectiveLocale, e.getMessage());
         }
     }
 
@@ -330,17 +390,27 @@ public final class CronExpressionAnalyzer {
         return spans;
     }
 
-    private static CronAnalysis invalid(String expr, ZoneId zone, String error) {
-        return new CronAnalysis(false, expr, "Cron", "", List.of(), zone, error);
+    private static CronAnalysis invalid(String expr, ZoneId zone, Locale locale, String error) {
+        return new CronAnalysis(false, expr, "Cron", "", List.of(), zone, error, locale);
     }
 
-    private static String describeMacro(String lowerMacro) {
+    private static String describeMacro(String lowerMacro, boolean zh) {
+        if (zh) {
+            return switch (lowerMacro) {
+                case "@yearly", "@annually" -> "每年 1月1日 00:00:00";
+                case "@monthly" -> "每月 1日 00:00:00";
+                case "@weekly" -> "每周日 00:00:00";
+                case "@daily", "@midnight" -> "每天 00:00:00";
+                case "@hourly" -> "每小时整点";
+                default -> lowerMacro;
+            };
+        }
         return switch (lowerMacro) {
-            case "@yearly", "@annually" -> "每年 1月1日 00:00:00";
-            case "@monthly" -> "每月 1日 00:00:00";
-            case "@weekly" -> "每周日 00:00:00";
-            case "@daily", "@midnight" -> "每天 00:00:00";
-            case "@hourly" -> "每小时整点";
+            case "@yearly", "@annually" -> "Yearly on Jan 1 at 00:00:00";
+            case "@monthly" -> "Monthly on day 1 at 00:00:00";
+            case "@weekly" -> "Weekly on Sun at 00:00:00";
+            case "@daily", "@midnight" -> "Daily at 00:00:00";
+            case "@hourly" -> "Every hour";
             default -> lowerMacro;
         };
     }
@@ -983,6 +1053,200 @@ public final class CronExpressionAnalyzer {
             case 6 -> "六";
             case 7 -> "日";
             default -> "?";
+        };
+    }
+
+    // =========================================================================
+    // Concise English summary
+    // =========================================================================
+
+    private static String describeEnglish(
+            ParsedCron cron,
+            String secRaw,
+            String minRaw,
+            String hourRaw,
+            String domRaw,
+            String monthRaw,
+            String dowRaw,
+            String yearRaw
+    ) {
+        boolean allDate = cron.month().wildcard() && cron.dom().wildcard() && cron.dow().wildcard() && cron.year().wildcard();
+
+        if (allDate) {
+            if (cron.hasSeconds() && cron.hour().wildcard() && cron.min().wildcard()) {
+                if (cron.sec().wildcard()) {
+                    return "Every second";
+                }
+                if (secRaw.contains("/") && (secRaw.startsWith("*/") || secRaw.startsWith("0/"))) {
+                    int step = cron.sec().step();
+                    return step == 1 ? "Every second" : "Every " + step + " seconds";
+                }
+            }
+            if (cron.hour().wildcard() && (cron.sec().singleValue() == 0 || !cron.hasSeconds())) {
+                if (cron.min().wildcard()) {
+                    return "Every minute";
+                }
+                if (minRaw.contains("/") && (minRaw.startsWith("*/") || minRaw.startsWith("0/"))) {
+                    int step = cron.min().step();
+                    return step == 1 ? "Every minute" : "Every " + step + " minutes";
+                }
+            }
+            if ((cron.min().singleValue() == 0) && (cron.sec().singleValue() == 0 || !cron.hasSeconds())) {
+                if (cron.hour().wildcard()) {
+                    return "Every hour";
+                }
+                if (hourRaw.contains("/") && (hourRaw.startsWith("*/") || hourRaw.startsWith("0/"))) {
+                    int step = cron.hour().step();
+                    return step == 1 ? "Every hour" : "Every " + step + " hours";
+                }
+            }
+        }
+
+        List<String> dateParts = new ArrayList<>();
+        if (cron.dom().wildcard() && cron.dow().wildcard()) {
+            dateParts.add("Daily");
+        } else {
+            if (!cron.dom().wildcard()) {
+                dateParts.add(formatDomPartEnglish(cron.dom(), domRaw, cron.month().wildcard()));
+            }
+            if (!cron.dow().wildcard()) {
+                dateParts.add(formatDowPartEnglish(cron.dow()));
+            }
+        }
+        if (!cron.month().wildcard()) {
+            dateParts.add("in " + formatMonthPartEnglish(cron.month(), monthRaw));
+        }
+        if (!cron.year().wildcard()) {
+            dateParts.add("(" + yearRaw + ")");
+        }
+
+        String timePart = formatTimePartEnglish(cron, secRaw, minRaw, hourRaw);
+        return String.join(" ", dateParts) + " " + timePart;
+    }
+
+    private static String formatMonthPartEnglish(FieldSpec month, String raw) {
+        int single = month.singleValue();
+        if (single > 0) {
+            return englishMonthShort(single);
+        }
+        return "months " + raw;
+    }
+
+    private static String formatDomPartEnglish(DomFieldSpec dom, String raw, boolean monthWildcard) {
+        String scope = monthWildcard ? " of every month" : "";
+        if (dom.lastWeekday()) {
+            return "Last weekday" + scope;
+        }
+        if (dom.lastDay()) {
+            return dom.lastDayOffset() == 0
+                    ? "Last day" + scope
+                    : dom.lastDayOffset() + " days before month end";
+        }
+        if (dom.nearestWeekdayTarget() > 0) {
+            return "Nearest weekday to day " + dom.nearestWeekdayTarget() + scope;
+        }
+        if (dom.fixedDays().cardinality() == 1) {
+            return (monthWildcard ? "Monthly on day " : "On day ") + dom.fixedDays().nextSetBit(1);
+        }
+        return (monthWildcard ? "Monthly on days " : "On days ") + raw;
+    }
+
+    private static String formatDowPartEnglish(DowFieldSpec dow) {
+        if (dow.lastIsoDow() > 0) {
+            return "Last " + englishDayOfWeekShort(dow.lastIsoDow()) + " of every month";
+        }
+        if (dow.nthIsoDow() > 0) {
+            return englishOrdinal(dow.nthOccurrence()) + " " + englishDayOfWeekShort(dow.nthIsoDow()) + " of every month";
+        }
+        BitSet bs = dow.isoDays();
+        if (bs.cardinality() == 5 && bs.get(1) && bs.get(2) && bs.get(3) && bs.get(4) && bs.get(5)) {
+            return "Mon-Fri";
+        }
+        if (bs.cardinality() == 2 && bs.get(6) && bs.get(7)) {
+            return "Weekends";
+        }
+        List<String> names = new ArrayList<>();
+        for (int d = 1; d <= 7; d++) {
+            if (bs.get(d)) {
+                names.add(englishDayOfWeekShort(d));
+            }
+        }
+        return "Every " + String.join(", ", names);
+    }
+
+    private static String formatTimePartEnglish(ParsedCron cron, String secRaw, String minRaw, String hourRaw) {
+        int h = cron.hour().singleValue();
+        int m = cron.min().singleValue();
+        int s = cron.sec().singleValue();
+        if (h >= 0 && m >= 0 && (!cron.hasSeconds() || s >= 0)) {
+            return "at " + (cron.hasSeconds()
+                    ? String.format("%02d:%02d:%02d", h, m, s)
+                    : String.format("%02d:%02d", h, m));
+        }
+        List<String> parts = new ArrayList<>();
+        if (cron.hour().wildcard()) {
+            parts.add("every hour");
+        } else if (hourRaw.contains("/") && (hourRaw.startsWith("*/") || hourRaw.startsWith("0/"))) {
+            parts.add("every " + cron.hour().step() + " hours");
+        } else {
+            parts.add("hour " + hourRaw);
+        }
+        if (cron.min().wildcard()) {
+            parts.add("every minute");
+        } else if (minRaw.contains("/") && (minRaw.startsWith("*/") || minRaw.startsWith("0/"))) {
+            parts.add("every " + cron.min().step() + " minutes");
+        } else {
+            parts.add("minute " + (m >= 0 ? String.format("%02d", m) : minRaw));
+        }
+        if (cron.hasSeconds() && s != 0) {
+            if (cron.sec().wildcard()) {
+                parts.add("every second");
+            } else if (secRaw.contains("/") && (secRaw.startsWith("*/") || secRaw.startsWith("0/"))) {
+                parts.add("every " + cron.sec().step() + " seconds");
+            } else {
+                parts.add("second " + (s >= 0 ? String.format("%02d", s) : secRaw));
+            }
+        }
+        return String.join(", ", parts);
+    }
+
+    private static String englishDayOfWeekShort(int isoValue) {
+        return switch (isoValue) {
+            case 1 -> "Mon";
+            case 2 -> "Tue";
+            case 3 -> "Wed";
+            case 4 -> "Thu";
+            case 5 -> "Fri";
+            case 6 -> "Sat";
+            case 7 -> "Sun";
+            default -> "?";
+        };
+    }
+
+    private static String englishMonthShort(int month) {
+        return switch (month) {
+            case 1 -> "Jan";
+            case 2 -> "Feb";
+            case 3 -> "Mar";
+            case 4 -> "Apr";
+            case 5 -> "May";
+            case 6 -> "Jun";
+            case 7 -> "Jul";
+            case 8 -> "Aug";
+            case 9 -> "Sep";
+            case 10 -> "Oct";
+            case 11 -> "Nov";
+            case 12 -> "Dec";
+            default -> String.valueOf(month);
+        };
+    }
+
+    private static String englishOrdinal(int n) {
+        return switch (n) {
+            case 1 -> "1st";
+            case 2 -> "2nd";
+            case 3 -> "3rd";
+            default -> n + "th";
         };
     }
 }

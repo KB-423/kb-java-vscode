@@ -75,8 +75,8 @@ try {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(extensionsRoot, extension, 'package.json'), 'utf8')
     );
-    if (!manifest.extensionDependencies?.includes('kb-lang.kb-java')) {
-      throw new Error(`${extension} does not depend on kb-lang.kb-java`);
+    if (!manifest.extensionDependencies?.includes('kb423.kb-java')) {
+      throw new Error(`${extension} does not depend on kb423.kb-java`);
     }
   }
   const context = { subscriptions: [] };

@@ -1887,35 +1887,39 @@ class VsCodeInteractionContractTest {
                     new Range(new Position(0, 0), new Position(20, 0))
             );
             List<String> cronLabels = hints.stream()
+                    .filter(h -> h.getKind() == null)
                     .map(h -> h.getLabel().getLeft())
-                    .filter(l -> l != null && l.startsWith("↳ "))
+                    .filter(l -> l != null && !l.isBlank())
                     .toList();
             assertEquals(3, cronLabels.size(), "Expected 3 cron inlay hints, got: " + cronLabels);
-            assertTrue(cronLabels.stream().anyMatch(l -> l.contains("每 5 分钟")), "Got: " + cronLabels);
-            assertTrue(cronLabels.stream().anyMatch(l -> l.contains("每周一至周五 08:30:00")), "Got: " + cronLabels);
-            assertTrue(cronLabels.stream().anyMatch(l -> l.contains("每天 12:00:00")), "Got: " + cronLabels);
+            assertTrue(cronLabels.stream().noneMatch(l -> l.startsWith("↳")), "Cron inlay hint must not have ↳ prefix: " + cronLabels);
+            assertTrue(cronLabels.stream().anyMatch(l -> l.contains("每 5 分钟") || l.contains("Every 5 minutes")), "Got: " + cronLabels);
+            assertTrue(cronLabels.stream().anyMatch(l -> l.contains("每周一至周五 08:30:00") || l.contains("Mon-Fri at 08:30:00")), "Got: " + cronLabels);
+            assertTrue(cronLabels.stream().anyMatch(l -> l.contains("每天 12:00:00") || l.contains("Daily at 12:00:00")), "Got: " + cronLabels);
 
             int schedLine = 9;
             int schedCol = src.split("\n", -1)[schedLine].indexOf("0 30 8") + 2;
             Hover schedHover = env.editor.hover(uri, new Position(schedLine, schedCol));
             assertNotNull(schedHover, "Expected Hover on @Scheduled cron string literal");
             String schedMd = schedHover.getContents().getRight().getValue();
-            assertTrue(schedMd.contains("每周一至周五 08:30:00"), schedMd);
+            assertTrue(schedMd.contains("每周一至周五 08:30:00") || schedMd.contains("Mon-Fri at 08:30:00"), schedMd);
             assertTrue(schedMd.contains("Asia/Shanghai"), schedMd);
-            assertTrue(schedMd.contains("接下来 5 次执行时间"), schedMd);
+            assertTrue(schedMd.contains("接下来 5 次执行时间") || schedMd.contains("Next 5 executions:"), schedMd);
 
             int rawLine = 11;
             int rawCol = src.split("\n", -1)[rawLine].indexOf("0 0 12") + 2;
             Hover rawHover = env.editor.hover(uri, new Position(rawLine, rawCol));
             assertNotNull(rawHover, "Expected Hover on standalone plain String cron literal");
-            assertTrue(rawHover.getContents().getRight().getValue().contains("每天 12:00:00"));
+            String rawMd = rawHover.getContents().getRight().getValue();
+            assertTrue(rawMd.contains("每天 12:00:00") || rawMd.contains("Daily at 12:00:00"), rawMd);
 
             int refLine = 12;
             int refCol = src.split("\n", -1)[refLine].indexOf("EVERY_FIVE_MIN") + 3;
             Hover refHover = env.editor.hover(uri, new Position(refLine, refCol));
             assertNotNull(refHover);
-            assertTrue(refHover.getContents().getRight().getValue().contains("每 5 分钟"),
-                    "Expected cron info on constant hover, got: " + refHover.getContents().getRight().getValue());
+            String refMd = refHover.getContents().getRight().getValue();
+            assertTrue(refMd.contains("每 5 分钟") || refMd.contains("Every 5 minutes"),
+                    "Expected cron info on constant hover, got: " + refMd);
 
             int badLine = 7;
             int badCol = src.split("\n", -1)[badLine].indexOf("cron:") + 2;

@@ -714,8 +714,55 @@ public class JavaCompilerEngine {
         virtualSessionCache.remove(uri);
     }
 
+    static final String UNTITLED_SCHEME = "untitled";
+    private static final Path UNTITLED_BACKING_DIR = Path.of(
+            System.getProperty("java.io.tmpdir", "."), "kb-lang-untitled"
+    ).toAbsolutePath().normalize();
+
     static boolean isVirtualUri(URI uri) {
         return uri != null && JarSourceResolver.SCHEME.equalsIgnoreCase(uri.getScheme());
+    }
+
+    static boolean isUntitledUri(String rawUri) {
+        return rawUri != null && rawUri.startsWith(UNTITLED_SCHEME + ":");
+    }
+
+    static boolean isEditableUri(String rawUri) {
+        return rawUri != null && (rawUri.startsWith("file:") || isUntitledUri(rawUri));
+    }
+
+    static boolean isUntitledBackingUri(URI normalizedUri) {
+        if (normalizedUri == null || !"file".equalsIgnoreCase(normalizedUri.getScheme())) {
+            return false;
+        }
+        try {
+            return Path.of(normalizedUri).toAbsolutePath().normalize().startsWith(UNTITLED_BACKING_DIR);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Maps an editor document URI to an analysis URI safe for {@code Path.of(...)} and {@code javac}.
+     * For {@code untitled:} buffers, produces a deterministic virtual {@code file:} URI under a
+     * synthetic temp directory without touching disk (content is served from {@link #openDocuments}).
+     */
+    static URI resolveAnalysisUri(String rawUri) {
+        if (isUntitledUri(rawUri)) {
+            String suffix = rawUri.substring((UNTITLED_SCHEME + ":").length());
+            String sanitized = suffix.replaceAll("[^A-Za-z0-9_]", "_");
+            if (sanitized.isEmpty() || !Character.isJavaIdentifierStart(sanitized.charAt(0))) {
+                sanitized = "Untitled_" + sanitized;
+            }
+            String hash = Integer.toHexString(rawUri.hashCode());
+            String fileName = sanitized + "_" + hash + ".java";
+            return UNTITLED_BACKING_DIR.resolve(fileName).toUri();
+        }
+        URI uri = URI.create(rawUri);
+        if ("file".equalsIgnoreCase(uri.getScheme())) {
+            return Path.of(uri).toAbsolutePath().normalize().toUri();
+        }
+        return uri;
     }
 
     public void closeDocument(URI uri) {
@@ -782,6 +829,11 @@ public class JavaCompilerEngine {
                         continue;
                     }
                     if (lombokSkipCtx != null && isCascadingLombokDiagnostic(diag, lombokSkipCtx)) {
+                        continue;
+                    }
+                    if (isUntitledBackingUri(normalizedUri)
+                            && ("compiler.err.class.public.should.be.in.file".equals(diag.getCode())
+                            || "compiler.err.class.public.should.be.declared.in.file".equals(diag.getCode()))) {
                         continue;
                     }
                     Range diagRange = computeDiagnosticRange(diag, unitMap.get(diagUri), targetSource);
@@ -2447,6 +2499,9 @@ public class JavaCompilerEngine {
     }
 
     private String analysisScopeKey(WorkspaceContext workspace, URI targetUri) {
+        if (workspace == null && isUntitledBackingUri(targetUri)) {
+            return "__kb-untitled__";
+        }
         String workspaceKey = workspace != null && workspace.getWorkspaceId() != null
                 ? workspace.getWorkspaceId()
                 : targetUri.toString();
@@ -2746,10 +2801,23 @@ public class JavaCompilerEngine {
         );
         if (baseFileManager == null) {
             baseFileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
-            List<Path> classpath = workspace != null
-                    ? workspaceIndex.collectClasspath(workspace, targetModule, testSource)
-                    : List.of();
-            List<File> cpFiles = new ArrayList<>(classpath.stream().map(Path::toFile).toList());
+            List<File> cpFiles;
+            if (workspace != null) {
+                List<Path> classpath = workspaceIndex.collectClasspath(workspace, targetModule, testSource);
+                cpFiles = new ArrayList<>(classpath.stream().map(Path::toFile).toList());
+            } else if (isUntitledBackingUri(targetUri)) {
+                // Read-only reuse of loaded workspaces' classpath so untitled scratch buffers can
+                // resolve project & library types without ever adding the untitled file to any project.
+                java.util.Set<File> aggregated = new java.util.LinkedHashSet<>();
+                for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+                    for (Path p : workspaceIndex.collectClasspath(ws)) {
+                        aggregated.add(p.toFile());
+                    }
+                }
+                cpFiles = new ArrayList<>(aggregated);
+            } else {
+                cpFiles = new ArrayList<>();
+            }
             // For JDK 8 projects with configuredJavaHome, append JDK 8 rt.jar / jce.jar / jsse.jar so
             // removed/internal JDK 8 packages (e.g. javax.xml.bind, sun.misc) resolve cleanly in LSP analysis.
             Path customHome = this.configuredJavaHome;

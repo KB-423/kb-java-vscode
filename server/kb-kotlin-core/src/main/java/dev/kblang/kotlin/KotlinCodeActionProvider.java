@@ -43,10 +43,10 @@ public final class KotlinCodeActionProvider {
             CodeActionParams params
     ) {
         String rawUri = params.getTextDocument().getUri();
-        if (!rawUri.startsWith("file:")) {
+        if (!KbKotlinTextDocumentService.isEditableUri(rawUri)) {
             return List.of();
         }
-        URI normalized = Path.of(URI.create(rawUri)).toAbsolutePath().normalize().toUri();
+        URI normalized = KbKotlinTextDocumentService.resolveAnalysisUri(rawUri);
         String sourceText = engine.getDocumentContent(normalized);
         if (sourceText == null) {
             return List.of();

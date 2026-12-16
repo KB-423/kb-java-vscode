@@ -117,6 +117,68 @@ final class JavaImportManager {
     }
 
     /**
+     * Reorders the contiguous top-level import block in {@code source} using IntelliJ IDEA's default
+     * import layout (other non-static, blank line, {@code javax.*} + {@code java.*}, blank line,
+     * {@code static}). Leaves {@code source} unchanged if there are no imports or if comments are
+     * interleaved inside the import block.
+     */
+    static String sortImportBlockInSource(String source) {
+        if (source == null || source.isEmpty()) {
+            return source;
+        }
+        String lineSep = source.contains("\r\n") ? "\r\n" : "\n";
+        String[] rawLines = source.split("\n", -1);
+        String[] lines = new String[rawLines.length];
+        for (int i = 0; i < rawLines.length; i++) {
+            lines[i] = rawLines[i].endsWith("\r")
+                    ? rawLines[i].substring(0, rawLines[i].length() - 1)
+                    : rawLines[i];
+        }
+
+        int firstImportLine = -1;
+        int lastImportLine = -1;
+        List<ImportEntry> existing = new ArrayList<>();
+        for (int i = 0; i < lines.length; i++) {
+            String t = lines[i].strip();
+            if (t.startsWith("import ") && t.endsWith(";")) {
+                ImportEntry parsed = parseImportLine(t);
+                if (parsed != null) {
+                    if (firstImportLine < 0) {
+                        firstImportLine = i;
+                    }
+                    lastImportLine = i;
+                    existing.add(parsed);
+                }
+            } else if (t.startsWith("public ") || t.startsWith("protected ") || t.startsWith("private ")
+                    || t.startsWith("abstract ") || t.startsWith("final ") || t.startsWith("sealed ")
+                    || t.startsWith("non-sealed ") || t.startsWith("class ") || t.startsWith("interface ")
+                    || t.startsWith("enum ") || t.startsWith("record ") || t.startsWith("@")) {
+                break;
+            } else if (firstImportLine >= 0 && !t.isEmpty()) {
+                return source;
+            }
+        }
+
+        if (firstImportLine < 0 || existing.isEmpty()) {
+            return source;
+        }
+
+        String formattedBlock = formatImports(existing, lineSep);
+        StringBuilder out = new StringBuilder(source.length() + 16);
+        for (int i = 0; i < firstImportLine; i++) {
+            out.append(lines[i]).append(lineSep);
+        }
+        out.append(formattedBlock);
+        for (int i = lastImportLine + 1; i < lines.length; i++) {
+            out.append(lines[i]);
+            if (i + 1 < lines.length) {
+                out.append(lineSep);
+            }
+        }
+        return out.toString();
+    }
+
+    /**
      * Creates a single {@link TextEdit} that inserts {@code fqn} into {@code sourceText}
      * following IntelliJ IDEA's default import ordering and blank-line grouping.
      */

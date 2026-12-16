@@ -3,6 +3,7 @@ package dev.kblang.semantic;
 import com.palantir.javaformat.java.Formatter;
 import com.palantir.javaformat.java.FormatterException;
 import com.palantir.javaformat.java.JavaFormatterOptions;
+import com.palantir.javaformat.java.RemoveUnusedImports;
 import org.eclipse.lsp4j.FormattingOptions;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
@@ -14,11 +15,10 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Java source formatter powered by {@code palantir-java-format} with preset styles
- * ({@code palantir}, {@code idea}, {@code aosp}, {@code google}) and user-customizable variables
- * ({@code formatJavadoc}, {@code fixImports}, {@code indentSize}, {@code useTabs},
- * {@code insertFinalNewline}, {@code trimTrailingWhitespace}).
- * Falls back gracefully to a lightweight brace-depth indenter when the buffer has syntax errors.
+ * Java source formatter supporting IntelliJ IDEA's default code style ({@code idea}, default)
+ * as well as {@code palantir-java-format} presets ({@code palantir}, {@code aosp}, {@code google})
+ * and user-customizable variables ({@code formatJavadoc}, {@code fixImports}, {@code indentSize},
+ * {@code useTabs}, {@code insertFinalNewline}, {@code trimTrailingWhitespace}).
  */
 public final class JavaCodeFormatter {
 
@@ -32,7 +32,7 @@ public final class JavaCodeFormatter {
             boolean trimTrailingWhitespace
     ) {
         public static FormatSettings defaults() {
-            return new FormatSettings("palantir", true, false, 0, false, true, true);
+            return new FormatSettings("idea", true, true, 0, false, true, true);
         }
     }
 
@@ -122,6 +122,41 @@ public final class JavaCodeFormatter {
             FormattingOptions lspOptions,
             FormatSettings cfg
     ) {
+        if (isIdeaStyle(cfg.style())) {
+            int tabSize = cfg.indentSize() > 0
+                    ? cfg.indentSize()
+                    : (lspOptions != null && lspOptions.getTabSize() > 0 ? lspOptions.getTabSize() : 4);
+            boolean useTabs = cfg.useTabs() || (lspOptions != null && !lspOptions.isInsertSpaces());
+            String indentUnit = useTabs ? "\t" : " ".repeat(tabSize);
+            if (charRange != null) {
+                return IdeaJavaFormatter.formatRange(
+                        source,
+                        charRange.lowerEndpoint(),
+                        charRange.upperEndpoint(),
+                        indentUnit,
+                        cfg.formatJavadoc(),
+                        cfg.insertFinalNewline(),
+                        cfg.trimTrailingWhitespace()
+                );
+            }
+            String prepared = source;
+            if (cfg.fixImports()) {
+                try {
+                    prepared = RemoveUnusedImports.removeUnusedImports(prepared);
+                } catch (FormatterException | Error ignored) {
+                    // Syntax errors in incomplete buffer: still sort imports & format code
+                }
+                prepared = JavaImportManager.sortImportBlockInSource(prepared);
+            }
+            return IdeaJavaFormatter.format(
+                    prepared,
+                    indentUnit,
+                    cfg.formatJavadoc(),
+                    cfg.insertFinalNewline(),
+                    cfg.trimTrailingWhitespace()
+            );
+        }
+
         JavaFormatterOptions.Style palantirStyle = resolveStyle(cfg.style());
         JavaFormatterOptions palantirOpts = JavaFormatterOptions.builder()
                 .style(palantirStyle)
@@ -134,7 +169,9 @@ public final class JavaCodeFormatter {
             if (charRange != null) {
                 formatted = formatter.formatSource(source, List.of(charRange));
             } else if (cfg.fixImports()) {
-                formatted = formatter.formatSourceAndFixImports(source);
+                formatted = JavaImportManager.sortImportBlockInSource(
+                        formatter.formatSourceAndFixImports(source)
+                );
             } else {
                 formatted = formatter.formatSource(source);
             }
@@ -148,6 +185,13 @@ public final class JavaCodeFormatter {
             String indentUnit = useTabs ? "\t" : " ".repeat(tabSize);
             return formatText(source, indentUnit);
         }
+    }
+
+    private static boolean isIdeaStyle(String rawStyle) {
+        if (rawStyle == null || rawStyle.isBlank()) {
+            return true;
+        }
+        return "idea".equals(rawStyle.trim().toLowerCase(Locale.ROOT));
     }
 
     private static JavaFormatterOptions.Style resolveStyle(String rawStyle) {

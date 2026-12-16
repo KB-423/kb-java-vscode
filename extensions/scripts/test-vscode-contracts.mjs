@@ -202,7 +202,7 @@ async function runExtensionContracts() {
           },
           extensions: {
             getExtension: (id) =>
-              id === 'kb-lang.kb-java' ? { isActive: true, exports: javaApiRef, activate: async () => javaApiRef } : undefined,
+              id === 'kb423.kb-java' ? { isActive: true, exports: javaApiRef, activate: async () => javaApiRef } : undefined,
           },
           languages: {
             setTextDocumentLanguage: async (doc) => doc,

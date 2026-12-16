@@ -341,7 +341,13 @@ class KotlinCompilerEngineTest {
 
     @Test
     @EnabledIfSystemProperty(named = "kb.gradle.integration.project", matches = ".+")
-    void resolvesRealBiliTvKotlinClassWithinResponseBudget() throws Exception {
+    void resolvesRealProjectKotlinClassWithinResponseBudget() throws Exception {
+        String relFile = System.getProperty("kb.kotlin.integration.file", "");
+        String targetSymbol = System.getProperty("kb.kotlin.integration.symbol", "");
+        String expectedTargetSuffix = System.getProperty("kb.kotlin.integration.target", "");
+        if (relFile.isBlank() || targetSymbol.isBlank()) {
+            return;
+        }
         Path androidRoot = Path.of(System.getProperty("kb.gradle.integration.project"))
                 .toAbsolutePath()
                 .normalize();
@@ -379,9 +385,7 @@ class KotlinCompilerEngineTest {
                         .getAsJsonObject("context"),
                 WorkspaceContext.class
         );
-        Path mainActivity = androidRoot.resolve(
-                "app/src/main/kotlin/cloud/kitasaitamablues/bili_tv/MainActivity.kt"
-        );
+        Path mainActivity = androidRoot.resolve(relFile);
         String source = Files.readString(mainActivity);
 
         KotlinCompilerEngine engine = new KotlinCompilerEngine();
@@ -392,21 +396,23 @@ class KotlinCompilerEngineTest {
         String[] lines = source.split("\n", -1);
         int line = -1;
         for (int i = 0; i < lines.length; i++) {
-            if (lines[i].contains("TvInlineNativeImeProxy(")) {
+            if (lines[i].contains(targetSymbol)) {
                 line = i;
                 break;
             }
         }
         assertTrue(line >= 0);
-        int column = lines[line].indexOf("TvInlineNativeImeProxy") + 1;
+        int column = lines[line].indexOf(targetSymbol) + 1;
         long startedAt = System.nanoTime();
         List<Location> locations = engine.goToDefinition(
                 mainActivity.toUri(), new Position(line, column)
         );
         long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
 
-        assertFalse(locations.isEmpty(), "Expected real bili_tv Kotlin class navigation");
-        assertTrue(locations.get(0).getUri().endsWith("/TvInlineNativeImeProxy.kt"));
+        assertFalse(locations.isEmpty(), "Expected real project Kotlin class navigation");
+        if (!expectedTargetSuffix.isBlank()) {
+            assertTrue(locations.get(0).getUri().endsWith(expectedTargetSuffix));
+        }
         assertTrue(elapsedMs < 10_000, "Kotlin definition took " + elapsedMs + "ms");
 
         long cachedStartedAt = System.nanoTime();

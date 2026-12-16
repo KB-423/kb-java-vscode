@@ -3,8 +3,25 @@
   "displayName": "KB Gradle Support",
   "description": "Gradle project analyzer client, Groovy DSL support, and IDEA-style Gradle tool window for KB Java & Kotlin",
   "version": "0.2.0",
-  "publisher": "kb-lang",
+  "publisher": "kb423",
   "license": "Apache-2.0",
+  "icon": "resources/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KB-423/kb-java-vscode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KB-423/kb-java-vscode/issues"
+  },
+  "homepage": "https://github.com/KB-423/kb-java-vscode#readme",
+  "keywords": [
+    "gradle",
+    "groovy",
+    "java",
+    "kotlin",
+    "build",
+    "kts"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -20,7 +37,7 @@
     "workspaceContains:**/settings.gradle.kts"
   ],
   "extensionDependencies": [
-    "kb-lang.kb-java"
+    "kb423.kb-java"
   ],
   "main": "./dist/extension.js",
   "contributes": {

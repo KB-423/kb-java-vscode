@@ -385,10 +385,10 @@ async function prepareGradleMainLaunch(
   req: GradleMainLaunchRequest
 ): Promise<GradleMainLaunchPlan | undefined> {
   const gradleExt =
-    vscode.extensions.getExtension<KbGradleExtensionApi>('kb-lang.kb-gradle');
+    vscode.extensions.getExtension<KbGradleExtensionApi>('kb423.kb-gradle');
   if (!gradleExt) {
     void vscode.window.showErrorMessage(
-      'KB Java: "runUsing: gradle" requires the KB Gradle extension (kb-lang.kb-gradle) to be installed.'
+      'KB Java: "runUsing: gradle" requires the KB Gradle extension (kb423.kb-gradle) to be installed.'
     );
     return undefined;
   }
@@ -768,6 +768,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     documentSelector: [
       { scheme: 'file', language: 'java' },
       { scheme: 'file', language: 'kotlin' },
+      { scheme: 'untitled', language: 'java' },
+      { scheme: 'untitled', language: 'kotlin' },
       { scheme: 'kb-jar', language: 'java' },
       { scheme: 'kb-class', language: 'java' },
       { scheme: 'kb-kt-jar', language: 'kotlin' },
@@ -1223,9 +1225,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           java: {
             javaHome: javaCfg.get<string>('javaHome', '').trim(),
             format: {
-              style: fmtCfg.get<string>('style', 'palantir'),
+              style: fmtCfg.get<string>('style', 'idea'),
               formatJavadoc: fmtCfg.get<boolean>('formatJavadoc', true),
-              fixImports: fmtCfg.get<boolean>('fixImports', false),
+              fixImports: fmtCfg.get<boolean>('fixImports', true),
               indentSize: fmtCfg.get<number>('indentSize', 0),
               useTabs: fmtCfg.get<boolean>('useTabs', false),
               insertFinalNewline: fmtCfg.get<boolean>('insertFinalNewline', true),

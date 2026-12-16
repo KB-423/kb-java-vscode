@@ -183,7 +183,7 @@ function getGradleConfig(): vscode.WorkspaceConfiguration {
 }
 
 async function getWorkspaceBus(): Promise<KbWorkspaceBusApi | undefined> {
-  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb-lang.kb-java');
+  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb423.kb-java');
   return extension?.activate();
 }
 
@@ -613,7 +613,7 @@ async function importAllGradleFolders(
 
   workspaceBus ??= await getWorkspaceBus();
   if (!workspaceBus) {
-    const errMsg = 'kb-lang.kb-java extension not found; cannot publish WorkspaceContext.';
+    const errMsg = 'kb423.kb-java extension not found; cannot publish WorkspaceContext.';
     output.appendLine(errMsg);
     treeProvider.setWorkspaces(gradleDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
     return;
@@ -801,7 +801,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
   workspaceBus = await getWorkspaceBus();
   if (!workspaceBus) {
     output.appendLine(
-      'kb-lang.kb-java extension not found; Gradle workspaces cannot reach the unified Java/Kotlin LSP.'
+      'kb423.kb-java extension not found; Gradle workspaces cannot reach the unified Java/Kotlin LSP.'
     );
   }
   const treeProvider = new GradleTreeProvider();

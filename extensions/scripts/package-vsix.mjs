@@ -135,7 +135,6 @@ function packageExtension(extensionName) {
   const packageArgs = [
     'package',
     '--no-dependencies',
-    '--allow-missing-repository',
     '--out',
     output,
   ];

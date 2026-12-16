@@ -59,8 +59,8 @@ function verifyExtensionManifests() {
     assert(pkg.version === '0.2.0', `${name} version expected 0.2.0, got ${pkg.version}`);
     if (name !== 'kb-java') {
       assert(
-        pkg.extensionDependencies?.includes('kb-lang.kb-java'),
-        `${name} must depend on kb-lang.kb-java`
+        pkg.extensionDependencies?.includes('kb423.kb-java'),
+        `${name} must depend on kb423.kb-java`
       );
     }
   }
@@ -314,7 +314,7 @@ async function verifyExtensionHostWiring() {
           },
           extensions: {
             getExtension: (id) =>
-              id === 'kb-lang.kb-java' ? { isActive: true, exports: javaApiRef, activate: async () => javaApiRef } : undefined,
+              id === 'kb423.kb-java' ? { isActive: true, exports: javaApiRef, activate: async () => javaApiRef } : undefined,
           },
           languages: {
             setTextDocumentLanguage: async (doc, lang) => {

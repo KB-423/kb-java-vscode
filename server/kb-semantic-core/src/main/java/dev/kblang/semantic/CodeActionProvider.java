@@ -60,10 +60,10 @@ public final class CodeActionProvider {
             CodeActionParams params
     ) {
         String rawUri = params.getTextDocument().getUri();
-        if (!rawUri.startsWith("file:")) {
+        if (!JavaCompilerEngine.isEditableUri(rawUri)) {
             return List.of();
         }
-        URI uri = Path.of(URI.create(rawUri)).toAbsolutePath().normalize().toUri();
+        URI uri = JavaCompilerEngine.resolveAnalysisUri(rawUri);
         String sourceText = engine.getDocumentContent(uri);
         if (sourceText == null) {
             return List.of();
@@ -231,7 +231,7 @@ public final class CodeActionProvider {
                 expectedFileName = zh.group(2);
             }
         }
-        if (declaredName == null || expectedFileName == null) {
+        if (declaredName == null || expectedFileName == null || JavaCompilerEngine.isUntitledUri(rawUri)) {
             return;
         }
         try {

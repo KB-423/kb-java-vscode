@@ -135,8 +135,64 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         return rawUri != null && rawUri.startsWith(JarSourceResolver.SCHEME + ":");
     }
 
+    private static boolean isEditableUri(String rawUri) {
+        return JavaCompilerEngine.isEditableUri(rawUri);
+    }
+
     private static boolean isSupportedUri(String rawUri) {
-        return rawUri != null && (rawUri.startsWith("file:") || isVirtualUri(rawUri));
+        return isEditableUri(rawUri) || isVirtualUri(rawUri);
+    }
+
+    private static URI resolveUri(String rawUri) {
+        return JavaCompilerEngine.resolveAnalysisUri(rawUri);
+    }
+
+    private String remapOutboundUri(String uriStr) {
+        if (uriStr == null || openRawUris.isEmpty()) {
+            return uriStr;
+        }
+        try {
+            URI norm = normalizeFileUri(URI.create(uriStr));
+            return openRawUris.getOrDefault(norm, uriStr);
+        } catch (Exception e) {
+            return uriStr;
+        }
+    }
+
+    private List<Location> remapLocations(List<Location> locations) {
+        if (locations == null || locations.isEmpty() || openRawUris.isEmpty()) {
+            return locations;
+        }
+        for (Location loc : locations) {
+            if (loc != null && loc.getUri() != null) {
+                loc.setUri(remapOutboundUri(loc.getUri()));
+            }
+        }
+        return locations;
+    }
+
+    private List<LocationLink> remapLocationLinks(List<LocationLink> links) {
+        if (links == null || links.isEmpty() || openRawUris.isEmpty()) {
+            return links;
+        }
+        for (LocationLink link : links) {
+            if (link != null && link.getTargetUri() != null) {
+                link.setTargetUri(remapOutboundUri(link.getTargetUri()));
+            }
+        }
+        return links;
+    }
+
+    private WorkspaceEdit remapWorkspaceEdit(WorkspaceEdit edit) {
+        if (edit == null || edit.getChanges() == null || edit.getChanges().isEmpty() || openRawUris.isEmpty()) {
+            return edit;
+        }
+        Map<String, List<TextEdit>> remapped = new java.util.LinkedHashMap<>();
+        for (Map.Entry<String, List<TextEdit>> entry : edit.getChanges().entrySet()) {
+            remapped.put(remapOutboundUri(entry.getKey()), entry.getValue());
+        }
+        edit.setChanges(remapped);
+        return edit;
     }
 
     @Override
@@ -146,28 +202,26 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             compilerEngine.openVirtualDocument(URI.create(rawUri), params.getTextDocument().getText());
             return;
         }
-        if (!rawUri.startsWith("file:")) {
+        if (!isEditableUri(rawUri)) {
             return;
         }
-        URI uri = URI.create(rawUri);
-        URI normalized = normalizeFileUri(uri);
+        URI normalized = resolveUri(rawUri);
         openUris.add(normalized);
         openRawUris.put(normalized, rawUri);
-        compilerEngine.openDocument(uri, params.getTextDocument().getText());
+        compilerEngine.openDocument(normalized, params.getTextDocument().getText());
         publishDiagnosticsNow(normalized);
     }
 
     @Override
     public void didChange(DidChangeTextDocumentParams params) {
         String rawUri = params.getTextDocument().getUri();
-        if (!rawUri.startsWith("file:") || params.getContentChanges().isEmpty()) {
+        if (!isEditableUri(rawUri) || params.getContentChanges().isEmpty()) {
             return;
         }
-        URI uri = URI.create(rawUri);
-        URI normalized = normalizeFileUri(uri);
+        URI normalized = resolveUri(rawUri);
         openUris.add(normalized);
         openRawUris.put(normalized, rawUri);
-        compilerEngine.applyIncrementalChanges(uri, params.getContentChanges());
+        compilerEngine.applyIncrementalChanges(normalized, params.getContentChanges());
         scheduleDiagnostics(normalized);
     }
 
@@ -178,18 +232,17 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             compilerEngine.closeVirtualDocument(URI.create(rawUri));
             return;
         }
-        if (!rawUri.startsWith("file:")) {
+        if (!isEditableUri(rawUri)) {
             return;
         }
-        URI uri = URI.create(rawUri);
-        URI normalized = normalizeFileUri(uri);
+        URI normalized = resolveUri(rawUri);
         openUris.remove(normalized);
         String prevRaw = openRawUris.remove(normalized);
         ScheduledFuture<?> prev = pendingDiagnostics.remove(normalized);
         if (prev != null) {
             prev.cancel(false);
         }
-        compilerEngine.closeDocument(uri);
+        compilerEngine.closeDocument(normalized);
         clearDiagnosticsForUri(prevRaw != null ? prevRaw : rawUri, normalized);
     }
 
@@ -218,7 +271,9 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             if (!isSupportedUri(rawUri)) {
                 return Either.forRight(List.of());
             }
-            return Either.forRight(compilerEngine.goToDefinitionLinks(URI.create(rawUri), params.getPosition()));
+            return Either.forRight(remapLocationLinks(
+                    compilerEngine.goToDefinitionLinks(resolveUri(rawUri), params.getPosition())
+            ));
         });
     }
 
@@ -226,11 +281,11 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<? extends Location>> references(ReferenceParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return List.of();
             }
             boolean includeDecl = params.getContext() != null && params.getContext().isIncludeDeclaration();
-            return compilerEngine.references(URI.create(rawUri), params.getPosition(), includeDecl);
+            return remapLocations(compilerEngine.references(resolveUri(rawUri), params.getPosition(), includeDecl));
         });
     }
 
@@ -240,10 +295,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     ) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return Either.forLeft(List.of());
             }
-            return Either.forLeft(compilerEngine.implementation(URI.create(rawUri), params.getPosition()));
+            return Either.forLeft(remapLocations(compilerEngine.implementation(resolveUri(rawUri), params.getPosition())));
         });
     }
 
@@ -253,10 +308,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     ) {
         return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return null;
             }
-            Range range = compilerEngine.prepareRename(URI.create(rawUri), params.getPosition());
+            Range range = compilerEngine.prepareRename(resolveUri(rawUri), params.getPosition());
             return range != null ? Either3.forFirst(range) : null;
         });
     }
@@ -265,10 +320,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<WorkspaceEdit> rename(RenameParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return new WorkspaceEdit();
             }
-            return compilerEngine.rename(URI.create(rawUri), params.getPosition(), params.getNewName());
+            return remapWorkspaceEdit(compilerEngine.rename(resolveUri(rawUri), params.getPosition(), params.getNewName()));
         });
     }
 
@@ -279,7 +334,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             if (!isSupportedUri(rawUri)) {
                 return null;
             }
-            return compilerEngine.hover(URI.create(rawUri), params.getPosition());
+            return compilerEngine.hover(resolveUri(rawUri), params.getPosition());
         });
     }
 
@@ -287,10 +342,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<SignatureHelp> signatureHelp(SignatureHelpParams params) {
         return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return new SignatureHelp(List.of(), 0, 0);
             }
-            return compilerEngine.signatureHelp(URI.create(rawUri), params.getPosition());
+            return compilerEngine.signatureHelp(resolveUri(rawUri), params.getPosition());
         });
     }
 
@@ -298,7 +353,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either<List<CompletionItem>, CompletionList>> completion(CompletionParams params) {
         return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return Either.forLeft(List.of());
             }
             // Marking the list incomplete makes VS Code ask again after each identifier character. The
@@ -306,7 +361,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             boolean openParenTrigger = params.getContext() != null
                     && "(".equals(params.getContext().getTriggerCharacter());
             List<CompletionItem> items = compilerEngine.complete(
-                    URI.create(rawUri), params.getPosition(), openParenTrigger);
+                    resolveUri(rawUri), params.getPosition(), openParenTrigger);
             return Either.forRight(new CompletionList(true, items));
         });
     }
@@ -320,7 +375,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             if (!isSupportedUri(rawUri)) {
                 return List.of();
             }
-            return compilerEngine.documentSymbols(URI.create(rawUri));
+            return compilerEngine.documentSymbols(resolveUri(rawUri));
         });
     }
 
@@ -328,10 +383,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<? extends TextEdit>> formatting(DocumentFormattingParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return List.of();
             }
-            return compilerEngine.format(URI.create(rawUri), params.getOptions());
+            return compilerEngine.format(resolveUri(rawUri), params.getOptions());
         });
     }
 
@@ -339,10 +394,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<? extends TextEdit>> rangeFormatting(DocumentRangeFormattingParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return List.of();
             }
-            return compilerEngine.rangeFormat(URI.create(rawUri), params.getRange(), params.getOptions());
+            return compilerEngine.rangeFormat(resolveUri(rawUri), params.getRange(), params.getOptions());
         });
     }
 
@@ -353,7 +408,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
             if (!isSupportedUri(rawUri)) {
                 return new SemanticTokens(List.of());
             }
-            return compilerEngine.semanticTokensFull(URI.create(rawUri));
+            return compilerEngine.semanticTokensFull(resolveUri(rawUri));
         });
     }
 
@@ -361,10 +416,10 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<InlayHint>> inlayHint(InlayHintParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) {
+            if (!isEditableUri(rawUri)) {
                 return List.of();
             }
-            return InlayHintProvider.provide(compilerEngine, URI.create(rawUri), params.getRange());
+            return InlayHintProvider.provide(compilerEngine, resolveUri(rawUri), params.getRange());
         });
     }
 
@@ -378,7 +433,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isSupportedUri(rawUri)) return List.of();
-            return JavaIdeaFeatures.documentHighlight(compilerEngine, URI.create(rawUri), params.getPosition());
+            return JavaIdeaFeatures.documentHighlight(compilerEngine, resolveUri(rawUri), params.getPosition());
         });
     }
 
@@ -387,7 +442,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isSupportedUri(rawUri)) return List.of();
-            return JavaIdeaFeatures.selectionRange(compilerEngine, URI.create(rawUri), params.getPositions());
+            return JavaIdeaFeatures.selectionRange(compilerEngine, resolveUri(rawUri), params.getPositions());
         });
     }
 
@@ -396,7 +451,7 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isSupportedUri(rawUri)) return List.of();
-            return JavaIdeaFeatures.foldingRange(compilerEngine, URI.create(rawUri));
+            return JavaIdeaFeatures.foldingRange(compilerEngine, resolveUri(rawUri));
         });
     }
 
@@ -407,7 +462,9 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         return runInteractive(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isSupportedUri(rawUri)) return Either.forLeft(List.of());
-            return Either.forLeft(JavaIdeaFeatures.typeDefinition(compilerEngine, URI.create(rawUri), params.getPosition()));
+            return Either.forLeft(remapLocations(
+                    JavaIdeaFeatures.typeDefinition(compilerEngine, resolveUri(rawUri), params.getPosition())
+            ));
         });
     }
 
@@ -415,8 +472,8 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<CallHierarchyItem>> prepareCallHierarchy(CallHierarchyPrepareParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) return List.of();
-            return JavaIdeaFeatures.prepareCallHierarchy(compilerEngine, URI.create(rawUri), params.getPosition());
+            if (!isEditableUri(rawUri)) return List.of();
+            return JavaIdeaFeatures.prepareCallHierarchy(compilerEngine, resolveUri(rawUri), params.getPosition());
         });
     }
 
@@ -438,8 +495,8 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<TypeHierarchyItem>> prepareTypeHierarchy(TypeHierarchyPrepareParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) return List.of();
-            return JavaIdeaFeatures.prepareTypeHierarchy(compilerEngine, URI.create(rawUri), params.getPosition());
+            if (!isEditableUri(rawUri)) return List.of();
+            return JavaIdeaFeatures.prepareTypeHierarchy(compilerEngine, resolveUri(rawUri), params.getPosition());
         });
     }
 
@@ -457,8 +514,8 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<? extends CodeLens>> codeLens(CodeLensParams params) {
         return runBackground(() -> {
             String rawUri = params.getTextDocument().getUri();
-            if (!rawUri.startsWith("file:")) return List.of();
-            return JavaIdeaFeatures.codeLens(compilerEngine, URI.create(rawUri));
+            if (!isEditableUri(rawUri)) return List.of();
+            return JavaIdeaFeatures.codeLens(compilerEngine, resolveUri(rawUri));
         });
     }
 

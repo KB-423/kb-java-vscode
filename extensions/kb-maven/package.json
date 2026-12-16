@@ -3,8 +3,25 @@
   "displayName": "KB Maven Support",
   "description": "Maven project analyzer client and IDEA-style Maven tool window for kb-java",
   "version": "0.2.0",
-  "publisher": "kb-lang",
+  "publisher": "kb423",
   "license": "Apache-2.0",
+  "icon": "resources/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KB-423/kb-java-vscode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KB-423/kb-java-vscode/issues"
+  },
+  "homepage": "https://github.com/KB-423/kb-java-vscode#readme",
+  "keywords": [
+    "maven",
+    "pom",
+    "java",
+    "kotlin",
+    "build",
+    "dependencies"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -15,7 +32,7 @@
     "workspaceContains:**/pom.xml"
   ],
   "extensionDependencies": [
-    "kb-lang.kb-java"
+    "kb423.kb-java"
   ],
   "main": "./dist/extension.js",
   "contributes": {

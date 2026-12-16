@@ -66,7 +66,11 @@ class KbJavaDebugServerTest {
 
     @Test
     void launchesJdk8DebuggeeWithoutIncludeVirtualThreads(@TempDir Path tmp) throws Exception {
-        Path jdk8Home = Path.of("/home/kitasaitamablues/jdk/java-se-8u44-ri");
+        String configuredJdk8 = System.getProperty("kb.test.jdk8.home", System.getenv("KB_TEST_JDK8_HOME"));
+        if (configuredJdk8 == null || configuredJdk8.isBlank()) {
+            return;
+        }
+        Path jdk8Home = Path.of(configuredJdk8);
         Path java8 = jdk8Home.resolve("bin/java");
         Path javac8 = jdk8Home.resolve("bin/javac");
         if (!Files.isExecutable(java8) || !Files.isExecutable(javac8)) {

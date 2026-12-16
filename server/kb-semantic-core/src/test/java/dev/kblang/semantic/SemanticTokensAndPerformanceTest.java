@@ -1084,6 +1084,45 @@ class SemanticTokensAndPerformanceTest {
         String customOut = customEdits.get(0).getNewText();
         assertFalse(customOut.contains("java.util.Map"), "Expected unused import removed:\n" + customOut);
         assertTrue(customOut.contains("\tvoid f(int a, int b) {"), "Expected tab indentation:\n" + customOut);
+
+        // 4. Default settings enable fixImports and sort imports in IDEA blank-line layout; can be disabled via settings
+        assertTrue(JavaCodeFormatter.FormatSettings.defaults().fixImports(), "fixImports should be enabled by default");
+        String unsortedImports = """
+                package demo;
+                import static java.util.Collections.emptyList;
+                import java.util.List;
+                import java.util.Map;
+                import javax.sql.DataSource;
+                import com.example.Foo;
+                public class Demo {
+                    Foo foo;
+                    DataSource ds;
+                    List<String> list = emptyList();
+                }
+                """;
+        String defaultFormatted = JavaCodeFormatter.format(
+                unsortedImports, lspOpts, JavaCodeFormatter.FormatSettings.defaults()
+        ).get(0).getNewText();
+        assertFalse(defaultFormatted.contains("java.util.Map"), "Expected unused import removed by default:\n" + defaultFormatted);
+        String expectedImportBlock = String.join("\n",
+                "import com.example.Foo;",
+                "",
+                "import javax.sql.DataSource;",
+                "import java.util.List;",
+                "",
+                "import static java.util.Collections.emptyList;");
+        assertTrue(defaultFormatted.contains(expectedImportBlock),
+                "Expected IDEA grouped import layout during formatting:\n" + defaultFormatted);
+
+        String disabledFormatted = JavaCodeFormatter.format(
+                unsortedImports, lspOpts,
+                new JavaCodeFormatter.FormatSettings("palantir", true, false, 0, false, true, true)
+        ).get(0).getNewText();
+        assertTrue(disabledFormatted.contains("import java.util.Map;"),
+                "Expected imports untouched when fixImports=false:\n" + disabledFormatted);
+        assertTrue(disabledFormatted.indexOf("import static java.util.Collections.emptyList;")
+                        < disabledFormatted.indexOf("import com.example.Foo;"),
+                "Expected original import order preserved when fixImports=false:\n" + disabledFormatted);
     }
 
     @Test

@@ -389,8 +389,8 @@ class VsCodeJvmInteractionContractTest {
             Hover h = env.editor.hover(ktFile.toUri(), new Position(2, cronCol));
             assertNotNull(h, "Expected Cron hover on Kotlin standalone cron literal");
             String md = h.getContents().getRight().getValue();
-            assertTrue(md.contains("每 10 分钟"), md);
-            assertTrue(md.contains("接下来 5 次执行时间"), md);
+            assertTrue(md.contains("每 10 分钟") || md.contains("Every 10 minutes"), md);
+            assertTrue(md.contains("接下来 5 次执行时间") || md.contains("Next 5 executions:"), md);
 
             List<org.eclipse.lsp4j.InlayHint> hints = env.server.getTextDocumentService()
                     .inlayHint(new org.eclipse.lsp4j.InlayHintParams(
@@ -398,11 +398,13 @@ class VsCodeJvmInteractionContractTest {
                             new Range(new Position(0, 0), new Position(10, 0))
                     )).get(TIMEOUT_SEC, TimeUnit.SECONDS);
             List<String> cronHints = hints.stream()
+                    .filter(ih -> ih.getKind() == null)
                     .map(ih -> ih.getLabel().getLeft())
-                    .filter(l -> l != null && l.startsWith("↳ "))
+                    .filter(l -> l != null && !l.isBlank())
                     .toList();
             assertEquals(1, cronHints.size(), "Expected exactly 1 Kotlin cron inlay hint, got: " + cronHints);
-            assertTrue(cronHints.get(0).contains("每 10 分钟"));
+            assertFalse(cronHints.get(0).startsWith("↳"), "Cron inlay hint must not have ↳ prefix");
+            assertTrue(cronHints.get(0).contains("每 10 分钟") || cronHints.get(0).contains("Every 10 minutes"));
         }
     }
 

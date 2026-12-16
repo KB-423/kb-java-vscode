@@ -177,7 +177,7 @@ function getMavenConfig(scopeUri?: vscode.Uri): vscode.WorkspaceConfiguration {
 }
 
 async function getWorkspaceBus(): Promise<KbWorkspaceBusApi | undefined> {
-  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb-lang.kb-java');
+  const extension = vscode.extensions.getExtension<KbWorkspaceBusApi>('kb423.kb-java');
   return extension?.activate();
 }
 
@@ -1293,7 +1293,7 @@ async function importAllMavenFolders(
 
   const workspaceBus = await getWorkspaceBus();
   if (!workspaceBus) {
-    const errMsg = 'kb-lang.kb-java extension not found; cannot publish WorkspaceContext.';
+    const errMsg = 'kb423.kb-java extension not found; cannot publish WorkspaceContext.';
     output.appendLine(errMsg);
     treeProvider.setWorkspaces(mavenDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
     return;
