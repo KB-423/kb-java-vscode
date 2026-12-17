@@ -1087,9 +1087,7 @@ public class KotlinCompilerEngine {
         if (formatted.equals(text)) {
             return List.of();
         }
-        String[] lines = text.split("\n", -1);
-        int last = Math.max(0, lines.length - 1);
-        return List.of(new TextEdit(new Range(new Position(0, 0), new Position(last, lines[last].length())), formatted));
+        return computeMinimalLineEdits(text, formatted);
     }
 
     public List<Location> references(URI fileUri, Position position, boolean includeDeclaration) {
@@ -1176,20 +1174,114 @@ public class KotlinCompilerEngine {
     public List<TextEdit> rangeFormat(URI fileUri, Range range, FormattingOptions options) {
         String text = readCurrentContent(normalizeUri(fileUri));
         if (text == null || range == null) return List.of();
-        List<TextEdit> full = format(fileUri, options);
-        if (full.isEmpty()) return full;
-        String formatted = full.get(0).getNewText();
+        int tabSize = options != null && options.getTabSize() > 0 ? options.getTabSize() : 4;
+        boolean insertSpaces = options == null || options.isInsertSpaces();
+        String indentUnit = insertSpaces ? " ".repeat(tabSize) : "\t";
+        String formatted = formatKotlinText(text, indentUnit);
+        if (formatted.equals(text)) return List.of();
         String[] origLines = text.replace("\r\n", "\n").split("\n", -1);
         String[] fmtLines = formatted.split("\n", -1);
         int s = Math.max(0, range.getStart().getLine());
         int e = Math.min(Math.min(origLines.length - 1, fmtLines.length - 1), range.getEnd().getLine());
         if (s > e) return List.of();
-        StringBuilder sb = new StringBuilder();
+        List<TextEdit> edits = new ArrayList<>();
         for (int i = s; i <= e; i++) {
-            if (i > s) sb.append("\n");
-            sb.append(fmtLines[i]);
+            if (!origLines[i].equals(fmtLines[i])) {
+                edits.add(new TextEdit(
+                        new Range(new Position(i, 0), new Position(i, origLines[i].length())),
+                        fmtLines[i]
+                ));
+            }
         }
-        return List.of(new TextEdit(new Range(new Position(s, 0), new Position(e, origLines[e].length())), sb.toString()));
+        return edits;
+    }
+
+    private static List<TextEdit> computeMinimalLineEdits(String original, String formatted) {
+        List<String> oldLines = new ArrayList<>();
+        List<String> newLines = new ArrayList<>();
+        splitLinesWithNewlines(original, oldLines);
+        splitLinesWithNewlines(formatted, newLines);
+
+        if (oldLines.size() == newLines.size()) {
+            List<TextEdit> edits = new ArrayList<>();
+            for (int i = 0; i < oldLines.size(); i++) {
+                String o = oldLines.get(i);
+                String n = newLines.get(i);
+                if (!o.equals(n)) {
+                    String oBody = stripLineEnd(o);
+                    String nBody = stripLineEnd(n);
+                    if (o.substring(oBody.length()).equals(n.substring(nBody.length()))) {
+                        int minLen = Math.min(oBody.length(), nBody.length());
+                        int p = 0;
+                        while (p < minLen && oBody.charAt(p) == nBody.charAt(p)) p++;
+                        int s = 0;
+                        while (s < (minLen - p)
+                                && oBody.charAt(oBody.length() - 1 - s) == nBody.charAt(nBody.length() - 1 - s)) s++;
+                        edits.add(new TextEdit(
+                                new Range(new Position(i, p), new Position(i, oBody.length() - s)),
+                                nBody.substring(p, nBody.length() - s)
+                        ));
+                    } else {
+                        Position endPos = o.endsWith("\n")
+                                ? new Position(i + 1, 0)
+                                : new Position(i, oBody.length());
+                        edits.add(new TextEdit(new Range(new Position(i, 0), endPos), n));
+                    }
+                }
+            }
+            return edits;
+        }
+
+        int prefix = 0;
+        int minSize = Math.min(oldLines.size(), newLines.size());
+        while (prefix < minSize && oldLines.get(prefix).equals(newLines.get(prefix))) {
+            prefix++;
+        }
+        int suffix = 0;
+        while (suffix < (minSize - prefix)
+                && oldLines.get(oldLines.size() - 1 - suffix).equals(newLines.get(newLines.size() - 1 - suffix))) {
+            suffix++;
+        }
+        int oldEnd = oldLines.size() - suffix;
+        int newEnd = newLines.size() - suffix;
+        Position startPos = prefix < oldLines.size()
+                ? new Position(prefix, 0)
+                : endOfLinesPos(oldLines);
+        Position endPos = oldEnd < oldLines.size()
+                ? new Position(oldEnd, 0)
+                : endOfLinesPos(oldLines);
+        StringBuilder sb = new StringBuilder();
+        for (int i = prefix; i < newEnd; i++) {
+            sb.append(newLines.get(i));
+        }
+        return List.of(new TextEdit(new Range(startPos, endPos), sb.toString()));
+    }
+
+    private static void splitLinesWithNewlines(String text, List<String> out) {
+        int start = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') {
+                out.add(text.substring(start, i + 1));
+                start = i + 1;
+            }
+        }
+        if (start < text.length()) {
+            out.add(text.substring(start));
+        }
+    }
+
+    private static String stripLineEnd(String line) {
+        if (line.endsWith("\r\n")) return line.substring(0, line.length() - 2);
+        if (line.endsWith("\n")) return line.substring(0, line.length() - 1);
+        return line;
+    }
+
+    private static Position endOfLinesPos(List<String> lines) {
+        if (lines.isEmpty()) return new Position(0, 0);
+        String last = lines.get(lines.size() - 1);
+        return last.endsWith("\n")
+                ? new Position(lines.size(), 0)
+                : new Position(lines.size() - 1, last.length());
     }
 
     public WorkspaceEdit rename(URI fileUri, Position position, String newName) {

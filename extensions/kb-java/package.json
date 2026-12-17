@@ -104,7 +104,7 @@
         "kb.backend.javaHome": {
           "type": "string",
           "default": "",
-          "description": "JDK 21+ home used only to launch the bundled KB backend processes. This does not select the JDK used to compile or run the project; use kb.java.javaHome, kb.gradle.javaHome, or kb.maven.javaHome for the project JDK."
+          "description": "JDK 17+ home used only to launch the bundled KB backend processes (use JDK 21+ when editing Java 21+ projects). This does not select the JDK used to compile or run the project; use kb.java.javaHome, kb.gradle.javaHome, or kb.maven.javaHome for the project JDK."
         },
         "kb.java.serverPath": {
           "type": "string",
@@ -119,7 +119,7 @@
         "kb.java.socketPort": {
           "type": "number",
           "default": 0,
-          "description": "Optional TCP port to connect to a running kb-java-server --socket instance (0 uses stdio)."
+          "description": "Optional TCP port to connect to a running kb-jvm-server --socket instance (0 uses stdio)."
         },
         "kb.java.inlayHints.parameterNames": {
           "type": "string",

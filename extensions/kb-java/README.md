@@ -32,7 +32,7 @@ For automatic build-system import and IDEA-style tool windows, install the compa
 
 ## Requirements
 
-- **Backend runtime**: JDK **21+** is required to launch the bundled `kb-jvm-server` backend (configure `kb.backend.javaHome` if your default `JAVA_HOME` is older than 21).
+- **Backend runtime**: JDK **17+** is required to launch the bundled `kb-jvm-server` backend (use JDK 21+ for Java 21+ projects; configure `kb.backend.javaHome` if your default `JAVA_HOME` is older than 17).
 - **Project JDK**: Projects targeting JDK 8, 11, 17, 21+ are supported independently via `kb.java.javaHome`.
 
 > **Compatibility Note**: Because `kb-java` provides Java language support and registers the `"java"` debug type, disable `redhat.java` and `vscjava.vscode-java-debug` in the same workspace to avoid duplicate diagnostics, completions, or debug adapter conflicts.
@@ -41,7 +41,7 @@ For automatic build-system import and IDEA-style tool windows, install the compa
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `kb.backend.javaHome` | `""` | JDK 21+ home used only to start the bundled KB backend process |
+| `kb.backend.javaHome` | `""` | JDK 17+ home used only to start the bundled KB backend process |
 | `kb.java.javaHome` | `""` | Project JDK home for compilation and Run/Debug (supports JDK 8+) |
 | `kb.java.format.style` | `"idea"` | Java formatter preset: `idea`, `palantir`, `aosp`, or `google` |
 | `kb.java.format.fixImports` | `true` | Organize and sort imports during full-document formatting |

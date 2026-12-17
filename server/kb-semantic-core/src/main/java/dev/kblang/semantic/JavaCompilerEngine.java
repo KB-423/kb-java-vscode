@@ -372,7 +372,11 @@ public class JavaCompilerEngine {
                             opts.add(ver);
                         }
                     }
-                    opts.add(!inProcessLombokJars.isEmpty() ? "-proc:full" : "-proc:none");
+                    if (inProcessLombokJars.isEmpty()) {
+                        opts.add("-proc:none");
+                    } else if (Runtime.version().feature() >= 21) {
+                        opts.add("-proc:full");
+                    }
 
                     DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
                     JavaFileManager wrappedFm = new InMemorySourceFileManager(fm, openDocuments);
@@ -581,20 +585,23 @@ public class JavaCompilerEngine {
 
     public void invalidateWorkspaceCache() {
         syncInProgress = false;
-        stateRevision.incrementAndGet();
-        sessionCache.clear();
-        completionSessionCache.clear();
-        virtualSessionCache.clear();
-        jarIsLombokProcessorCache.clear();
-        jarSourceResolver.clearCache();
-        parameterNameReader.clearCache();
-        for (StandardJavaFileManager fm : workspaceFileManagers.values()) {
-            try {
-                fm.close();
-            } catch (IOException ignored) {
+        synchronized (compileLock) {
+            stateRevision.incrementAndGet();
+            sessionCache.clear();
+            completionSessionCache.clear();
+            virtualSessionCache.clear();
+            jarIsLombokProcessorCache.clear();
+            jarSourceResolver.clearCache();
+            parameterNameReader.clearCache();
+            List<StandardJavaFileManager> toClose = new ArrayList<>(workspaceFileManagers.values());
+            workspaceFileManagers.clear();
+            for (StandardJavaFileManager fm : toClose) {
+                try {
+                    fm.close();
+                } catch (IOException ignored) {
+                }
             }
         }
-        workspaceFileManagers.clear();
     }
 
     public void prewarmWorkspaceAsync(WorkspaceContext context) {
@@ -602,8 +609,8 @@ public class JavaCompilerEngine {
         CompletableFuture.runAsync(() -> {
             List<Path> files = workspaceIndex.collectAllJavaSourceFiles(context);
             if (!files.isEmpty()) {
-                try {
-                    getOrCreateSession(normalizeUri(files.get(0).toUri()), context);
+                try (AnalysisSession ignored = getOrCreateSession(normalizeUri(files.get(0).toUri()), context)) {
+                    // Warm up workspace file manager and initial analysis cache
                 } catch (Exception ignored) {
                 }
             }
@@ -2002,7 +2009,7 @@ public class JavaCompilerEngine {
                 return new SemanticTokens(List.of());
             }
             return SemanticTokensCollector.collect(targetUnit, session.trees, session.elements, source);
-        } catch (Exception e) {
+        } catch (Exception | AssertionError e) {
             System.err.println("[kb-java-server] semanticTokensFull failed: " + e.getMessage());
             return new SemanticTokens(List.of());
         }
@@ -2293,8 +2300,18 @@ public class JavaCompilerEngine {
                 }
                 long start = positions.getStartPosition(unit, tree);
                 long end = positions.getEndPosition(unit, tree);
-                if (start >= 0 && end < start && tree instanceof IdentifierTree id) {
-                    end = start + id.getName().length();
+                if (start >= 0 && end < start) {
+                    // javac desugars single-element annotations like `@Order(Ordered.HIGHEST_PRECEDENCE)`
+                    // into a synthetic `AssignmentTree` (`value = Ordered.HIGHEST_PRECEDENCE`) whose endPos is NOPOS (-1).
+                    // Descend into its real RHS expression without matching the synthetic assignment or `value` LHS.
+                    if (tree instanceof com.sun.source.tree.AssignmentTree
+                            && getCurrentPath() != null
+                            && getCurrentPath().getLeaf() instanceof com.sun.source.tree.AnnotationTree) {
+                        return super.scan(tree, unused);
+                    }
+                    if (tree instanceof IdentifierTree id) {
+                        end = start + id.getName().length();
+                    }
                 }
                 if (start >= 0 && end >= start && offset >= start && offset <= end) {
                     long span = end - start;
@@ -2306,6 +2323,18 @@ public class JavaCompilerEngine {
                     return super.scan(tree, unused);
                 }
                 return null;
+            }
+
+            @Override
+            public Void visitAssignment(com.sun.source.tree.AssignmentTree node, Void unused) {
+                long start = positions.getStartPosition(unit, node);
+                long end = positions.getEndPosition(unit, node);
+                if (start >= 0 && end < start
+                        && getCurrentPath().getParentPath() != null
+                        && getCurrentPath().getParentPath().getLeaf() instanceof com.sun.source.tree.AnnotationTree) {
+                    return scan(node.getExpression(), unused);
+                }
+                return super.visitAssignment(node, unused);
             }
         }.scan(unit, null);
 
@@ -2394,68 +2423,77 @@ public class JavaCompilerEngine {
     private AnalysisSession getOrCreateVirtualSession(URI virtualUri) throws IOException {
         AnalysisSession cached = virtualSessionCache.get(virtualUri);
         if (cached != null) {
-            return cached;
+            return cached.acquire();
         }
-        String source = readCurrentContent(virtualUri);
-        if (source == null || source.isBlank()) {
-            return null;
-        }
-        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        if (compiler == null) {
-            return null;
-        }
-
-        String virtualFmKey = "__kb-virtual__";
-        StandardJavaFileManager fileManager = workspaceFileManagers.get(virtualFmKey);
-        if (fileManager == null) {
-            fileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
-            java.util.Set<File> cpFiles = new java.util.LinkedHashSet<>();
-            for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
-                for (Path p : workspaceIndex.collectClasspath(ws)) {
-                    cpFiles.add(p.toFile());
+        AnalysisSession resolved;
+        synchronized (compileLock) {
+            cached = virtualSessionCache.get(virtualUri);
+            if (cached != null) {
+                resolved = cached;
+            } else {
+                String source = readCurrentContent(virtualUri);
+                if (source == null || source.isBlank()) {
+                    return null;
                 }
-            }
-            // Also include the containing JAR of the virtual URI itself if present
-            extractJarFileFromVirtualUri(virtualUri).ifPresent(f -> cpFiles.add(f));
-            if (!cpFiles.isEmpty()) {
-                fileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
-            }
-            workspaceFileManagers.put(virtualFmKey, fileManager);
-        }
+                JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+                if (compiler == null) {
+                    return null;
+                }
 
-        URI syntheticUri = toSyntheticJavaUri(virtualUri);
-        JavaFileObject fileObj = new SimpleJavaFileObject(syntheticUri, JavaFileObject.Kind.SOURCE) {
-            @Override
-            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
-                return source;
+                String virtualFmKey = "__kb-virtual__";
+                StandardJavaFileManager fileManager = workspaceFileManagers.get(virtualFmKey);
+                if (fileManager == null) {
+                    fileManager = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
+                    java.util.Set<File> cpFiles = new java.util.LinkedHashSet<>();
+                    for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+                        for (Path p : workspaceIndex.collectClasspath(ws)) {
+                            cpFiles.add(p.toFile());
+                        }
+                    }
+                    // Also include the containing JAR of the virtual URI itself if present
+                    extractJarFileFromVirtualUri(virtualUri).ifPresent(f -> cpFiles.add(f));
+                    if (!cpFiles.isEmpty()) {
+                        fileManager.setLocation(StandardLocation.CLASS_PATH, cpFiles);
+                    }
+                    workspaceFileManagers.put(virtualFmKey, fileManager);
+                }
+
+                URI syntheticUri = toSyntheticJavaUri(virtualUri);
+                JavaFileObject fileObj = new SimpleJavaFileObject(syntheticUri, JavaFileObject.Kind.SOURCE) {
+                    @Override
+                    public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                        return source;
+                    }
+                };
+
+                DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+                List<String> options = List.of("-Xlint:none", "-proc:none");
+                JavacTask task = (JavacTask) compiler.getTask(
+                        null, fileManager, diagnostics, options, null, List.of(fileObj)
+                );
+                Iterable<? extends CompilationUnitTree> parsedUnits = task.parse();
+                try {
+                    task.analyze();
+                } catch (Throwable ignored) {
+                    // Decompiled or JDK internal sources may have partial errors; keep attributed AST best-effort.
+                }
+
+                AnalysisSession session = new AnalysisSession(
+                        fileManager,
+                        diagnostics,
+                        parsedUnits,
+                        Trees.instance(task),
+                        task.getElements(),
+                        task.getTypes()
+                );
+                if (virtualSessionCache.size() >= 32) {
+                    virtualSessionCache.clear();
+                }
+                virtualSessionCache.put(virtualUri, session);
+                resolved = session;
             }
-        };
-
-        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-        List<String> options = List.of("-Xlint:none", "-proc:none");
-        JavacTask task = (JavacTask) compiler.getTask(
-                null, fileManager, diagnostics, options, null, List.of(fileObj)
-        );
-        Iterable<? extends CompilationUnitTree> parsedUnits = task.parse();
-        try {
-            task.analyze();
-        } catch (Throwable ignored) {
-            // Decompiled or JDK internal sources may have partial errors; keep attributed AST best-effort.
         }
-
-        AnalysisSession session = new AnalysisSession(
-                fileManager,
-                diagnostics,
-                parsedUnits,
-                Trees.instance(task),
-                task.getElements(),
-                task.getTypes()
-        );
-        if (virtualSessionCache.size() >= 32) {
-            virtualSessionCache.clear();
-        }
-        virtualSessionCache.put(virtualUri, session);
-        return session;
+        return resolved.acquire();
     }
 
     private static URI toSyntheticJavaUri(URI virtualUri) {
@@ -2523,24 +2561,27 @@ public class JavaCompilerEngine {
 
         CachedSnapshot snap = sessionCache.get(targetUri);
         if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
-            return snap.session();
+            return snap.session().acquire();
         }
 
+        AnalysisSession resolved;
         synchronized (compileLock) {
             rev = stateRevision.get();
             snap = sessionCache.get(targetUri);
             if (snap != null && snap.revision() == rev && snap.workspaceKey().equals(wsKey)) {
-                return snap.session();
+                resolved = snap.session();
+            } else {
+                AnalysisSession fresh = createSessionFresh(
+                        targetUri, workspace, wsKey, null, new java.util.HashMap<>(openDocuments)
+                );
+                if (sessionCache.size() >= 16) {
+                    sessionCache.clear();
+                }
+                sessionCache.put(targetUri, new CachedSnapshot(rev, wsKey, targetUri, fresh));
+                resolved = fresh;
             }
-            AnalysisSession fresh = createSessionFresh(
-                    targetUri, workspace, wsKey, null, new java.util.HashMap<>(openDocuments)
-            );
-            if (sessionCache.size() >= 16) {
-                sessionCache.clear();
-            }
-            sessionCache.put(targetUri, new CachedSnapshot(rev, wsKey, targetUri, fresh));
-            return fresh;
         }
+        return resolved.acquire();
     }
 
     private AnalysisSession createMultiFileSession(
@@ -2786,6 +2827,17 @@ public class JavaCompilerEngine {
             List<Path> extraSourceFiles,
             Map<URI, String> documentSnapshot
     ) throws IOException {
+        return createSessionFresh(targetUri, workspace, wsKey, extraSourceFiles, documentSnapshot, true);
+    }
+
+    private AnalysisSession createSessionFresh(
+            URI targetUri,
+            WorkspaceContext workspace,
+            String wsKey,
+            List<Path> extraSourceFiles,
+            Map<URI, String> documentSnapshot,
+            boolean allowClosedFsRetry
+    ) throws IOException {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
             throw new IllegalStateException("System JavaCompiler not available (requires JDK, not JRE)");
@@ -2920,7 +2972,11 @@ public class JavaCompilerEngine {
         }
 
         List<String> options = new ArrayList<>(baseOptions);
-        options.add(hasLiveProcessors ? "-proc:full" : "-proc:none");
+        if (!hasLiveProcessors) {
+            options.add("-proc:none");
+        } else if (Runtime.version().feature() >= 21) {
+            options.add("-proc:full");
+        }
 
         JavacTask task = (JavacTask) compiler.getTask(
                 null, fileManager, diagnostics, options, null, compilationUnits
@@ -2933,6 +2989,16 @@ public class JavaCompilerEngine {
             parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
             task.analyze();
         } catch (Throwable aptFailure) {
+            if (allowClosedFsRetry && isClosedFileSystemException(aptFailure)) {
+                StandardJavaFileManager stale = workspaceFileManagers.remove(wsKey);
+                if (stale != null) {
+                    try {
+                        stale.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                return createSessionFresh(targetUri, workspace, wsKey, extraSourceFiles, documentSnapshot, false);
+            }
             if (!hasLiveProcessors) {
                 throw aptFailure;
             }
@@ -2993,6 +3059,18 @@ public class JavaCompilerEngine {
                 parseErrorsPresent,
                 annotationProcessingFallback
         );
+    }
+
+    private static boolean isClosedFileSystemException(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 16) {
+            if (cur instanceof java.nio.file.ClosedFileSystemException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private Optional<Location> resolveKotlinStubLocation(AnalysisSession session, Element element) {
@@ -3308,6 +3386,11 @@ public class JavaCompilerEngine {
             javax.tools.FileObject ua = a instanceof JavaFileObject ja ? unwrap(ja) : a;
             javax.tools.FileObject ub = b instanceof JavaFileObject jb ? unwrap(jb) : b;
             return super.isSameFile(ua, ub);
+        }
+
+        @Override
+        public void close() {
+            // Underlying StandardJavaFileManager is cached per workspace and closed by invalidateWorkspaceCache().
         }
 
         private JavaFileObject wrapIfInMemory(JavaFileObject jfo, JavaFileObject.Kind kind) {
@@ -4438,7 +4521,13 @@ public class JavaCompilerEngine {
             TreePath receiverPath,
             TypeElement typeElement,
             boolean isTypeQualifier
-    ) {
+    ) implements AutoCloseable {
+        @Override
+        public void close() {
+            if (session != null) {
+                session.close();
+            }
+        }
     }
 
     private ResolvedCompletionReceiver resolveCompletionReceiver(
@@ -4486,35 +4575,43 @@ public class JavaCompilerEngine {
 
         for (String patchedSource : candidateSources) {
             AnalysisSession session = getOrCreateCompletionSession(normalizedUri, patchedSource, workspace);
-            CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
-            if (targetUnit == null) {
-                continue;
-            }
-            final TreePath[] foundReceiver = new TreePath[1];
-            new TreePathScanner<Void, Void>() {
-                @Override
-                public Void visitMemberSelect(MemberSelectTree node, Void unused) {
-                    if ("__kb".equals(node.getIdentifier().toString())) {
-                        foundReceiver[0] = new TreePath(getCurrentPath(), node.getExpression());
-                    }
-                    return super.visitMemberSelect(node, unused);
+            boolean transferred = false;
+            try {
+                CompilationUnitTree targetUnit = findUnit(session.units, normalizedUri);
+                if (targetUnit == null) {
+                    continue;
                 }
-            }.scan(targetUnit, null);
+                final TreePath[] foundReceiver = new TreePath[1];
+                new TreePathScanner<Void, Void>() {
+                    @Override
+                    public Void visitMemberSelect(MemberSelectTree node, Void unused) {
+                        if ("__kb".equals(node.getIdentifier().toString())) {
+                            foundReceiver[0] = new TreePath(getCurrentPath(), node.getExpression());
+                        }
+                        return super.visitMemberSelect(node, unused);
+                    }
+                }.scan(targetUnit, null);
 
-            TreePath receiverPath = foundReceiver[0];
-            if (receiverPath == null) {
-                continue;
-            }
+                TreePath receiverPath = foundReceiver[0];
+                if (receiverPath == null) {
+                    continue;
+                }
 
-            Element receiverEl = session.trees.getElement(receiverPath);
-            boolean isTypeQualifier = receiverEl instanceof TypeElement;
-            TypeMirror type = session.trees.getTypeMirror(receiverPath);
-            TypeElement typeElement = extractTypeElement(type);
-            if (typeElement == null && receiverEl instanceof TypeElement directType) {
-                typeElement = directType;
-            }
-            if (typeElement != null) {
-                return new ResolvedCompletionReceiver(session, receiverPath, typeElement, isTypeQualifier);
+                Element receiverEl = session.trees.getElement(receiverPath);
+                boolean isTypeQualifier = receiverEl instanceof TypeElement;
+                TypeMirror type = session.trees.getTypeMirror(receiverPath);
+                TypeElement typeElement = extractTypeElement(type);
+                if (typeElement == null && receiverEl instanceof TypeElement directType) {
+                    typeElement = directType;
+                }
+                if (typeElement != null) {
+                    transferred = true;
+                    return new ResolvedCompletionReceiver(session, receiverPath, typeElement, isTypeQualifier);
+                }
+            } finally {
+                if (!transferred) {
+                    session.close();
+                }
             }
         }
         return null;
@@ -4574,21 +4671,22 @@ public class JavaCompilerEngine {
         try {
             Path targetPath = Path.of(normalizedUri);
             WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
-            ResolvedCompletionReceiver resolved = resolveCompletionReceiver(
+            try (ResolvedCompletionReceiver resolved = resolveCompletionReceiver(
                     normalizedUri, source, lineIdx, dotIdx, 1, prefix, workspace
-            );
-            if (resolved == null) {
-                return List.of();
+            )) {
+                if (resolved == null) {
+                    return List.of();
+                }
+                return buildMemberCompletions(
+                        resolved.session(),
+                        resolved.typeElement(),
+                        resolved.isTypeQualifier(),
+                        lineIdx,
+                        dotIdx,
+                        prefix,
+                        hasExistingParens
+                );
             }
-            return buildMemberCompletions(
-                    resolved.session(),
-                    resolved.typeElement(),
-                    resolved.isTypeQualifier(),
-                    lineIdx,
-                    dotIdx,
-                    prefix,
-                    hasExistingParens
-            );
         } catch (Exception e) {
             System.err.println("[kb-java-server] completeMembers failed: " + e.getMessage());
             return List.of();
@@ -4634,7 +4732,7 @@ public class JavaCompilerEngine {
         CachedCompletionSession cached = completionSessionCache.get(normalizedUri);
         if (cached != null && cached.workspaceKey().equals(wsKey)
                 && cached.patchedSource().equals(patchedSource)) {
-            return cached.session();
+            return cached.session().acquire();
         }
 
         AnalysisSession session = createSessionWithOverride(normalizedUri, patchedSource, workspace);
@@ -4642,7 +4740,7 @@ public class JavaCompilerEngine {
             completionSessionCache.clear();
         }
         completionSessionCache.put(normalizedUri, new CachedCompletionSession(wsKey, patchedSource, session));
-        return session;
+        return session.acquire();
     }
 
     private List<CompletionItem> buildMemberCompletions(
@@ -6538,70 +6636,71 @@ public class JavaCompilerEngine {
         try {
             Path targetPath = Path.of(normalizedUri);
             WorkspaceContext workspace = workspaceIndex.findWorkspaceForFile(targetPath).orElse(null);
-            ResolvedCompletionReceiver resolved = resolveCompletionReceiver(
+            try (ResolvedCompletionReceiver resolved = resolveCompletionReceiver(
                     normalizedUri, source, lineIdx, colonIdx, 2, prefix, workspace
-            );
-            if (resolved == null) {
-                return List.of();
-            }
-            AnalysisSession session = resolved.session();
-            TreePath receiverPath = resolved.receiverPath();
-            boolean isTypeQualifier = resolved.isTypeQualifier();
-            TypeElement typeElement = resolved.typeElement();
+            )) {
+                if (resolved == null) {
+                    return List.of();
+                }
+                AnalysisSession session = resolved.session();
+                TreePath receiverPath = resolved.receiverPath();
+                boolean isTypeQualifier = resolved.isTypeQualifier();
+                TypeElement typeElement = resolved.typeElement();
 
-            String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
-            Range replaceRange = new Range(
-                    new Position(lineIdx, colonIdx + 2),
-                    new Position(lineIdx, colonIdx + 2 + prefix.length())
-            );
-            List<CompletionItem> items = new ArrayList<>();
-            Set<String> seen = new java.util.LinkedHashSet<>();
+                String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
+                Range replaceRange = new Range(
+                        new Position(lineIdx, colonIdx + 2),
+                        new Position(lineIdx, colonIdx + 2 + prefix.length())
+                );
+                List<CompletionItem> items = new ArrayList<>();
+                Set<String> seen = new java.util.LinkedHashSet<>();
 
-            if (isTypeQualifier && typeElement.getKind() == ElementKind.CLASS
-                    && !typeElement.getModifiers().contains(Modifier.ABSTRACT)
-                    && "new".startsWith(lowerPrefix)) {
-                CompletionItem newItem = new CompletionItem("new");
-                newItem.setKind(CompletionItemKind.Constructor);
-                newItem.setDetail(typeElement.getSimpleName().toString() + "::new");
-                newItem.setTextEdit(Either.forLeft(new TextEdit(replaceRange, "new")));
-                newItem.setSortText("0_new");
-                items.add(newItem);
-            }
+                if (isTypeQualifier && typeElement.getKind() == ElementKind.CLASS
+                        && !typeElement.getModifiers().contains(Modifier.ABSTRACT)
+                        && "new".startsWith(lowerPrefix)) {
+                    CompletionItem newItem = new CompletionItem("new");
+                    newItem.setKind(CompletionItemKind.Constructor);
+                    newItem.setDetail(typeElement.getSimpleName().toString() + "::new");
+                    newItem.setTextEdit(Either.forLeft(new TextEdit(replaceRange, "new")));
+                    newItem.setSortText("0_new");
+                    items.add(newItem);
+                }
 
-            boolean isThisQualifier = "this".equals(receiverPath.getLeaf().toString());
-            List<Element> candidates = new ArrayList<>();
-            if (isThisQualifier) {
-                candidates.addAll(typeElement.getEnclosedElements());
+                boolean isThisQualifier = "this".equals(receiverPath.getLeaf().toString());
+                List<Element> candidates = new ArrayList<>();
+                if (isThisQualifier) {
+                    candidates.addAll(typeElement.getEnclosedElements());
+                }
+                candidates.addAll(session.elements.getAllMembers(typeElement));
+                for (Element member : candidates) {
+                    if (member.getKind() != ElementKind.METHOD) {
+                        continue;
+                    }
+                    if (!isThisQualifier && member.getModifiers().contains(Modifier.PRIVATE)) {
+                        continue;
+                    }
+                    String mName = member.getSimpleName().toString();
+                    int score = CamelCaseMatcher.matchScore(mName, prefix);
+                    if (score < 0) {
+                        continue;
+                    }
+                    ExecutableElement exec = (ExecutableElement) member;
+                    String dedupKey = mName + "(" + exec.getParameters().size() + ")";
+                    if (!seen.add(dedupKey)) {
+                        continue;
+                    }
+                    CompletionItem item = new CompletionItem(mName);
+                    item.setKind(CompletionItemKind.Method);
+                    item.setDetail(exec.getReturnType() + " " + mName + "(" + exec.getParameters().size() + ")");
+                    item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, mName)));
+                    item.setFilterText(mName);
+                    int originTier = memberOriginTier(member, typeElement);
+                    int rankScore = combineMemberRankScore(score, originTier, prefix.isEmpty(), mName.length());
+                    item.setSortText(String.format("1_%06d_%s", rankScore, mName));
+                    items.add(item);
+                }
+                return items;
             }
-            candidates.addAll(session.elements.getAllMembers(typeElement));
-            for (Element member : candidates) {
-                if (member.getKind() != ElementKind.METHOD) {
-                    continue;
-                }
-                if (!isThisQualifier && member.getModifiers().contains(Modifier.PRIVATE)) {
-                    continue;
-                }
-                String mName = member.getSimpleName().toString();
-                int score = CamelCaseMatcher.matchScore(mName, prefix);
-                if (score < 0) {
-                    continue;
-                }
-                ExecutableElement exec = (ExecutableElement) member;
-                String dedupKey = mName + "(" + exec.getParameters().size() + ")";
-                if (!seen.add(dedupKey)) {
-                    continue;
-                }
-                CompletionItem item = new CompletionItem(mName);
-                item.setKind(CompletionItemKind.Method);
-                item.setDetail(exec.getReturnType() + " " + mName + "(" + exec.getParameters().size() + ")");
-                item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, mName)));
-                item.setFilterText(mName);
-                int originTier = memberOriginTier(member, typeElement);
-                int rankScore = combineMemberRankScore(score, originTier, prefix.isEmpty(), mName.length());
-                item.setSortText(String.format("1_%06d_%s", rankScore, mName));
-                items.add(item);
-            }
-            return items;
         } catch (Exception e) {
             System.err.println("[kb-java-server] completeMethodReferences failed: " + e.getMessage());
             return List.of();
@@ -6628,8 +6727,27 @@ public class JavaCompilerEngine {
             Types types,
             Map<String, VirtualJavaStub> kotlinStubs,
             boolean parseErrorsPresent,
-            boolean annotationProcessingFallback
+            boolean annotationProcessingFallback,
+            java.util.concurrent.locks.ReentrantLock accessLock
     ) implements AutoCloseable {
+        AnalysisSession(
+                StandardJavaFileManager fileManager,
+                DiagnosticCollector<JavaFileObject> diagnostics,
+                Iterable<? extends CompilationUnitTree> units,
+                Trees trees,
+                Elements elements,
+                Types types,
+                Map<String, VirtualJavaStub> kotlinStubs,
+                boolean parseErrorsPresent,
+                boolean annotationProcessingFallback
+        ) {
+            this(
+                    fileManager, diagnostics, units, trees, elements, types,
+                    kotlinStubs, parseErrorsPresent, annotationProcessingFallback,
+                    new java.util.concurrent.locks.ReentrantLock()
+            );
+        }
+
         AnalysisSession(
                 StandardJavaFileManager fileManager,
                 DiagnosticCollector<JavaFileObject> diagnostics,
@@ -6641,13 +6759,22 @@ public class JavaCompilerEngine {
             this(fileManager, diagnostics, units, trees, elements, types, Map.of(), false, false);
         }
 
+        AnalysisSession acquire() {
+            accessLock.lock();
+            return this;
+        }
+
         SourcePositions positions() {
             return trees.getSourcePositions();
         }
 
         @Override
         public void close() {
-            // FileManager is cached per workspace for millisecond response
+            // FileManager is cached per workspace for millisecond response; release per-session lock
+            // so concurrent LSP requests never race on javac's non-thread-safe ClassFinder/Attr/Scope.
+            if (accessLock.isHeldByCurrentThread()) {
+                accessLock.unlock();
+            }
         }
     }
 }

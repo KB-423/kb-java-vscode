@@ -32,12 +32,20 @@ val copyBackendTasks = vsixBackends.map { backend ->
     tasks.register<Sync>(backend.copyTaskName) {
         group = "distribution"
         description = "Copies ${backend.application} runtime JARs into the ${backend.extension} extension."
-        dependsOn(":${backend.module}:installDist")
-        from(layout.projectDirectory.dir(
-            "${backend.module}/build/install/${backend.application}/lib"
-        )) {
-            include("*.jar")
-            into("lib")
+        if (backend.module == "kb-jvm-server") {
+            dependsOn(":kb-jvm-server:shrinkRuntime")
+            from(layout.projectDirectory.dir("kb-jvm-server/build/shrunk-lib")) {
+                include("*.jar")
+                into("lib")
+            }
+        } else {
+            dependsOn(":${backend.module}:installDist")
+            from(layout.projectDirectory.dir(
+                "${backend.module}/build/install/${backend.application}/lib"
+            )) {
+                include("*.jar")
+                into("lib")
+            }
         }
         into(extensionsDir.resolve("${backend.extension}/server/${backend.application}"))
     }
@@ -68,7 +76,7 @@ subprojects {
 
     tasks.withType<JavaCompile>().configureEach {
         options.encoding = "UTF-8"
-        options.release.set(21)
+        options.release.set(17)
     }
 
     tasks.withType<Test>().configureEach {

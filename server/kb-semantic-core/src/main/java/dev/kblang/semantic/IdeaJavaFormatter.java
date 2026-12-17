@@ -3,8 +3,10 @@ package dev.kblang.semantic;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -747,25 +749,74 @@ final class IdeaJavaFormatter {
     private record DelimiterFrame(
             DelimiterKind kind,
             int openLineIndent,
+            int openExtraSpaces,
             int bodyIndent,
+            int alignExtraSpaces,
             boolean isSwitch,
             boolean inSwitchCaseBody,
-            int outerStatementBaseIndent
+            int outerStatementBaseIndent,
+            int openLineIdx,
+            boolean hasComma,
+            boolean inArgContinuation
     ) {
-        static DelimiterFrame brace(int openLineIndent, boolean isSwitch, int outerStatementBaseIndent) {
+        static DelimiterFrame brace(
+                int openLineIndent,
+                int openExtraSpaces,
+                boolean isSwitch,
+                int outerStatementBaseIndent,
+                int openLineIdx
+        ) {
             return new DelimiterFrame(
-                    DelimiterKind.BRACE, openLineIndent, openLineIndent + 1, isSwitch, false, outerStatementBaseIndent
+                    DelimiterKind.BRACE,
+                    openLineIndent,
+                    openExtraSpaces,
+                    openLineIndent + 1,
+                    -1,
+                    isSwitch,
+                    false,
+                    outerStatementBaseIndent,
+                    openLineIdx,
+                    false,
+                    false
             );
         }
 
-        static DelimiterFrame paren(int openLineIndent, int outerStatementBaseIndent) {
+        static DelimiterFrame paren(
+                int openLineIndent,
+                int openExtraSpaces,
+                int bodyIndent,
+                int alignExtraSpaces,
+                int outerStatementBaseIndent,
+                int openLineIdx,
+                boolean hasComma
+        ) {
             return new DelimiterFrame(
-                    DelimiterKind.PAREN, openLineIndent, openLineIndent + 2, false, false, outerStatementBaseIndent
+                    DelimiterKind.PAREN,
+                    openLineIndent,
+                    openExtraSpaces,
+                    bodyIndent,
+                    alignExtraSpaces,
+                    false,
+                    false,
+                    outerStatementBaseIndent,
+                    openLineIdx,
+                    hasComma,
+                    false
             );
         }
 
         DelimiterFrame withInSwitchCaseBody(boolean active) {
-            return new DelimiterFrame(kind, openLineIndent, bodyIndent, isSwitch, active, outerStatementBaseIndent);
+            return new DelimiterFrame(
+                    kind, openLineIndent, openExtraSpaces, bodyIndent, alignExtraSpaces,
+                    isSwitch, active, outerStatementBaseIndent, openLineIdx, hasComma, inArgContinuation
+            );
+        }
+
+        DelimiterFrame withInArgContinuation(boolean active) {
+            return new DelimiterFrame(
+                    kind, openLineIndent, openExtraSpaces, bodyIndent, alignExtraSpaces,
+                    isSwitch, inSwitchCaseBody, outerStatementBaseIndent, openLineIdx, hasComma, active
+            );
         }
     }
 
@@ -827,8 +878,10 @@ final class IdeaJavaFormatter {
             DelimiterFrame topDelim = delimStack.peek();
             DelimiterFrame topBrace = findTopOfKind(delimStack, DelimiterKind.BRACE);
             int baseIndent = currentBodyIndent(topBrace);
+            int baseExtraSpaces = topBrace != null ? topBrace.openExtraSpaces() : 0;
             boolean directlyInsideParen = topDelim != null && topDelim.kind() == DelimiterKind.PAREN;
             int lineIndent;
+            int lineExtraSpaces = 0;
 
             boolean startsWithCloseBrace = firstTok.isCode() && "}".equals(firstTok.text());
             boolean startsWithCloseParenOrBracket = firstTok.isCode()
@@ -837,31 +890,50 @@ final class IdeaJavaFormatter {
 
             if (startsWithCloseBrace) {
                 lineIndent = topBrace != null ? topBrace.openLineIndent() : 0;
+                lineExtraSpaces = baseExtraSpaces;
                 inContinuation = false;
                 pendingSingleStmtIndent = false;
             } else if (startsWithSwitchCase && topBrace != null && topBrace.isSwitch() && !directlyInsideParen) {
                 replaceTopBrace(delimStack, topBrace.withInSwitchCaseBody(false));
                 lineIndent = topBrace.bodyIndent();
+                lineExtraSpaces = baseExtraSpaces;
                 inContinuation = false;
                 pendingSingleStmtIndent = false;
             } else if (startsWithCloseParenOrBracket && directlyInsideParen) {
                 lineIndent = topDelim.openLineIndent();
+                lineExtraSpaces = topDelim.openExtraSpaces();
                 pendingSingleStmtIndent = false;
             } else if (directlyInsideParen) {
                 // Directly inside multi-line (...) or [...]
-                lineIndent = topDelim.openLineIndent() + 2;
+                if (topDelim.alignExtraSpaces() >= 0) {
+                    lineIndent = topDelim.openLineIndent();
+                    lineExtraSpaces = topDelim.alignExtraSpaces();
+                } else {
+                    lineIndent = topDelim.bodyIndent();
+                    lineExtraSpaces = topDelim.openExtraSpaces();
+                }
+                if (topDelim.inArgContinuation()) {
+                    lineIndent += 2;
+                }
             } else if (pendingSingleStmtIndent) {
                 lineIndent = baseIndent + 1;
+                lineExtraSpaces = baseExtraSpaces;
             } else if (inContinuation) {
                 // Continuation of previous unfinished statement (+2 indent = 8 spaces)
                 if (firstTok.type() == TokenType.WORD && CONTROL_CONTINUATION_KEYWORDS.contains(firstTok.text())) {
                     lineIndent = baseIndent;
+                    lineExtraSpaces = baseExtraSpaces;
                     inContinuation = false;
+                } else if (firstTok.isCode() && "{".equals(firstTok.text())) {
+                    lineIndent = prevStatementBaseIndent;
+                    lineExtraSpaces = baseExtraSpaces;
                 } else {
                     lineIndent = prevStatementBaseIndent + 2;
+                    lineExtraSpaces = baseExtraSpaces;
                 }
             } else {
                 lineIndent = baseIndent;
+                lineExtraSpaces = baseExtraSpaces;
             }
 
             // Track base indent of a fresh statement
@@ -870,33 +942,85 @@ final class IdeaJavaFormatter {
             }
 
             // Render tokens on this line
-            String indentStr = indentUnit.repeat(Math.max(0, lineIndent));
+            String indentStr = indentUnit.repeat(Math.max(0, lineIndent))
+                    + (lineExtraSpaces > 0 ? " ".repeat(lineExtraSpaces) : "");
+            Map<Integer, Integer> lparenColAfterIndent = new HashMap<>();
             String formattedLine = formatSingleLine(
-                    line, tokens, genericAngleIndices, initializerBraces, indentStr, formatJavadoc, trimTrailingWhitespace
+                    line, tokens, genericAngleIndices, initializerBraces, indentStr,
+                    formatJavadoc, trimTrailingWhitespace, lparenColAfterIndent
             );
             out.append(formattedLine).append('\n');
 
             // Update structural stack from code tokens on this line
             Token lastCode = null;
-            for (int idx : line.tokenIndices) {
+            DelimiterFrame lastClosedEarlierParen = null;
+            boolean sawNewBeforeBrace = false;
+            for (int pos = 0; pos < line.tokenIndices.size(); pos++) {
+                int idx = line.tokenIndices.get(pos);
                 Token tk = tokens.get(idx);
                 if (!tk.isCode()) continue;
+                Token prevCodeOnLine = lastCode;
                 lastCode = tk;
                 String s = tk.text();
+                if (tk.type() == TokenType.WORD && "new".equals(s)) {
+                    sawNewBeforeBrace = true;
+                }
                 if ("{".equals(s)) {
                     boolean isSw = switchBraces.contains(idx);
-                    delimStack.push(DelimiterFrame.brace(lineIndent, isSw, prevStatementBaseIndent));
+                    int braceOpenIndent = lineIndent;
+                    int braceOpenExtraSpaces = lineExtraSpaces;
+                    boolean insideOpenParen = !delimStack.isEmpty() && delimStack.peek().kind() == DelimiterKind.PAREN;
+                    boolean isLambdaBrace = prevCodeOnLine != null && "->".equals(prevCodeOnLine.text());
+                    boolean isInitBrace = initializerBraces.contains(idx);
+                    if (lastClosedEarlierParen != null) {
+                        // '{' opens the block for a multi-line (...) header closed on this line
+                        braceOpenIndent = lastClosedEarlierParen.openLineIndent();
+                        braceOpenExtraSpaces = lastClosedEarlierParen.openExtraSpaces();
+                        lastClosedEarlierParen = null;
+                    } else if (inContinuation && !insideOpenParen && !isLambdaBrace && !isInitBrace && !sawNewBeforeBrace) {
+                        // '{' opens the block for a multi-line extends/implements/throws/permits header
+                        braceOpenIndent = prevStatementBaseIndent;
+                        braceOpenExtraSpaces = baseExtraSpaces;
+                    }
+                    delimStack.push(DelimiterFrame.brace(
+                            braceOpenIndent, braceOpenExtraSpaces, isSw, prevStatementBaseIndent, lineIdx
+                    ));
+                    sawNewBeforeBrace = false;
                 } else if ("}".equals(s)) {
                     DelimiterFrame popped = popTopOfKind(delimStack, DelimiterKind.BRACE);
                     if (popped != null) {
                         prevStatementBaseIndent = popped.outerStatementBaseIndent();
                     }
+                    lastClosedEarlierParen = null;
                 } else if ("(".equals(s) || "[".equals(s)) {
-                    delimStack.push(DelimiterFrame.paren(lineIndent, prevStatementBaseIndent));
+                    int alignExtra = -1;
+                    int parenBodyIndent = lineIndent + 2;
+                    boolean hasComma = false;
+                    if ("(".equals(s)) {
+                        hasComma = parenHasTopLevelComma(tokens, idx);
+                        if (hasCodeTokenAfterOnLine(tokens, line.tokenIndices, pos)
+                                && shouldAlignMultilineParen(tokens, idx, genericAngleIndices)) {
+                            Integer col = lparenColAfterIndent.get(idx);
+                            if (col != null) {
+                                alignExtra = lineExtraSpaces + col;
+                            }
+                        } else if (!inContinuation && !directlyInsideParen
+                                && isMultilineChainedCallParen(tokens, idx)) {
+                            parenBodyIndent = lineIndent + 4;
+                        }
+                    }
+                    delimStack.push(DelimiterFrame.paren(
+                            lineIndent, lineExtraSpaces, parenBodyIndent, alignExtra,
+                            prevStatementBaseIndent, lineIdx, hasComma
+                    ));
+                    lastClosedEarlierParen = null;
                 } else if (")".equals(s) || "]".equals(s)) {
                     DelimiterFrame popped = popTopOfKind(delimStack, DelimiterKind.PAREN);
                     if (popped != null) {
                         prevStatementBaseIndent = popped.outerStatementBaseIndent();
+                        if (popped.openLineIdx() != lineIdx) {
+                            lastClosedEarlierParen = popped;
+                        }
                     }
                 }
             }
@@ -908,6 +1032,22 @@ final class IdeaJavaFormatter {
             if (startsWithSwitchCase && afterTopBrace != null && afterTopBrace.isSwitch()
                     && !afterInsideParen && lastCode != null && ":".equals(lastCode.text())) {
                 replaceTopBrace(delimStack, afterTopBrace.withInSwitchCaseBody(true));
+            }
+
+            // Track multi-line expression continuation inside a comma-separated (...) argument list
+            if (afterInsideParen && lastCode != null) {
+                DelimiterFrame topParen = delimStack.peek();
+                if (topParen.hasComma() && topParen.openLineIdx() < lineIdx) {
+                    String lastText = lastCode.text();
+                    boolean endsArgBoundary = ",".equals(lastText) || "(".equals(lastText) || "[".equals(lastText)
+                            || "{".equals(lastText) || "}".equals(lastText) || ";".equals(lastText)
+                            || "->".equals(lastText) || isStandaloneAnnotationLine(tokens, line.tokenIndices);
+                    boolean nextArgCont = !endsArgBoundary;
+                    if (topParen.inArgContinuation() != nextArgCont) {
+                        delimStack.pop();
+                        delimStack.push(topParen.withInArgContinuation(nextArgCont));
+                    }
+                }
             }
 
             // Update continuation & single-statement indent flags for the NEXT line
@@ -1061,6 +1201,183 @@ final class IdeaJavaFormatter {
         return false;
     }
 
+    private static boolean hasCodeTokenAfterOnLine(List<Token> tokens, List<Integer> lineIndices, int pos) {
+        return nextCodeInLine(tokens, lineIndices, pos) >= 0;
+    }
+
+    /**
+     * Returns {@code true} if {@code (...)} starting at {@code lparenIdx} contains at least one
+     * comma at its own delimiter depth (i.e. a multi-argument or parameter list).
+     */
+    private static boolean parenHasTopLevelComma(List<Token> tokens, int lparenIdx) {
+        int parenDepth = 1;
+        int braceDepth = 0;
+        int bracketDepth = 0;
+        for (int i = lparenIdx + 1; i < tokens.size(); i++) {
+            Token t = tokens.get(i);
+            if (!t.isCode()) continue;
+            String s = t.text();
+            switch (s) {
+                case "(" -> parenDepth++;
+                case ")" -> {
+                    parenDepth--;
+                    if (parenDepth == 0) return false;
+                }
+                case "{" -> braceDepth++;
+                case "}" -> braceDepth = Math.max(0, braceDepth - 1);
+                case "[" -> bracketDepth++;
+                case "]" -> bracketDepth = Math.max(0, bracketDepth - 1);
+                case "," -> {
+                    if (parenDepth == 1 && braceDepth == 0 && bracketDepth == 0) {
+                        return true;
+                    }
+                }
+                default -> {
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@code (...)} is a method/constructor call whose closing {@code )}
+     * is followed on a subsequent line by a chained {@code .method()} call (e.g.
+     * {@code Stream.of(\n ...)\n .flatMap(...)}). In IntelliJ IDEA's default style, the argument
+     * list of the chain head receives both the chain continuation indent and the argument list
+     * continuation indent (+16 spaces total).
+     */
+    private static boolean isMultilineChainedCallParen(List<Token> tokens, int lparenIdx) {
+        int prevIdx = prevCodeToken(tokens, lparenIdx);
+        if (prevIdx < 0) {
+            return false;
+        }
+        Token prev = tokens.get(prevIdx);
+        if (prev.type() != TokenType.WORD || KEYWORDS_SPACE_BEFORE_LPAREN.contains(prev.text())) {
+            return false;
+        }
+        int rparenIdx = findMatchingParen(tokens, lparenIdx);
+        if (rparenIdx < 0) {
+            return false;
+        }
+        boolean sawNewline = false;
+        for (int i = rparenIdx + 1; i < tokens.size(); i++) {
+            Token t = tokens.get(i);
+            if (t.type() == TokenType.NEWLINE) {
+                sawNewline = true;
+                continue;
+            }
+            if (t.isTrivia() || t.isComment()) {
+                continue;
+            }
+            return sawNewline && ".".equals(t.text());
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when a multiline {@code (...)} should align wrapped lines to the
+     * column immediately after {@code (}, matching IntelliJ IDEA defaults
+     * ({@code ALIGN_MULTILINE_PARAMETERS = true} for record/method/constructor declarations,
+     * {@code ALIGN_MULTILINE_FOR = true} for {@code for} headers).
+     */
+    private static boolean shouldAlignMultilineParen(
+            List<Token> tokens,
+            int lparenIdx,
+            Set<Integer> genericAngleIndices
+    ) {
+        int nameIdx = prevCodeToken(tokens, lparenIdx);
+        if (nameIdx < 0) {
+            return false;
+        }
+        Token nameTok = tokens.get(nameIdx);
+        if (nameTok.type() == TokenType.WORD && "for".equals(nameTok.text())) {
+            return true;
+        }
+        // Generic record declaration: record Foo<T>(...)
+        if (">".equals(nameTok.text()) && genericAngleIndices.contains(nameIdx)) {
+            int ltIdx = findMatchingGenericOpen(tokens, nameIdx, genericAngleIndices);
+            if (ltIdx < 0) {
+                return false;
+            }
+            int recNameIdx = prevCodeToken(tokens, ltIdx);
+            if (recNameIdx < 0 || tokens.get(recNameIdx).type() != TokenType.WORD) {
+                return false;
+            }
+            int recKwIdx = prevCodeToken(tokens, recNameIdx);
+            return recKwIdx >= 0 && "record".equals(tokens.get(recKwIdx).text());
+        }
+        if (nameTok.type() != TokenType.WORD) {
+            return false;
+        }
+        String name = nameTok.text();
+        if (KEYWORDS_SPACE_BEFORE_LPAREN.contains(name)
+                || "new".equals(name) || "super".equals(name) || "this".equals(name)) {
+            return false;
+        }
+
+        int beforeNameIdx = prevCodeToken(tokens, nameIdx);
+        if (beforeNameIdx < 0) {
+            return false;
+        }
+        Token beforeName = tokens.get(beforeNameIdx);
+        String beforeText = beforeName.text();
+        if ("record".equals(beforeText)) {
+            return true;
+        }
+        if (".".equals(beforeText) || "::".equals(beforeText)
+                || "@".equals(beforeText) || "new".equals(beforeText)) {
+            return false;
+        }
+
+        int rparenIdx = findMatchingParen(tokens, lparenIdx);
+        if (rparenIdx < 0) {
+            return false;
+        }
+        int afterRparenIdx = nextCodeToken(tokens, rparenIdx);
+        if (afterRparenIdx < 0) {
+            return false;
+        }
+        String afterText = tokens.get(afterRparenIdx).text();
+
+        boolean hasTypeOrModifierBefore =
+                (beforeName.type() == TokenType.WORD && !UNARY_PRECEDING_KEYWORDS.contains(beforeText))
+                        || (">".equals(beforeText) && genericAngleIndices.contains(beforeNameIdx))
+                        || "]".equals(beforeText);
+
+        if ("{".equals(afterText) || "throws".equals(afterText) || "implements".equals(afterText)) {
+            return hasTypeOrModifierBefore
+                    || ";".equals(beforeText) || "{".equals(beforeText)
+                    || "}".equals(beforeText) || ")".equals(beforeText);
+        }
+        if (";".equals(afterText)) {
+            return hasTypeOrModifierBefore;
+        }
+        return false;
+    }
+
+    private static int findMatchingGenericOpen(
+            List<Token> tokens,
+            int gtIdx,
+            Set<Integer> genericAngleIndices
+    ) {
+        int depth = 1;
+        for (int i = gtIdx - 1; i >= 0; i--) {
+            if (!genericAngleIndices.contains(i)) {
+                continue;
+            }
+            String txt = tokens.get(i).text();
+            if (">".equals(txt)) {
+                depth++;
+            } else if ("<".equals(txt)) {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
     private static String formatSingleLine(
             LogicalLine line,
             List<Token> tokens,
@@ -1068,7 +1385,8 @@ final class IdeaJavaFormatter {
             Set<Integer> initializerBraces,
             String indentStr,
             boolean formatJavadoc,
-            boolean trimTrailingWhitespace
+            boolean trimTrailingWhitespace,
+            Map<Integer, Integer> lparenColAfterIndent
     ) {
         StringBuilder sb = new StringBuilder();
         sb.append(indentStr);
@@ -1095,6 +1413,9 @@ final class IdeaJavaFormatter {
                 sb.append(trimTrailingWhitespace ? curr.text().stripTrailing() : curr.text());
             } else {
                 sb.append(curr.text());
+                if (lparenColAfterIndent != null && curr.isCode() && "(".equals(curr.text())) {
+                    lparenColAfterIndent.put(tokIdx, sb.length() - indentStr.length());
+                }
             }
         }
 

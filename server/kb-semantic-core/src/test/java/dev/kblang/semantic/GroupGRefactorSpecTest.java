@@ -184,7 +184,7 @@ class GroupGRefactorSpecTest {
         ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
         assertNotNull(fullEdits);
         assertFalse(fullEdits.isEmpty(), "Expected formatting edits");
-        assertTrue(fullEdits.get(0).getNewText().contains("int add(int a, int b)"));
+        assertTrue(JavaCodeFormatter.applyEdits(raw, fullEdits).contains("int add(int a, int b)"));
 
         DocumentRangeFormattingParams rangeParams = new DocumentRangeFormattingParams();
         rangeParams.setTextDocument(new TextDocumentIdentifier(uri));

@@ -63,8 +63,7 @@ public final class JavaIdeaFeatures {
 
     public static List<DocumentHighlight> documentHighlight(JavaCompilerEngine engine, URI fileUri, Position pos) {
         URI normalized = JavaCompilerEngine.normalizeUriPublic(fileUri);
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             CompilationUnitTree unit = JavaCompilerEngine.findUnitPublic(session.units(), normalized);
             if (unit == null) return List.of();
@@ -170,8 +169,7 @@ public final class JavaIdeaFeatures {
     ) {
         if (positionsList == null || positionsList.isEmpty()) return List.of();
         URI normalized = JavaCompilerEngine.normalizeUriPublic(fileUri);
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             CompilationUnitTree unit = JavaCompilerEngine.findUnitPublic(session.units(), normalized);
             if (unit == null) return List.of();
@@ -272,8 +270,7 @@ public final class JavaIdeaFeatures {
 
     public static List<Location> typeDefinition(JavaCompilerEngine engine, URI fileUri, Position pos) {
         URI normalized = JavaCompilerEngine.normalizeUriPublic(fileUri);
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             CompilationUnitTree unit = JavaCompilerEngine.findUnitPublic(session.units(), normalized);
             if (unit == null) return List.of();
@@ -309,8 +306,7 @@ public final class JavaIdeaFeatures {
             Position pos
     ) {
         URI normalized = JavaCompilerEngine.normalizeUriPublic(fileUri);
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             Element el = JavaCompilerEngine.findElementAtPublic(session, normalized, pos);
             if (!(el instanceof ExecutableElement exec)) return List.of();
@@ -328,12 +324,11 @@ public final class JavaIdeaFeatures {
     ) {
         if (item == null || item.getUri() == null) return List.of();
         URI normalized = JavaCompilerEngine.normalizeUriPublic(URI.create(item.getUri()));
-        try {
-            String searchToken = item.getName();
-            if (searchToken != null && searchToken.contains("(")) {
-                searchToken = searchToken.substring(0, searchToken.indexOf('('));
-            }
-            JavaCompilerEngine.AnalysisSession session = engine.openMultiFileSession(normalized, searchToken);
+        String searchToken = item.getName();
+        if (searchToken != null && searchToken.contains("(")) {
+            searchToken = searchToken.substring(0, searchToken.indexOf('('));
+        }
+        try (JavaCompilerEngine.AnalysisSession session = engine.openMultiFileSession(normalized, searchToken)) {
             if (session == null) return List.of();
             Element target = JavaCompilerEngine.findElementAtPublic(session, normalized, item.getSelectionRange().getStart());
             if (!(target instanceof ExecutableElement targetExec)) return List.of();
@@ -379,8 +374,7 @@ public final class JavaIdeaFeatures {
     ) {
         if (item == null || item.getUri() == null) return List.of();
         URI normalized = JavaCompilerEngine.normalizeUriPublic(URI.create(item.getUri()));
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             Element target = JavaCompilerEngine.findElementAtPublic(session, normalized, item.getSelectionRange().getStart());
             if (!(target instanceof ExecutableElement exec)) return List.of();
@@ -424,8 +418,7 @@ public final class JavaIdeaFeatures {
             Position pos
     ) {
         URI normalized = JavaCompilerEngine.normalizeUriPublic(fileUri);
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             Element el = JavaCompilerEngine.findElementAtPublic(session, normalized, pos);
             if (!(el instanceof TypeElement te)) return List.of();
@@ -440,8 +433,7 @@ public final class JavaIdeaFeatures {
     public static List<TypeHierarchyItem> supertypes(JavaCompilerEngine engine, TypeHierarchyItem item) {
         if (item == null || item.getUri() == null) return List.of();
         URI normalized = JavaCompilerEngine.normalizeUriPublic(URI.create(item.getUri()));
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             Element el = JavaCompilerEngine.findElementAtPublic(session, normalized, item.getSelectionRange().getStart());
             if (!(el instanceof TypeElement te)) return List.of();
@@ -466,9 +458,7 @@ public final class JavaIdeaFeatures {
     public static List<TypeHierarchyItem> subtypes(JavaCompilerEngine engine, TypeHierarchyItem item) {
         if (item == null || item.getUri() == null) return List.of();
         URI normalized = JavaCompilerEngine.normalizeUriPublic(URI.create(item.getUri()));
-        try {
-            String searchToken = item.getName();
-            JavaCompilerEngine.AnalysisSession session = engine.openMultiFileSession(normalized, searchToken);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openMultiFileSession(normalized, item.getName())) {
             if (session == null) return List.of();
             Element el = JavaCompilerEngine.findElementAtPublic(session, normalized, item.getSelectionRange().getStart());
             if (!(el instanceof TypeElement targetType)) return List.of();
@@ -498,8 +488,7 @@ public final class JavaIdeaFeatures {
 
     public static List<CodeLens> codeLens(JavaCompilerEngine engine, URI fileUri) {
         URI normalized = JavaCompilerEngine.normalizeUriPublic(fileUri);
-        try {
-            JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized);
+        try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) return List.of();
             CompilationUnitTree unit = JavaCompilerEngine.findUnitPublic(session.units(), normalized);
             if (unit == null) return List.of();

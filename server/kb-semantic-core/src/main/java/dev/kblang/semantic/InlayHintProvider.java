@@ -106,7 +106,7 @@ public final class InlayHintProvider {
             }.scan(unit, null);
 
             return hints;
-        } catch (Exception e) {
+        } catch (Exception | AssertionError e) {
             System.err.println("[kb-java-server] inlayHint failed: " + e.getMessage());
             return List.of();
         }

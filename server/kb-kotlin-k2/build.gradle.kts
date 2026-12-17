@@ -9,7 +9,7 @@ val analysisApiVersion = "2.5.0"
 
 kotlin {
     compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_21)
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

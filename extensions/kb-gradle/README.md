@@ -21,7 +21,7 @@ IntelliJ IDEA–style **Gradle** project analyzer, Groovy DSL IntelliSense, and 
 ## Requirements
 
 - Requires **KB Java & Kotlin Language Support** (`kb423.kb-java`, installed automatically as a dependency).
-- **Backend runtime**: JDK 21+ (configurable via `kb.backend.javaHome`).
+- **Backend runtime**: JDK 17+ (configurable via `kb.backend.javaHome`).
 - **Gradle JDK**: Configure `kb.gradle.javaHome` independently for your project's Gradle version.
 
 ## Key Settings

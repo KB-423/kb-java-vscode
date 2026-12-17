@@ -653,8 +653,9 @@ class StdioLspClient {
 }
 
 async function verifyRealStdioJvmServerE2E() {
-  const jvmLibDir = path.join(serverRoot, 'kb-jvm-server', 'build', 'install', 'kb-jvm-server', 'lib');
-  assert(fs.existsSync(jvmLibDir), `Missing kb-jvm-server installDist: ${jvmLibDir}`);
+  const jvmLibDir = process.env.KB_JVM_SERVER_LIB_DIR
+    || path.join(serverRoot, 'kb-jvm-server', 'build', 'install', 'kb-jvm-server', 'lib');
+  assert(fs.existsSync(jvmLibDir), `Missing kb-jvm-server lib dir: ${jvmLibDir}`);
 
   const opens = [
     '--add-opens=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED',

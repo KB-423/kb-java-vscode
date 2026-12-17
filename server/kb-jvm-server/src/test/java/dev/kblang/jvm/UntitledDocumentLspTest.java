@@ -99,7 +99,7 @@ class UntitledDocumentLspTest {
                 new DocumentFormattingParams(new TextDocumentIdentifier(untitledUri), new FormattingOptions(4, true))
         ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
         assertFalse(fmtEdits.isEmpty(), "Expected formatting edits for untitled Java buffer");
-        String formatted = fmtEdits.get(0).getNewText();
+        String formatted = dev.kblang.semantic.JavaCodeFormatter.applyEdits(javaSrc, fmtEdits);
         assertTrue(formatted.contains("public class Scratch {"), "Expected IDEA formatted class:\n" + formatted);
         assertTrue(formatted.contains("String s = \"hello\";"), "Expected spaced assignment:\n" + formatted);
 
@@ -170,7 +170,8 @@ class UntitledDocumentLspTest {
                 new DocumentFormattingParams(new TextDocumentIdentifier(untitledUri), new FormattingOptions(4, true))
         ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
         assertFalse(fmtEdits.isEmpty(), "Expected formatting edits for untitled Kotlin buffer");
-        assertTrue(fmtEdits.get(0).getNewText().contains("    return \"hi $name\""));
+        String formattedKt = dev.kblang.semantic.JavaCodeFormatter.applyEdits(ktSrc, fmtEdits);
+        assertTrue(formattedKt.contains("    return \"hi $name\""));
 
         List<Either<SymbolInformation, DocumentSymbol>> symbols = server.getTextDocumentService().documentSymbol(
                 new DocumentSymbolParams(new TextDocumentIdentifier(untitledUri))

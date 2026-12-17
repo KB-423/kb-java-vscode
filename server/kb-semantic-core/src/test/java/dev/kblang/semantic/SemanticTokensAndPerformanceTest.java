@@ -1068,20 +1068,20 @@ class SemanticTokensAndPerformanceTest {
         var palantirEdits = JavaCodeFormatter.format(messy, lspOpts,
                 new JavaCodeFormatter.FormatSettings("palantir", true, false, 0, false, true, true));
         assertFalse(palantirEdits.isEmpty());
-        String palantirOut = palantirEdits.get(0).getNewText();
+        String palantirOut = JavaCodeFormatter.applyEdits(messy, palantirEdits);
         assertTrue(palantirOut.contains("    void f(int a, int b) {"), "Expected 4-space Palantir format:\n" + palantirOut);
         assertTrue(palantirOut.contains("int c = a + b;"));
 
         // 2. Google preset (2 spaces)
         var googleEdits = JavaCodeFormatter.format(messy, lspOpts,
                 new JavaCodeFormatter.FormatSettings("google", true, false, 0, false, true, true));
-        String googleOut = googleEdits.get(0).getNewText();
+        String googleOut = JavaCodeFormatter.applyEdits(messy, googleEdits);
         assertTrue(googleOut.contains("  void f(int a, int b) {"), "Expected 2-space Google format:\n" + googleOut);
 
         // 3. Custom variables: fixImports removes unused Map import + useTabs indents with \t
         var customEdits = JavaCodeFormatter.format(messy, lspOpts,
                 new JavaCodeFormatter.FormatSettings("palantir", true, true, 0, true, true, true));
-        String customOut = customEdits.get(0).getNewText();
+        String customOut = JavaCodeFormatter.applyEdits(messy, customEdits);
         assertFalse(customOut.contains("java.util.Map"), "Expected unused import removed:\n" + customOut);
         assertTrue(customOut.contains("\tvoid f(int a, int b) {"), "Expected tab indentation:\n" + customOut);
 
@@ -1100,9 +1100,10 @@ class SemanticTokensAndPerformanceTest {
                     List<String> list = emptyList();
                 }
                 """;
-        String defaultFormatted = JavaCodeFormatter.format(
-                unsortedImports, lspOpts, JavaCodeFormatter.FormatSettings.defaults()
-        ).get(0).getNewText();
+        String defaultFormatted = JavaCodeFormatter.applyEdits(
+                unsortedImports,
+                JavaCodeFormatter.format(unsortedImports, lspOpts, JavaCodeFormatter.FormatSettings.defaults())
+        );
         assertFalse(defaultFormatted.contains("java.util.Map"), "Expected unused import removed by default:\n" + defaultFormatted);
         String expectedImportBlock = String.join("\n",
                 "import com.example.Foo;",
@@ -1114,10 +1115,13 @@ class SemanticTokensAndPerformanceTest {
         assertTrue(defaultFormatted.contains(expectedImportBlock),
                 "Expected IDEA grouped import layout during formatting:\n" + defaultFormatted);
 
-        String disabledFormatted = JavaCodeFormatter.format(
-                unsortedImports, lspOpts,
-                new JavaCodeFormatter.FormatSettings("palantir", true, false, 0, false, true, true)
-        ).get(0).getNewText();
+        String disabledFormatted = JavaCodeFormatter.applyEdits(
+                unsortedImports,
+                JavaCodeFormatter.format(
+                        unsortedImports, lspOpts,
+                        new JavaCodeFormatter.FormatSettings("palantir", true, false, 0, false, true, true)
+                )
+        );
         assertTrue(disabledFormatted.contains("import java.util.Map;"),
                 "Expected imports untouched when fixImports=false:\n" + disabledFormatted);
         assertTrue(disabledFormatted.indexOf("import static java.util.Collections.emptyList;")

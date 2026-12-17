@@ -20,7 +20,7 @@ IntelliJ IDEA–style **Maven** project analyzer, `pom.xml` IntelliSense, depend
 ## Requirements
 
 - Requires **KB Java & Kotlin Language Support** (`kb423.kb-java`, installed automatically as a dependency).
-- **Backend runtime**: JDK 21+ (configurable via `kb.backend.javaHome`).
+- **Backend runtime**: JDK 17+ (configurable via `kb.backend.javaHome`).
 - **Maven JDK**: Configure `kb.maven.javaHome` independently for Maven import and goal execution.
 
 ## Key Settings

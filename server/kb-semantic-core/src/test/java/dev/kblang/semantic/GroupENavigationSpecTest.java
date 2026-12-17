@@ -142,6 +142,119 @@ class GroupENavigationSpecTest {
     }
 
     @Test
+    @DisplayName("E8: Definition and hover inside annotation single-element and named arguments (e.g. @Order(Ordered.HIGHEST_PRECEDENCE))")
+    void e8_definitionInsideAnnotationArguments(@TempDir Path tempDir) throws Exception {
+        Path libJar = buildMultiClassJar(
+                tempDir.resolve("jars/order-lib"),
+                "order-lib-1.0.jar",
+                List.of(
+                        new SourceEntry("org/example/Order.java", """
+                                package org.example;
+                                import java.lang.annotation.Retention;
+                                import java.lang.annotation.RetentionPolicy;
+                                @Retention(RetentionPolicy.RUNTIME)
+                                public @interface Order {
+                                    int value() default Ordered.LOWEST_PRECEDENCE;
+                                }
+                                """),
+                        new SourceEntry("org/example/Ordered.java", """
+                                package org.example;
+                                public interface Ordered {
+                                    int HIGHEST_PRECEDENCE = Integer.MIN_VALUE;
+                                    int LOWEST_PRECEDENCE = Integer.MAX_VALUE;
+                                }
+                                """)
+                ),
+                true
+        );
+
+        Path modRoot = tempDir.resolve("mod-ann");
+        Path pkg = modRoot.resolve("src/main/java/demo");
+        Files.createDirectories(pkg);
+
+        Path localConst = pkg.resolve("LocalConst.java");
+        Files.writeString(localConst, """
+                package demo;
+                public interface LocalConst {
+                    int PRIORITY = 10;
+                }
+                """);
+
+        Path demoFile = pkg.resolve("DemoFilter.java");
+        String demoSrc = """
+                package demo;
+
+                import org.example.Order;
+                import org.example.Ordered;
+                import static org.example.Ordered.LOWEST_PRECEDENCE;
+
+                @Order(Ordered.HIGHEST_PRECEDENCE)
+                public class DemoFilter {
+
+                    @Order(value = LocalConst.PRIORITY)
+                    public void named() {
+                    }
+
+                    @Order(LOWEST_PRECEDENCE)
+                    public void staticImported() {
+                    }
+                }
+                """;
+        Files.writeString(demoFile, demoSrc);
+
+        ModuleInfo mod = mavenModule("mod-ann", modRoot);
+        mod.setClasspath(List.of(libJar.toString()));
+        WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "maven");
+        ctx.setTargetJavaVersion("21");
+        ctx.setModules(List.of(mod));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        server.updateWorkspace(ctx);
+        this.activeServer = server;
+        Fixture f = new Fixture(server, localConst, demoFile);
+
+        String demoUri = demoFile.toUri().toString();
+        openDoc(f, demoUri, demoSrc);
+
+        // 1. @Order(Ordered.HIGHEST_PRECEDENCE): jump to HIGHEST_PRECEDENCE constant in Ordered
+        List<Location> constDef = def(f, demoUri, findPos(demoSrc, "@Order(Ordered.HIGHEST_PRECEDENCE)", "HIGHEST_PRECEDENCE"));
+        assertFalse(constDef.isEmpty(), "Expected definition for Ordered.HIGHEST_PRECEDENCE inside @Order(...)");
+        assertTrue(constDef.get(0).getUri().contains("Ordered"), "Expected Ordered.java, got: " + constDef);
+        assertEquals(2, constDef.get(0).getRange().getStart().getLine(),
+                "Expected line of HIGHEST_PRECEDENCE field in Ordered.java, got: " + constDef);
+
+        // 2. @Order(Ordered.HIGHEST_PRECEDENCE): jump to Ordered type itself
+        List<Location> typeDef = def(f, demoUri, findPos(demoSrc, "@Order(Ordered.HIGHEST_PRECEDENCE)", "Ordered"));
+        assertFalse(typeDef.isEmpty(), "Expected definition for Ordered inside @Order(...)");
+        assertTrue(typeDef.get(0).getUri().contains("Ordered"), "Expected Ordered.java, got: " + typeDef);
+        assertEquals(1, typeDef.get(0).getRange().getStart().getLine(),
+                "Expected line of Ordered interface declaration, got: " + typeDef);
+
+        // 3. @Order(value = LocalConst.PRIORITY): jump to local workspace constant
+        List<Location> localDef = def(f, demoUri, findPos(demoSrc, "@Order(value = LocalConst.PRIORITY)", "PRIORITY"));
+        assertFalse(localDef.isEmpty(), "Expected definition for LocalConst.PRIORITY inside @Order(value = ...)");
+        assertTrue(localDef.get(0).getUri().endsWith("LocalConst.java"), "Expected LocalConst.java, got: " + localDef);
+        assertEquals(2, localDef.get(0).getRange().getStart().getLine(),
+                "Expected line of PRIORITY constant, got: " + localDef);
+
+        // 4. @Order(LOWEST_PRECEDENCE): static-imported constant in single-element annotation
+        List<Location> staticConstDef = def(f, demoUri, findPos(demoSrc, "@Order(LOWEST_PRECEDENCE)", "LOWEST_PRECEDENCE"));
+        assertFalse(staticConstDef.isEmpty(), "Expected definition for static-imported LOWEST_PRECEDENCE inside @Order(...)");
+        assertTrue(staticConstDef.get(0).getUri().contains("Ordered"), "Expected Ordered.java, got: " + staticConstDef);
+        assertEquals(3, staticConstDef.get(0).getRange().getStart().getLine(),
+                "Expected line of LOWEST_PRECEDENCE field, got: " + staticConstDef);
+
+        // 5. Hover on Ordered.HIGHEST_PRECEDENCE inside @Order(...)
+        Hover hover = server.getTextDocumentService().hover(
+                new HoverParams(new TextDocumentIdentifier(demoUri),
+                        findPos(demoSrc, "@Order(Ordered.HIGHEST_PRECEDENCE)", "HIGHEST_PRECEDENCE"))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertNotNull(hover, "Expected hover for Ordered.HIGHEST_PRECEDENCE inside @Order(...)");
+        assertTrue(hover.getContents().getRight().getValue().contains("HIGHEST_PRECEDENCE"),
+                "Hover should describe HIGHEST_PRECEDENCE, got: " + hover.getContents());
+    }
+
+    @Test
     @DisplayName("E3, E4 & E5: TypeDefinition, cross-module Implementation (class & method), and polymorphic References with includeDeclaration")
     void e3_e4_e5_typeDefinitionImplementationAndPolymorphicReferences(@TempDir Path tempDir) throws Exception {
         Fixture f = createFixture(tempDir);

@@ -69,14 +69,17 @@ function sha256(filePath) {
 }
 
 function stageBackend(backend) {
-  const sourceDir = path.join(
-    serverRoot,
-    backend.module,
-    'build',
-    'install',
-    backend.application,
-    'lib'
-  );
+  const sourceDir =
+    backend.module === 'kb-jvm-server'
+      ? path.join(serverRoot, backend.module, 'build', 'shrunk-lib')
+      : path.join(
+          serverRoot,
+          backend.module,
+          'build',
+          'install',
+          backend.application,
+          'lib'
+        );
   if (!fs.existsSync(sourceDir)) {
     throw new Error(
       `Missing ${sourceDir}. Run the Gradle installDist tasks before staging the extension.`
@@ -154,7 +157,11 @@ try {
       gradle,
       [
         '--no-daemon',
-        ...backends.map((backend) => `:${backend.module}:installDist`),
+        ...backends.map((backend) =>
+          backend.module === 'kb-jvm-server'
+            ? ':kb-jvm-server:shrinkRuntime'
+            : `:${backend.module}:installDist`
+        ),
       ],
       serverRoot
     );

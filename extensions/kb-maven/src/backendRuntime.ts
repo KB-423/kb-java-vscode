@@ -44,7 +44,7 @@ function resolveBackendJava(origin: 'bundled' | 'development'): {
   if (configured) {
     throw new Error(
       `KB backend Java executable not found: ${javaExecutable}. ` +
-        'Set kb.backend.javaHome to a JDK 21+ home directory.'
+        'Set kb.backend.javaHome to a JDK 17+ home directory.'
     );
   }
   console.warn(

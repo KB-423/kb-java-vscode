@@ -333,6 +333,176 @@ class GroupBProtocolAndSyncSpecTest {
                 "recheckOpenDocuments must republish diagnostics after sync completes");
     }
 
+    @Test
+    void b6_concurrentInvalidateWorkspaceCacheDoesNotThrowClosedFileSystemException(@TempDir Path tempDir)
+            throws Exception {
+        Path pkg = tempDir.resolve("src/main/java/demo");
+        Files.createDirectories(pkg);
+        Path recordFile = pkg.resolve("SummaryVO.java");
+        String src = """
+                package demo;
+                import java.time.LocalDateTime;
+                import java.util.List;
+                public record SummaryVO(List<String> items, LocalDateTime createdAt) {
+                    public int count() {
+                        return items == null ? 0 : items.size();
+                    }
+                }
+                """;
+        Files.writeString(recordFile, src);
+
+        KbJavaLanguageServer server = startServer(singleModuleWorkspace(tempDir));
+        JavaCompilerEngine engine = server.getCompilerEngine();
+        engine.openDocument(recordFile.toUri(), src);
+
+        java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream origErr = System.err;
+        System.setErr(new java.io.PrintStream(errBuf, true, java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            CountDownLatch start = new CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+            java.util.concurrent.atomic.AtomicReference<Throwable> workerFailure = new java.util.concurrent.atomic.AtomicReference<>();
+
+            CompletableFuture<Void> invalidator = CompletableFuture.runAsync(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 40 && running.get(); i++) {
+                        engine.invalidateWorkspaceCache();
+                        Thread.sleep(2);
+                    }
+                } catch (Throwable t) {
+                    workerFailure.compareAndSet(null, t);
+                }
+            });
+
+            CompletableFuture<Void> diagnoser = CompletableFuture.runAsync(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 20; i++) {
+                        Map<URI, List<Diagnostic>> res = engine.diagnose(recordFile.toUri());
+                        URI norm = recordFile.toAbsolutePath().normalize().toUri();
+                        List<Diagnostic> errs = res.getOrDefault(norm, List.of()).stream()
+                                .filter(d -> d.getSeverity() == DiagnosticSeverity.Error)
+                                .toList();
+                        if (!errs.isEmpty()) {
+                            throw new AssertionError("Unexpected error diagnostics: " + errs);
+                        }
+                    }
+                } catch (Throwable t) {
+                    workerFailure.compareAndSet(null, t);
+                } finally {
+                    running.set(false);
+                }
+            });
+
+            start.countDown();
+            CompletableFuture.allOf(invalidator, diagnoser).get(30, TimeUnit.SECONDS);
+            assertNull(workerFailure.get(), "Concurrent worker failed: " + workerFailure.get());
+        } finally {
+            System.setErr(origErr);
+        }
+
+        String stderr = errBuf.toString(java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse(stderr.contains("ClosedFileSystemException"),
+                "Must not hit ClosedFileSystemException during concurrent invalidation:\n" + stderr);
+        assertFalse(stderr.contains("Diagnostics failed"),
+                "Diagnostics must not fail during concurrent invalidation:\n" + stderr);
+    }
+
+    @Test
+    void b7_concurrentSemanticTokensAndInlayHintsOnSameCachedSessionDoNotCorruptJavac(@TempDir Path tempDir)
+            throws Exception {
+        Path pkg = tempDir.resolve("src/main/java/demo");
+        Files.createDirectories(pkg);
+        Path testFile = pkg.resolve("ConcurrentReadTest.java");
+        String src = """
+                package demo;
+
+                import java.time.LocalDateTime;
+                import java.util.List;
+                import static java.util.Collections.emptyList;
+                import static java.util.Objects.requireNonNull;
+
+                public class ConcurrentReadTest {
+                    public List<String> run(String input, LocalDateTime now) {
+                        String checked = requireNonNull(input, "input");
+                        Runnable r = new Runnable() {
+                            @Override
+                            public void run() {
+                                System.out.println(checked + ":" + now.toString());
+                            }
+                        };
+                        r.run();
+                        return emptyList();
+                    }
+                }
+                """;
+        Files.writeString(testFile, src);
+
+        KbJavaLanguageServer server = startServer(singleModuleWorkspace(tempDir));
+        JavaCompilerEngine engine = server.getCompilerEngine();
+        engine.openDocument(testFile.toUri(), src);
+        URI uri = testFile.toUri();
+
+        java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream origErr = System.err;
+        System.setErr(new java.io.PrintStream(errBuf, true, java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            int threads = 6;
+            CountDownLatch start = new CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+            List<CompletableFuture<Void>> futures = new java.util.ArrayList<>();
+            Range fullRange = new Range(new Position(0, 0), new Position(30, 0));
+
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                futures.add(CompletableFuture.runAsync(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < 15; i++) {
+                            if (i % 5 == 0 && tid == 0) {
+                                // Periodically force a fresh cached session so lazy ClassFinder/Attr runs under contention
+                                engine.updateDocument(uri, src + "\n");
+                                engine.updateDocument(uri, src);
+                            }
+                            switch (tid % 3) {
+                                case 0 -> {
+                                    var tokens = engine.semanticTokensFull(uri);
+                                    if (tokens == null || tokens.getData() == null) {
+                                        throw new AssertionError("Expected non-null semantic tokens");
+                                    }
+                                }
+                                case 1 -> {
+                                    var hints = InlayHintProvider.provide(engine, uri, fullRange);
+                                    if (hints == null) {
+                                        throw new AssertionError("Expected non-null inlay hints");
+                                    }
+                                }
+                                default -> JavaIdeaFeatures.documentHighlight(engine, uri, new Position(9, 16));
+                            }
+                        }
+                    } catch (Throwable ex) {
+                        failure.compareAndSet(null, ex);
+                    }
+                }));
+            }
+
+            start.countDown();
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(30, TimeUnit.SECONDS);
+            assertNull(failure.get(), "Concurrent session readers failed: " + failure.get());
+        } finally {
+            System.setErr(origErr);
+        }
+
+        String stderr = errBuf.toString(java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse(stderr.contains("semanticTokensFull failed"),
+                "semanticTokensFull must not fail under concurrency:\n" + stderr);
+        assertFalse(stderr.contains("inlayHint failed"),
+                "inlayHint must not fail under concurrency:\n" + stderr);
+        assertFalse(stderr.contains("AssertionError"),
+                "javac must not throw AssertionError under concurrency:\n" + stderr);
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================
