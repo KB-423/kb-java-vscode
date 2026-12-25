@@ -278,6 +278,57 @@ class GradleProjectImporterTest {
                 )));
     }
 
+    @Test
+    void collectsPerSubprojectTasksInsteadOfDuplicatingRootTasks(@TempDir Path root) throws Exception {
+        Files.writeString(root.resolve("settings.gradle.kts"), """
+                rootProject.name = "multi-tasks-demo"
+                include("sub-lib", "sub-app")
+                """);
+        Files.writeString(root.resolve("build.gradle.kts"), """
+                subprojects {
+                    apply(plugin = "java-library")
+                }
+                """);
+        Path subLib = root.resolve("sub-lib");
+        Path subApp = root.resolve("sub-app");
+        Files.createDirectories(subLib.resolve("src/main/java"));
+        Files.createDirectories(subApp.resolve("src/main/java"));
+        Files.writeString(subLib.resolve("build.gradle.kts"), """
+                tasks.register("libCustomTask") {
+                    group = "custom"
+                }
+                """);
+        Files.writeString(subApp.resolve("build.gradle.kts"), """
+                tasks.register("appCustomTask") {
+                    group = "application"
+                }
+                """);
+
+        ImportProjectParams params = testParams(root);
+        params.setForceRefresh(true);
+        WorkspaceContext context = new GradleProjectImporter().importProject(root, params);
+
+        var libMod = context.getModules().stream()
+                .filter(m -> "sub-lib".equals(m.getName())).findFirst().orElseThrow();
+        var appMod = context.getModules().stream()
+                .filter(m -> "sub-app".equals(m.getName())).findFirst().orElseThrow();
+
+        // Each subproject must have its OWN Java + custom tasks, not root's :init/:wrapper tasks
+        assertTrue(libMod.getTasks().stream().anyMatch(t -> ":sub-lib:compileJava".equals(t.getPath())),
+                "Expected :sub-lib:compileJava in sub-lib tasks, got: " + libMod.getTasks().stream().map(t -> t.getPath()).toList());
+        assertTrue(libMod.getTasks().stream().anyMatch(t -> ":sub-lib:libCustomTask".equals(t.getPath())),
+                "Expected :sub-lib:libCustomTask in sub-lib tasks");
+        assertFalse(libMod.getTasks().stream().anyMatch(t -> ":wrapper".equals(t.getPath())),
+                "sub-lib must not duplicate root :wrapper task");
+
+        assertTrue(appMod.getTasks().stream().anyMatch(t -> ":sub-app:build".equals(t.getPath())),
+                "Expected :sub-app:build in sub-app tasks, got: " + appMod.getTasks().stream().map(t -> t.getPath()).toList());
+        assertTrue(appMod.getTasks().stream().anyMatch(t -> ":sub-app:appCustomTask".equals(t.getPath())),
+                "Expected :sub-app:appCustomTask in sub-app tasks");
+        assertFalse(appMod.getTasks().stream().anyMatch(t -> ":sub-lib:libCustomTask".equals(t.getPath())),
+                "sub-app must not contain sub-lib tasks");
+    }
+
     private static ImportProjectParams testParams(Path root) throws Exception {
         ImportProjectParams params = new ImportProjectParams(root.toString());
         String configuredHome = System.getProperty("kb.gradle.test.home", "").trim();

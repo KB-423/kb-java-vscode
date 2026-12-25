@@ -33,6 +33,7 @@ import org.apache.maven.repository.internal.MavenRepositorySystemUtils;
 import org.eclipse.aether.DefaultRepositorySystemSession;
 import org.eclipse.aether.RepositorySystem;
 import org.eclipse.aether.artifact.Artifact;
+import org.eclipse.aether.artifact.ArtifactProperties;
 import org.eclipse.aether.artifact.DefaultArtifact;
 import org.eclipse.aether.collection.CollectRequest;
 import org.eclipse.aether.graph.DependencyFilter;
@@ -194,8 +195,18 @@ public class MavenProjectImporter implements ProjectImporter {
                     resolvedModels
             );
 
+            for (MavenSettingsParser.ProfileConfig settingsProfile : settings.profiles) {
+                if (settingsProfile.id != null && !settingsProfile.id.isBlank()) {
+                    availableProfiles.add(settingsProfile.id);
+                }
+            }
+
             context.getAvailableProfiles().addAll(availableProfiles);
-            context.getActiveProfiles().addAll(activeProfiles);
+            for (String activeId : activeProfiles) {
+                if (availableProfiles.contains(activeId)) {
+                    context.getActiveProfiles().add(activeId);
+                }
+            }
 
             // Register multi-module reactor WorkspaceReader so Aether resolves sibling modules
             // and all of their transitive third-party dependencies directly from workspace POMs.
@@ -635,7 +646,7 @@ public class MavenProjectImporter implements ProjectImporter {
     ) {
         for (String scope : scopes) {
             switch (scope) {
-                case JavaScopes.PROVIDED, JavaScopes.SYSTEM -> {
+                case JavaScopes.PROVIDED -> {
                     compileCp.add(jarPath);
                     testCompileCp.add(jarPath);
                 }
@@ -647,7 +658,7 @@ public class MavenProjectImporter implements ProjectImporter {
                     testCompileCp.add(jarPath);
                     testRuntimeCp.add(jarPath);
                 }
-                default -> { // compile
+                default -> { // compile, system
                     compileCp.add(jarPath);
                     runtimeCp.add(jarPath);
                     testCompileCp.add(jarPath);
@@ -1477,7 +1488,7 @@ public class MavenProjectImporter implements ProjectImporter {
                 case "project.parent.artifactId" -> {
                     return model.getParent() != null ? model.getParent().getArtifactId() : null;
                 }
-                case "project.basedir", "basedir" -> {
+                case "project.basedir", "pom.basedir", "basedir" -> {
                     return moduleDir != null ? moduleDir.toAbsolutePath().normalize().toString() : null;
                 }
                 default -> {}
@@ -1626,12 +1637,28 @@ public class MavenProjectImporter implements ProjectImporter {
         String rawType = interpolateProperties(dep.getType(), model, moduleDir, extraProps);
         String type = rawType != null ? rawType : "jar";
         String classifier = interpolateProperties(dep.getClassifier(), model, moduleDir, extraProps);
+        Map<String, String> artifactProps = null;
+        if (JavaScopes.SYSTEM.equalsIgnoreCase(scope)
+                && dep.getSystemPath() != null
+                && !dep.getSystemPath().isBlank()) {
+            String interpolatedSystemPath = interpolateProperties(
+                    dep.getSystemPath().trim(), model, moduleDir, extraProps
+            );
+            if (interpolatedSystemPath != null && !interpolatedSystemPath.isBlank()) {
+                Path resolvedSystemPath = resolvePath(moduleDir, interpolatedSystemPath)
+                        .toAbsolutePath()
+                        .normalize();
+                artifactProps = Map.of(ArtifactProperties.LOCAL_PATH, resolvedSystemPath.toString());
+            }
+        }
         Artifact artifact = new DefaultArtifact(
                 groupId,
                 artifactId,
                 classifier != null ? classifier : "",
                 type,
-                version
+                version,
+                artifactProps,
+                (File) null
         );
         List<Exclusion> exclusions = new ArrayList<>();
         if (dep.getExclusions() != null) {

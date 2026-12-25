@@ -525,6 +525,119 @@ class MavenProjectImporterTest {
         assertEquals("fallback-demo", fallback.getModules().get(0).getName());
     }
 
+    @Test
+    void includesSystemScopeLocalJarsInBothCompileAndRuntimeClasspaths(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>dev.kblang.sysdemo</groupId>
+                    <artifactId>sysdemo-parent</artifactId>
+                    <version>1.0.0</version>
+                    <packaging>pom</packaging>
+                    <modules>
+                        <module>sdk-mod</module>
+                        <module>app-mod</module>
+                    </modules>
+                </project>
+                """);
+
+        Path sdkMod = tempDir.resolve("sdk-mod");
+        Path libDir = sdkMod.resolve("lib");
+        Files.createDirectories(libDir);
+        Path localJar = libDir.resolve("local-sdk-1.0.jar").toAbsolutePath().normalize();
+        try (var jos = new java.util.jar.JarOutputStream(Files.newOutputStream(localJar))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("META-INF/MANIFEST.MF"));
+            jos.write("Manifest-Version: 1.0\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
+        Files.writeString(sdkMod.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>dev.kblang.sysdemo</groupId>
+                        <artifactId>sysdemo-parent</artifactId>
+                        <version>1.0.0</version>
+                    </parent>
+                    <artifactId>sdk-mod</artifactId>
+                    <dependencies>
+                        <dependency>
+                            <groupId>com.example.local</groupId>
+                            <artifactId>local-sdk</artifactId>
+                            <version>1.0</version>
+                            <scope>system</scope>
+                            <systemPath>${pom.basedir}/lib/local-sdk-1.0.jar</systemPath>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """);
+
+        Path appMod = tempDir.resolve("app-mod");
+        Files.createDirectories(appMod);
+        Files.writeString(appMod.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>dev.kblang.sysdemo</groupId>
+                        <artifactId>sysdemo-parent</artifactId>
+                        <version>1.0.0</version>
+                    </parent>
+                    <artifactId>app-mod</artifactId>
+                    <dependencies>
+                        <dependency>
+                            <groupId>dev.kblang.sysdemo</groupId>
+                            <artifactId>sdk-mod</artifactId>
+                            <version>1.0.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """);
+
+        var params = new dev.kblang.api.rpc.ImportProjectParams(tempDir.toString());
+        params.setForceRefresh(true);
+        WorkspaceContext ctx = newImporter().importProject(tempDir, params);
+
+        String expectedJar = localJar.toString();
+        var sdkInfo = ctx.getModules().stream().filter(m -> "sdk-mod".equals(m.getName())).findFirst().orElseThrow();
+        var appInfo = ctx.getModules().stream().filter(m -> "app-mod".equals(m.getName())).findFirst().orElseThrow();
+
+        // Direct module (sdk-mod) must resolve ${pom.basedir}/lib/local-sdk-1.0.jar to both compile and runtime
+        assertTrue(sdkInfo.getClasspath().contains(expectedJar), "sdk-mod compile classpath missing system JAR: " + sdkInfo.getClasspath());
+        assertTrue(sdkInfo.getRuntimeClasspath().contains(expectedJar), "sdk-mod runtimeClasspath missing system JAR: " + sdkInfo.getRuntimeClasspath());
+        assertTrue(sdkInfo.getTestClasspath().contains(expectedJar), "sdk-mod testClasspath missing system JAR: " + sdkInfo.getTestClasspath());
+        assertTrue(sdkInfo.getTestRuntimeClasspath().contains(expectedJar), "sdk-mod testRuntimeClasspath missing system JAR: " + sdkInfo.getTestRuntimeClasspath());
+
+        // Dependent module (app-mod) must inherit the system JAR in both compile and runtime classpaths
+        assertTrue(appInfo.getClasspath().contains(expectedJar), "app-mod compile classpath missing transitive system JAR: " + appInfo.getClasspath());
+        assertTrue(appInfo.getRuntimeClasspath().contains(expectedJar), "app-mod runtimeClasspath missing transitive system JAR: " + appInfo.getRuntimeClasspath());
+        assertTrue(appInfo.getTestClasspath().contains(expectedJar), "app-mod testClasspath missing transitive system JAR: " + appInfo.getTestClasspath());
+        assertTrue(appInfo.getTestRuntimeClasspath().contains(expectedJar), "app-mod testRuntimeClasspath missing transitive system JAR: " + appInfo.getTestRuntimeClasspath());
+    }
+
+    @Test
+    void filtersOutDeletedActiveProfilesNotPresentInPomOrSettings(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>dev.kblang.profiledemo</groupId>
+                    <artifactId>profile-demo</artifactId>
+                    <version>1.0.0</version>
+                    <profiles>
+                        <profile>
+                            <id>gauss-driver</id>
+                        </profile>
+                    </profiles>
+                </project>
+                """);
+        var params = new dev.kblang.api.rpc.ImportProjectParams(tempDir.toString());
+        params.setForceRefresh(true);
+        params.setProfiles(java.util.List.of("local-pg", "gauss-driver"));
+
+        WorkspaceContext ctx = newImporter().importProject(tempDir, params);
+        assertEquals(java.util.List.of("gauss-driver"), ctx.getAvailableProfiles());
+        assertEquals(java.util.List.of("gauss-driver"), ctx.getActiveProfiles(),
+                "Deleted profile 'local-pg' must be filtered out of activeProfiles");
+    }
+
     private static MavenProjectImporter newImporter() {
         return new MavenProjectImporter(new TestMavenLifecycleProvider());
     }

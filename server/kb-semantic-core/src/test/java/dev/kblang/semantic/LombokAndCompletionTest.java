@@ -414,6 +414,186 @@ class LombokAndCompletionTest {
         }
     }
 
+    @Test
+    void nestedClassLombokGetterSetterAndNestedTypeCompletionsWork(@TempDir Path tempDir) throws Exception {
+        Path lombokJar = resolveLombokJarForTest();
+        createRuoYiStyleWorkspace(tempDir, lombokJar);
+
+        Path consumerDir = tempDir.resolve("ruoyi-biz/src/main/java/com/ruoyi/biz/consumer");
+        Files.createDirectories(consumerDir);
+        Path wildcardConsumer = consumerDir.resolve("NestedWildcardConsumer.java");
+        String baseSource = """
+                package com.ruoyi.biz.consumer;
+
+                import com.ruoyi.biz.service.OuterHolder.*;
+                import lombok.AccessLevel;
+                import lombok.Getter;
+                import lombok.Setter;
+
+                public class NestedWildcardConsumer {
+                    public String useNested(InnerDto dto) {
+                        dto.setInnerCode("ok");
+                        LocalNode node = new LocalNode();
+                        node.setSecret("s");
+                        return dto.getInnerCode() + ":" + node.getSecret();
+                    }
+
+                    private static class LocalNode {
+                        @Getter(AccessLevel.PRIVATE)
+                        @Setter(AccessLevel.PRIVATE)
+                        private String secret;
+                    }
+                }
+                """;
+        Files.writeString(wildcardConsumer, baseSource);
+
+        KbJavaLanguageServer server = createServerForWorkspace(tempDir, lombokJar);
+        try {
+            JavaCompilerEngine engine = server.getCompilerEngine();
+            URI uri = wildcardConsumer.toUri();
+
+            // 1. Diagnostics: zero errors when importing nested Lombok class via `OuterHolder.*`
+            List<Diagnostic> errors = engine.diagnose(uri).getOrDefault(uri, List.of()).stream()
+                    .filter(d -> d.getSeverity() == DiagnosticSeverity.Error)
+                    .toList();
+            assertTrue(errors.isEmpty(), "Expected zero errors for wildcard-imported nested Lombok class, got: " + errors);
+
+            // 2. Getter/Setter completion on wildcard-imported nested Lombok class (`dto.get` / `dto.set`)
+            String getSource = baseSource.replace("dto.setInnerCode(\"ok\");", "dto.get");
+            engine.openDocument(uri, getSource);
+            int getLine = findLineEndingWith(getSource, "dto.get");
+            int getCol = getSource.split("\n", -1)[getLine].length();
+            List<CompletionItem> getItems = engine.complete(uri, new Position(getLine, getCol));
+            assertTrue(getItems.stream().anyMatch(c -> c.getLabel().startsWith("getInnerCode(")),
+                    "Expected getInnerCode on wildcard-imported nested Lombok class, got: " + labels(getItems));
+
+            String setSource = baseSource.replace("dto.setInnerCode(\"ok\");", "dto.set");
+            engine.openDocument(uri, setSource);
+            int setLine = findLineEndingWith(setSource, "dto.set");
+            int setCol = setSource.split("\n", -1)[setLine].length();
+            List<CompletionItem> setItems = engine.complete(uri, new Position(setLine, setCol));
+            assertTrue(setItems.stream().anyMatch(c -> c.getLabel().startsWith("setInnerCode(")),
+                    "Expected setInnerCode on wildcard-imported nested Lombok class, got: " + labels(setItems));
+
+            // 3. Same-top-level nested class private Lombok getter/setter completion (`node.get` / `node.set`)
+            String privGetSource = baseSource.replace("node.setSecret(\"s\");", "node.get");
+            engine.openDocument(uri, privGetSource);
+            int pGetLine = findLineEndingWith(privGetSource, "node.get");
+            int pGetCol = privGetSource.split("\n", -1)[pGetLine].length();
+            List<CompletionItem> privGetItems = engine.complete(uri, new Position(pGetLine, pGetCol));
+            assertTrue(privGetItems.stream().anyMatch(c -> c.getLabel().startsWith("getSecret(")),
+                    "Expected private getSecret on same-top-level nested class, got: " + labels(privGetItems));
+
+            String privSetSource = baseSource.replace("node.setSecret(\"s\");", "node.set");
+            engine.openDocument(uri, privSetSource);
+            int pSetLine = findLineEndingWith(privSetSource, "node.set");
+            int pSetCol = privSetSource.split("\n", -1)[pSetLine].length();
+            List<CompletionItem> privSetItems = engine.complete(uri, new Position(pSetLine, pSetCol));
+            assertTrue(privSetItems.stream().anyMatch(c -> c.getLabel().startsWith("setSecret(")),
+                    "Expected private setSecret on same-top-level nested class, got: " + labels(privSetItems));
+
+            // 4. Nested type completion on enclosing type qualifier (`OuterHolder.Inn`)
+            String typeQualSource = baseSource
+                    .replace("import com.ruoyi.biz.service.OuterHolder.*;",
+                            "import com.ruoyi.biz.service.OuterHolder;\nimport com.ruoyi.biz.service.OuterHolder.*;")
+                    .replace("dto.setInnerCode(\"ok\");", "OuterHolder.Inn");
+            engine.openDocument(uri, typeQualSource);
+            int tqLine = findLineEndingWith(typeQualSource, "OuterHolder.Inn");
+            int tqCol = typeQualSource.split("\n", -1)[tqLine].length();
+            List<CompletionItem> tqItems = engine.complete(uri, new Position(tqLine, tqCol));
+            assertTrue(tqItems.stream().anyMatch(c -> "InnerDto".equals(c.getLabel())),
+                    "Expected InnerDto nested type on OuterHolder., got: " + labels(tqItems));
+        } finally {
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void nestedLombokClassSurvivesSyntaxErrorInReferencedCompanionFile(@TempDir Path tempDir) throws Exception {
+        Path lombokJar = resolveLombokJarForTest();
+        createRuoYiStyleWorkspace(tempDir, lombokJar);
+        Path svcDir = tempDir.resolve("ruoyi-biz/src/main/java/com/ruoyi/biz/service");
+
+        // A referenced Lombok sibling file with a syntax error (simulates mid-edit or broken file elsewhere)
+        Files.writeString(svcDir.resolve("BrokenOrderService.java"), """
+                package com.ruoyi.biz.service;
+                import lombok.RequiredArgsConstructor;
+
+                @RequiredArgsConstructor
+                public class BrokenOrderService {
+                    public String describe() {
+                        return brokenCall(a b;
+                    }
+                }
+                """);
+
+        Path approvalFile = svcDir.resolve("ApprovalTodoService.java");
+        String approvalSource = """
+                package com.ruoyi.biz.service;
+                import lombok.Data;
+                import lombok.RequiredArgsConstructor;
+
+                @RequiredArgsConstructor
+                public class ApprovalTodoService {
+                    private final BrokenOrderService brokenOrderService;
+
+                    public long readCounts(SummaryRow row) {
+                        return row.getBizCount() + row.getDigitalCount();
+                    }
+
+                    @Data
+                    private static class SummaryRow {
+                        private String taskId;
+                        private long bizCount;
+                        private long digitalCount;
+                    }
+                }
+                """;
+        Files.writeString(approvalFile, approvalSource);
+
+        KbJavaLanguageServer server = createServerForWorkspace(tempDir, lombokJar);
+        try {
+            JavaCompilerEngine engine = server.getCompilerEngine();
+            URI uri = approvalFile.toUri();
+            engine.openDocument(uri, approvalSource);
+
+            // 1. Diagnostics must NOT report missing Lombok getters on nested SummaryRow
+            List<Diagnostic> diags = engine.diagnose(uri).getOrDefault(uri, List.of());
+            List<Diagnostic> summaryRowErrors = diags.stream()
+                    .filter(d -> d.getSeverity() == DiagnosticSeverity.Error
+                            && (d.getMessage().contains("getBizCount") || d.getMessage().contains("getDigitalCount")))
+                    .toList();
+            assertTrue(summaryRowErrors.isEmpty(),
+                    "Expected nested @Data SummaryRow getters to resolve even when BrokenOrderService has syntax errors, got: " + diags);
+
+            // 2. Completion on `row.get` must include generated Lombok getters on SummaryRow
+            String compSource = approvalSource.replace(
+                    "return row.getBizCount() + row.getDigitalCount();",
+                    "row.get"
+            );
+            engine.openDocument(uri, compSource);
+            int compLine = findLineEndingWith(compSource, "row.get");
+            int compCol = compSource.split("\n", -1)[compLine].length();
+            List<CompletionItem> items = engine.complete(uri, new Position(compLine, compCol));
+            assertTrue(items.stream().anyMatch(c -> c.getLabel().startsWith("getBizCount(")),
+                    "Expected getBizCount() completion on nested SummaryRow, got: " + labels(items));
+            assertTrue(items.stream().anyMatch(c -> c.getLabel().startsWith("getTaskId(")),
+                    "Expected getTaskId() completion on nested SummaryRow, got: " + labels(items));
+
+            // 3. Go to definition on `row.getBizCount()` must jump to `bizCount` field in SummaryRow
+            engine.openDocument(uri, approvalSource);
+            int defLine = findLineContaining(approvalSource, "row.getBizCount()");
+            int defCol = approvalSource.split("\n", -1)[defLine].indexOf("getBizCount") + 2;
+            var defs = engine.goToDefinition(uri, new Position(defLine, defCol));
+            assertFalse(defs.isEmpty(), "Expected definition for row.getBizCount()");
+            int expectedFieldLine = findLineContaining(approvalSource, "private long bizCount;");
+            assertEquals(expectedFieldLine, defs.get(0).getRange().getStart().getLine(),
+                    "Expected row.getBizCount() to jump to bizCount field declaration, got: " + defs);
+        } finally {
+            server.shutdown();
+        }
+    }
+
     private static int findLineContaining(String source, String needle) {
         String[] lines = source.split("\n", -1);
         for (int i = 0; i < lines.length; i++) {

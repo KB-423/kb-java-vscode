@@ -58,12 +58,27 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         Set<String> scriptClasspath = new LinkedHashSet<>();
         List<String> configurationErrors = new ArrayList<>();
 
+        // GradleProject is a root-scoped hierarchical model: controller.findModel(subproject, GradleProject.class)
+        // always returns the root project (:). Fetch it once and index every child project by path.
+        Map<String, GradleProject> gradleProjectsByPath = new LinkedHashMap<>();
+        try {
+            GradleProject rootGradleProject = controller.findModel(GradleProject.class);
+            indexGradleProjects(rootGradleProject, gradleProjectsByPath);
+        } catch (Exception error) {
+            System.err.println("[kb-gradle-server] Root GradleProject model lookup failed: " + error.getMessage());
+            error.printStackTrace(System.err);
+            String summary = extractErrorSummary(error);
+            if (summary != null && !summary.isBlank() && !configurationErrors.contains(summary)) {
+                configurationErrors.add(summary);
+            }
+        }
+
         for (BasicGradleProject project : build.getProjects()) {
             ProjectRaw projectRaw = new ProjectRaw();
             projectRaw.path = project.getPath();
             projectRaw.name = project.getName();
             projectRaw.projectDir = absolute(project.getProjectDirectory());
-            GradleProject gradleProject = find(controller, project, GradleProject.class, configurationErrors);
+            GradleProject gradleProject = gradleProjectsByPath.get(project.getPath());
             if (gradleProject != null) {
                 for (GradleTask task : gradleProject.getTasks()) {
                     TaskRaw taskRaw = new TaskRaw();
@@ -532,6 +547,22 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             }
         }
         return null;
+    }
+
+    private static void indexGradleProjects(
+            GradleProject gradleProject,
+            Map<String, GradleProject> byPath
+    ) {
+        if (gradleProject == null) {
+            return;
+        }
+        String path = gradleProject.getPath();
+        if (path != null) {
+            byPath.put(path, gradleProject);
+        }
+        for (GradleProject child : gradleProject.getChildren()) {
+            indexGradleProjects(child, byPath);
+        }
     }
 
     private static <T> T find(

@@ -31,6 +31,8 @@
   ],
   "activationEvents": [
     "onLanguage:gradle-groovy",
+    "onLanguage:kotlin",
+    "onLanguage:java",
     "workspaceContains:**/build.gradle",
     "workspaceContains:**/build.gradle.kts",
     "workspaceContains:**/settings.gradle",
@@ -62,7 +64,7 @@
         {
           "id": "kb-gradle",
           "title": "KB Gradle",
-          "icon": "resources/gradle.svg"
+          "icon": "resources/activitybar-gradle.svg"
         }
       ]
     },
@@ -79,47 +81,74 @@
       {
         "command": "kb.gradle.linkProject",
         "title": "Link Gradle Project",
-        "icon": "$(add)"
+        "icon": {
+          "light": "resources/icons/actions/light/add.svg",
+          "dark": "resources/icons/actions/dark/add.svg"
+        }
       },
       {
         "command": "kb.gradle.refreshWorkspace",
         "title": "Reload All Gradle Projects (Online)",
-        "icon": "$(refresh)"
+        "icon": {
+          "light": "resources/icons/actions/light/refresh.svg",
+          "dark": "resources/icons/actions/dark/refresh.svg"
+        }
       },
       {
         "command": "kb.gradle.executeTask",
         "title": "Execute Gradle Task...",
-        "icon": "$(terminal)"
+        "icon": {
+          "light": "resources/icons/actions/light/runAnything.svg",
+          "dark": "resources/icons/actions/dark/runAnything.svg"
+        }
       },
       {
         "command": "kb.gradle.stopBuild",
         "title": "Stop Running Gradle Build",
-        "icon": "$(debug-stop)"
+        "icon": {
+          "light": "resources/icons/actions/light/stop.svg",
+          "dark": "resources/icons/actions/dark/stop.svg"
+        }
       },
       {
         "command": "kb.gradle.runTask",
         "title": "Run Gradle Task",
-        "icon": "$(play)"
+        "icon": {
+          "light": "resources/icons/actions/light/run.svg",
+          "dark": "resources/icons/actions/dark/run.svg"
+        }
       },
       {
         "command": "kb.gradle.debugTask",
         "title": "Debug Gradle Task",
-        "icon": "$(debug-alt)"
+        "icon": {
+          "light": "resources/icons/actions/light/debug.svg",
+          "dark": "resources/icons/actions/dark/debug.svg"
+        }
       },
       {
         "command": "kb.gradle.toggleOffline",
         "title": "Toggle Offline Mode (--offline)",
-        "icon": "$(cloud-offline)"
+        "icon": {
+          "light": "resources/icons/actions/light/toggleOfflineMode.svg",
+          "dark": "resources/icons/actions/dark/toggleOfflineMode.svg"
+        }
       },
       {
         "command": "kb.gradle.openBuildFile",
         "title": "Open Build Script",
-        "icon": "$(go-to-file)"
+        "icon": {
+          "light": "resources/icons/actions/light/open.svg",
+          "dark": "resources/icons/actions/dark/open.svg"
+        }
       },
       {
         "command": "kb.gradle.showOutput",
         "title": "Show Gradle Output",
-        "icon": "$(output)"
+        "icon": {
+          "light": "resources/icons/actions/light/openInToolWindow.svg",
+          "dark": "resources/icons/actions/dark/openInToolWindow.svg"
+        }
       }
     ],
     "menus": {

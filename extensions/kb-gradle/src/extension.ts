@@ -642,12 +642,13 @@ async function importAllGradleFolders(
   const gradleUserHome = cfg.get<string>('gradleUserHome', '').trim();
   const vmOptions = cfg.get<string>('vmOptions', '').trim();
 
+  const bus = workspaceBus;
   const imported: WorkspaceContext[] = [];
   gradleSyncDepth++;
   if (gradleSyncDepth === 1) {
-    workspaceBus.sendJvmNotification?.('kb/syncStatus', { syncing: true });
+    bus.sendJvmNotification?.('kb/syncStatus', { syncing: true });
   }
-  try {
+  const runImportLoop = async (): Promise<void> => {
     for (const dir of gradleDirs) {
       const normalizedDir = path.resolve(dir);
       try {
@@ -671,6 +672,7 @@ async function importAllGradleFolders(
           })),
         };
         imported.push(enriched);
+        treeProvider.setWorkspaces([...imported]);
         const fingerprint = computePublishedModelFingerprint(enriched);
         const prevFingerprint = publishedModelFingerprints.get(normalizedDir);
 
@@ -679,7 +681,7 @@ async function importAllGradleFolders(
             lastGoodWorkspaces.set(normalizedDir, enriched);
           }
           if (prevFingerprint !== fingerprint) {
-            workspaceBus.publishWorkspace(enriched);
+            bus.publishWorkspace(enriched);
             publishedModelFingerprints.set(normalizedDir, fingerprint);
           }
           output.appendLine(
@@ -688,7 +690,7 @@ async function importAllGradleFolders(
           notifyStaleFallback(context, output, treeProvider, dir, enriched.syncError);
         } else {
           lastGoodWorkspaces.set(normalizedDir, enriched);
-          workspaceBus.publishWorkspace(enriched);
+          bus.publishWorkspace(enriched);
           publishedModelFingerprints.set(normalizedDir, fingerprint);
           const cacheTag = enriched.fromCache ? ' [snapshot cache]' : '';
           const durationTag = enriched.importDurationMs !== undefined ? ` in ${enriched.importDurationMs}ms` : '';
@@ -701,6 +703,7 @@ async function importAllGradleFolders(
         output.appendLine(`Failed to import ${dir}: ${errMsg}`);
         const fallback = createFailedWorkspaceFallback(dir, errMsg);
         imported.push(fallback);
+        treeProvider.setWorkspaces([...imported]);
         const hasLastGood = fallback.modules.length > 0;
         if (hasLastGood) {
           output.appendLine(
@@ -709,6 +712,13 @@ async function importAllGradleFolders(
         }
         notifyStaleFallback(context, output, treeProvider, dir, errMsg, hasLastGood);
       }
+    }
+  };
+  try {
+    if (typeof vscode.window.withProgress === 'function') {
+      await vscode.window.withProgress({ location: { viewId: 'kbGradleProjects' } }, runImportLoop);
+    } else {
+      await runImportLoop();
     }
     treeProvider.setWorkspaces(imported);
     void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', true);
@@ -804,7 +814,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
       'kb423.kb-java extension not found; Gradle workspaces cannot reach the unified Java/Kotlin LSP.'
     );
   }
-  const treeProvider = new GradleTreeProvider();
+  const treeProvider = new GradleTreeProvider(context.extensionPath);
   const treeView = vscode.window.createTreeView('kbGradleProjects', {
     treeDataProvider: treeProvider,
     showCollapseAll: true,
@@ -904,6 +914,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
     vscode.commands.registerCommand('kb.gradle.showOutput', () => {
       output.show(true);
     }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void importAllGradleFolders(context, output, treeProvider);
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       const changed = logChangedGradleConfiguration(output, e);
       if (changed.length > 0) {
@@ -959,6 +972,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
       return; // Already handled by onDidSaveTextDocument
     }
     output.appendLine(`\n[KB Gradle] Build configuration ${kind} externally: ${uri.fsPath}`);
+
+    // When a Gradle build file is newly created (e.g. Maven -> Gradle refactor) or all Gradle build
+    // files are removed, immediately update sidebar visibility & import without blocking on manual-save mode.
+    if (kind === 'created') {
+      const discovered = resolveConfiguredProjectDirs();
+      const hasUntrackedProject = discovered.some((dir) => !lastGoodWorkspaces.has(path.resolve(dir)));
+      if (hasUntrackedProject) {
+        void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', true);
+        void importAllGradleFolders(context, output, treeProvider);
+        return;
+      }
+    } else if (kind === 'deleted') {
+      const discovered = resolveConfiguredProjectDirs();
+      if (discovered.length === 0) {
+        treeProvider.setWorkspaces([]);
+        void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', false);
+        return;
+      }
+    }
+
     const mode = getSyncTriggerMode();
     if (mode === 'never') {
       return;
@@ -976,7 +1009,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
   watcher.onDidDelete((uri) => handleExternalBuildFileEvent(uri, 'deleted'));
   context.subscriptions.push(watcher);
 
-  await importAllGradleFolders(context, output, treeProvider);
+  // Set sidebar visibility synchronously so activate() never blocks VS Code's Activity Bar / View
+  // rendering while Gradle Tooling API imports run in the background.
+  const initialGradleDirs = resolveConfiguredProjectDirs();
+  void vscode.commands.executeCommand('setContext', 'kb.gradle.hasProjects', initialGradleDirs.length > 0);
+  if (initialGradleDirs.length > 0) {
+    void importAllGradleFolders(context, output, treeProvider);
+  } else {
+    treeProvider.setWorkspaces([]);
+  }
   return {
     apiVersion: 1,
     prepareMainLaunch: (request) => prepareMainLaunch(request, runnerHelpers),

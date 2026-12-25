@@ -29,6 +29,8 @@
     "Other"
   ],
   "activationEvents": [
+    "onLanguage:java",
+    "onLanguage:kotlin",
     "workspaceContains:**/pom.xml"
   ],
   "extensionDependencies": [
@@ -41,7 +43,7 @@
         {
           "id": "kb-maven",
           "title": "KB Maven",
-          "icon": "resources/maven.svg"
+          "icon": "resources/activitybar-maven.svg"
         }
       ]
     },
@@ -58,117 +60,186 @@
       {
         "command": "kb.maven.linkProject",
         "title": "Link Maven Project",
-        "icon": "$(add)"
+        "icon": {
+          "light": "resources/icons/actions/light/add.svg",
+          "dark": "resources/icons/actions/dark/add.svg"
+        }
       },
       {
         "command": "kb.maven.refreshWorkspace",
         "title": "Reload All Maven Projects",
-        "icon": "$(refresh)"
+        "icon": {
+          "light": "resources/icons/actions/light/refresh.svg",
+          "dark": "resources/icons/actions/dark/refresh.svg"
+        }
       },
       {
         "command": "kb.maven.executeGoal",
         "title": "Execute Maven Goal...",
-        "icon": "$(terminal)"
+        "icon": {
+          "light": "resources/icons/actions/light/mavenGoal.svg",
+          "dark": "resources/icons/actions/dark/mavenGoal.svg"
+        }
       },
       {
         "command": "kb.maven.stopBuild",
         "title": "Stop Running Maven Build",
-        "icon": "$(debug-stop)"
+        "icon": {
+          "light": "resources/icons/actions/light/stop.svg",
+          "dark": "resources/icons/actions/dark/stop.svg"
+        }
       },
       {
         "command": "kb.maven.downloadSources",
         "title": "Download Sources",
-        "icon": "$(cloud-download)"
+        "icon": {
+          "light": "resources/icons/actions/light/download.svg",
+          "dark": "resources/icons/actions/dark/download.svg"
+        }
       },
       {
         "command": "kb.maven.toggleOffline",
         "title": "Toggle Offline Mode (-o)",
-        "icon": "$(cloud-offline)"
+        "icon": {
+          "light": "resources/icons/actions/light/toggleOfflineMode.svg",
+          "dark": "resources/icons/actions/dark/toggleOfflineMode.svg"
+        }
       },
       {
         "command": "kb.maven.runGoal",
         "title": "Run Maven Goal",
-        "icon": "$(play)"
+        "icon": {
+          "light": "resources/icons/actions/light/run.svg",
+          "dark": "resources/icons/actions/dark/run.svg"
+        }
       },
       {
         "command": "kb.maven.toggleSkipTests",
         "title": "Toggle Skip Tests (-DskipTests)",
-        "icon": "$(debug-step-over)"
+        "icon": {
+          "light": "resources/icons/actions/light/showIgnored.svg",
+          "dark": "resources/icons/actions/dark/showIgnored.svg"
+        }
       },
       {
         "command": "kb.maven.toggleProfile",
         "title": "Toggle Maven Profile",
-        "icon": "$(check)"
+        "icon": {
+          "light": "resources/icons/actions/light/greenCheckmark.svg",
+          "dark": "resources/icons/actions/dark/greenCheckmark.svg"
+        }
       },
       {
         "command": "kb.maven.openPom",
         "title": "Open pom.xml",
-        "icon": "$(go-to-file)"
+        "icon": {
+          "light": "resources/icons/actions/light/open.svg",
+          "dark": "resources/icons/actions/dark/open.svg"
+        }
       },
       {
         "command": "kb.maven.generateSources",
         "title": "Generate Sources and Update Folders",
-        "icon": "$(folder-active)"
+        "icon": {
+          "light": "resources/icons/actions/light/updateFolders.svg",
+          "dark": "resources/icons/actions/dark/updateFolders.svg"
+        }
       },
       {
         "command": "kb.maven.showEffectivePom",
         "title": "Show Effective POM",
-        "icon": "$(file-code)"
+        "icon": {
+          "light": "resources/icons/actions/light/xml.svg",
+          "dark": "resources/icons/actions/dark/xml.svg"
+        }
       },
       {
         "command": "kb.maven.openSettings",
         "title": "Open Maven Settings",
-        "icon": "$(settings-gear)"
+        "icon": {
+          "light": "resources/icons/actions/light/settings.svg",
+          "dark": "resources/icons/actions/dark/settings.svg"
+        }
       },
       {
         "command": "kb.maven.toggleBasicPhases",
         "title": "Toggle Basic Maven Phases",
-        "icon": "$(list-filter)"
+        "icon": {
+          "light": "resources/icons/actions/light/filter.svg",
+          "dark": "resources/icons/actions/dark/filter.svg"
+        }
       },
       {
         "command": "kb.maven.collapseAll",
         "title": "Collapse All",
-        "icon": "$(collapse-all)"
+        "icon": {
+          "light": "resources/icons/actions/light/collapseAll.svg",
+          "dark": "resources/icons/actions/dark/collapseAll.svg"
+        }
       },
       {
         "command": "kb.maven.openRepository",
         "title": "Open Maven Repository",
-        "icon": "$(link-external)"
+        "icon": {
+          "light": "resources/icons/actions/light/externalLink.svg",
+          "dark": "resources/icons/actions/dark/externalLink.svg"
+        }
       },
       {
         "command": "kb.maven.copyRepositoryUrl",
         "title": "Copy Repository URL",
-        "icon": "$(copy)"
+        "icon": {
+          "light": "resources/icons/actions/light/copy.svg",
+          "dark": "resources/icons/actions/dark/copy.svg"
+        }
       },
       {
         "command": "kb.maven.runPluginGoal",
         "title": "Run Maven Plugin Goal",
-        "icon": "$(play)"
+        "icon": {
+          "light": "resources/icons/actions/light/run.svg",
+          "dark": "resources/icons/actions/dark/run.svg"
+        }
       },
       {
         "command": "kb.maven.analyzeDependencies",
         "title": "Analyze Maven Dependencies",
-        "icon": "$(graph)"
+        "icon": {
+          "light": "resources/icons/actions/light/dependencyAnalyzer.svg",
+          "dark": "resources/icons/actions/dark/dependencyAnalyzer.svg"
+        }
       },
       {
         "command": "kb.maven.showDependencyGraph",
         "title": "Show Maven Dependency Graph",
-        "icon": "$(type-hierarchy-sub)"
+        "icon": {
+          "light": "resources/icons/actions/light/showAsTree.svg",
+          "dark": "resources/icons/actions/dark/showAsTree.svg"
+        }
       },
       {
         "command": "kb.maven.ignoreProject",
         "title": "Ignore Maven Project",
-        "icon": "$(eye-closed)"
+        "icon": {
+          "light": "resources/icons/actions/light/hide.svg",
+          "dark": "resources/icons/actions/dark/hide.svg"
+        }
       },
       {
         "command": "kb.maven.unignoreProject",
         "title": "Unignore Maven Project",
-        "icon": "$(eye)"
+        "icon": {
+          "light": "resources/icons/actions/light/show.svg",
+          "dark": "resources/icons/actions/dark/show.svg"
+        }
       },
       {
         "command": "kb.maven.toggleGroupModules",
         "title": "Toggle Group Modules by Directory",
-        "icon": "$(folder)"
+        "icon": {
+          "light": "resources/icons/actions/light/groupByModule.svg",
+          "dark": "resources/icons/actions/dark/groupByModule.svg"
+        }
       },
       {
         "command": "kb.maven.setBeforeBuildGoal",
@@ -185,12 +256,18 @@
       {
         "command": "kb.maven.createGoalTask",
         "title": "Create Maven Goal Task",
-        "icon": "$(tasklist)"
+        "icon": {
+          "light": "resources/icons/actions/light/listFiles.svg",
+          "dark": "resources/icons/actions/dark/listFiles.svg"
+        }
       },
       {
         "command": "kb.maven.showOutput",
         "title": "Show KB Maven Output",
-        "icon": "$(output)"
+        "icon": {
+          "light": "resources/icons/actions/light/openInToolWindow.svg",
+          "dark": "resources/icons/actions/dark/openInToolWindow.svg"
+        }
       }
     ],
     "menus": {

@@ -85,6 +85,42 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
   private workspaces: WorkspaceContext[] = [];
   private offlineMode = false;
 
+  constructor(private readonly extensionPath?: string) {}
+
+  private customIcon(name: string, fallback: vscode.ThemeIcon): vscode.TreeItem['iconPath'] {
+    if (!this.extensionPath) {
+      return fallback;
+    }
+    return {
+      light: vscode.Uri.file(
+        path.join(this.extensionPath, 'resources', 'icons', 'light', `${name}.svg`)
+      ),
+      dark: vscode.Uri.file(
+        path.join(this.extensionPath, 'resources', 'icons', 'dark', `${name}.svg`)
+      ),
+    };
+  }
+
+  private countTasksForFolder(element: {
+    context: WorkspaceContext;
+    module: ModuleInfo;
+    isRoot?: boolean;
+  }): number {
+    if (!element.isRoot) {
+      return element.module.tasks?.length ?? 0;
+    }
+    const names = new Set<string>();
+    for (const t of element.module.tasks ?? []) {
+      names.add(t.name);
+    }
+    for (const m of element.context.modules ?? []) {
+      for (const t of m.tasks ?? []) {
+        names.add(t.name);
+      }
+    }
+    return names.size;
+  }
+
   setWorkspaces(contexts: WorkspaceContext[]): void {
     this.workspaces = contexts;
     this.onDidChangeTreeDataEmitter.fire(undefined);
@@ -118,14 +154,14 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
             : '';
           const errLine = element.context.syncError || 'Gradle sync failed';
           item.tooltip = `${element.context.projectRoot}${lastTime}\nError: ${errLine}`;
-          item.iconPath = new vscode.ThemeIcon(
+          item.iconPath = this.customIcon(
             'warning',
-            new vscode.ThemeColor('problemsWarningIcon.foreground')
+            new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'))
           );
         } else {
           item.description = this.offlineMode ? 'Gradle (--offline)' : 'Gradle';
           item.tooltip = element.context.projectRoot;
-          item.iconPath = new vscode.ThemeIcon('project');
+          item.iconPath = this.customIcon('gradle', new vscode.ThemeIcon('project'));
         }
         item.contextValue = 'gradleWorkspace';
         return item;
@@ -143,9 +179,9 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
           : '';
         item.tooltip = `${err}${lastTime}\n\nClick to view KB Gradle output.`;
-        item.iconPath = new vscode.ThemeIcon(
+        item.iconPath = this.customIcon(
           'warning',
-          new vscode.ThemeColor('problemsWarningIcon.foreground')
+          new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'))
         );
         item.command = {
           command: 'kb.gradle.showOutput',
@@ -162,27 +198,28 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         const unresolved = hasUnresolvedOutput(element.module) ? ' · 输出目录未解析' : '';
         item.description = `${depCount} deps${unresolved}`;
         item.tooltip = element.module.rootDir;
-        item.iconPath = new vscode.ThemeIcon('symbol-module');
+        item.iconPath = this.customIcon('gradle', new vscode.ThemeIcon('symbol-module'));
         item.contextValue = 'gradleModule';
         return item;
       }
       case 'tasksFolder': {
         const label = element.isRoot ? 'Tasks (Global)' : 'Tasks';
         const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
-        item.iconPath = new vscode.ThemeIcon('checklist');
+        item.description = `${this.countTasksForFolder(element)}`;
+        item.iconPath = this.customIcon('taskGroup', new vscode.ThemeIcon('checklist'));
         return item;
       }
       case 'taskGroup': {
         const item = new vscode.TreeItem(element.group, vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${element.tasks.length}`;
-        item.iconPath = new vscode.ThemeIcon('folder');
+        item.iconPath = this.customIcon('taskGroup', new vscode.ThemeIcon('folder'));
         return item;
       }
       case 'task': {
         const item = new vscode.TreeItem(element.task.name, vscode.TreeItemCollapsibleState.None);
-        item.description = element.isRoot ? element.task.name : element.task.path;
+        item.description = element.isRoot ? '' : element.task.path;
         item.tooltip = element.task.description || element.task.path;
-        item.iconPath = new vscode.ThemeIcon('gear');
+        item.iconPath = this.customIcon('task', new vscode.ThemeIcon('gear'));
         item.contextValue = 'gradleTask';
         item.command = {
           command: 'kb.gradle.runTask',
@@ -195,13 +232,13 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         const count = dependencyCount(element.module);
         const item = new vscode.TreeItem('Dependencies', vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${count}`;
-        item.iconPath = new vscode.ThemeIcon('library');
+        item.iconPath = this.customIcon('libraryFolder', new vscode.ThemeIcon('library'));
         return item;
       }
       case 'depGroup': {
         const item = new vscode.TreeItem(element.name, vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${element.dependencies.length}`;
-        item.iconPath = new vscode.ThemeIcon('folder-library');
+        item.iconPath = this.customIcon('libraryFolder', new vscode.ThemeIcon('folder-library'));
         return item;
       }
       case 'unresolvedGroup': {
@@ -209,7 +246,10 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           + unresolvedDependencies(element.module).length;
         const item = new vscode.TreeItem('Unresolved', vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${count}`;
-        item.iconPath = new vscode.ThemeIcon('warning');
+        item.iconPath = this.customIcon(
+          'warning',
+          new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'))
+        );
         return item;
       }
       case 'diagnostic': {
@@ -219,7 +259,10 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         );
         item.description = element.diagnostic.message;
         item.tooltip = element.diagnostic.message;
-        item.iconPath = new vscode.ThemeIcon('warning');
+        item.iconPath = this.customIcon(
+          'warning',
+          new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'))
+        );
         return item;
       }
       case 'depNode': {
@@ -234,7 +277,9 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         const scope = element.dep.scope ? `[${element.dep.scope}]` : '';
         item.description = isProjectDependency ? `project ${scope}`.trim() : scope;
         item.tooltip = element.dep.jarPath || label;
-        item.iconPath = new vscode.ThemeIcon(element.dep.sourceJarPath ? 'file-code' : 'file-zip');
+        item.iconPath = isProjectDependency
+          ? this.customIcon('gradle', new vscode.ThemeIcon('symbol-module'))
+          : this.customIcon('library', new vscode.ThemeIcon('file-zip'));
         return item;
       }
       case 'dep': {
@@ -243,14 +288,14 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           vscode.TreeItemCollapsibleState.None
         );
         item.tooltip = element.jarPath;
-        item.iconPath = new vscode.ThemeIcon('file-zip');
+        item.iconPath = this.customIcon('library', new vscode.ThemeIcon('file-zip'));
         return item;
       }
       case 'sourcesFolder': {
         const count = element.module.sourceRoots.length + element.module.testSourceRoots.length;
         const item = new vscode.TreeItem('Source Roots', vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${count}`;
-        item.iconPath = new vscode.ThemeIcon('folder-opened');
+        item.iconPath = this.customIcon('folder', new vscode.ThemeIcon('folder-opened'));
         return item;
       }
       case 'sourceRoot': {
@@ -260,7 +305,10 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         );
         item.description = element.isTest ? 'test' : 'main';
         item.tooltip = element.dirPath;
-        item.iconPath = new vscode.ThemeIcon(element.isTest ? 'beaker' : 'code');
+        item.iconPath = this.customIcon(
+          element.isTest ? 'testRoot' : 'sourceRoot',
+          new vscode.ThemeIcon(element.isTest ? 'beaker' : 'code')
+        );
         return item;
       }
     }
@@ -303,7 +351,30 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
           { kind: 'sourcesFolder', module: element.module },
         ];
       case 'tasksFolder': {
-        const tasks = element.module.tasks ?? [];
+        let tasks = element.module.tasks ?? [];
+        if (element.isRoot) {
+          // Match IDEA's root Tasks node: include root tasks plus unique task names from subprojects
+          // (running an unqualified task like `build`, `clean`, or `test` at root runs it across all subprojects).
+          const byName = new Map<string, BuildTaskInfo>();
+          for (const t of tasks) {
+            if (!byName.has(t.name)) {
+              byName.set(t.name, t);
+            }
+          }
+          for (const m of element.context.modules ?? []) {
+            for (const t of m.tasks ?? []) {
+              if (!byName.has(t.name)) {
+                byName.set(t.name, {
+                  name: t.name,
+                  path: t.name,
+                  group: t.group,
+                  description: t.description,
+                });
+              }
+            }
+          }
+          tasks = Array.from(byName.values());
+        }
         const groups = new Map<string, BuildTaskInfo[]>();
         for (const t of tasks) {
           const g = t.group || 'other';

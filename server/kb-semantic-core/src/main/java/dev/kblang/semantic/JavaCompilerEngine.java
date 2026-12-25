@@ -2717,13 +2717,16 @@ public class JavaCompilerEngine {
                 continue;
             }
             if (imp.endsWith(".*")) {
-                String pkgRel = imp.substring(0, imp.length() - 2).replace('.', '/');
+                String wildcardTarget = imp.substring(0, imp.length() - 2);
+                String pkgRel = wildcardTarget.replace('.', '/');
                 for (Path root : srcRoots) {
                     Path dir = root.resolve(pkgRel);
                     if (Files.isDirectory(dir)) {
                         enqueueReferencedSiblingFilesInDir(dir, sourceText, visited, queue);
                     }
                 }
+                // Also support wildcard imports of nested types (e.g. `import com.foo.Outer.*;`).
+                enqueueWorkspaceTypeSource(wildcardTarget, srcRoots, visited, queue);
             } else {
                 enqueueWorkspaceTypeSource(imp, srcRoots, visited, queue);
             }
@@ -2985,9 +2988,62 @@ public class JavaCompilerEngine {
         boolean parseErrorsPresent = false;
         boolean annotationProcessingFallback = false;
         try {
+            Set<URI> excludedCompanionUris = new java.util.LinkedHashSet<>();
             parsedUnits = task.parse();
             parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
+            // In javac, a parse/syntax error in ANY compilationUnit OR lazily-loaded SOURCE_PATH file
+            // aborts annotation processing (Lombok) for ALL compilationUnits — including a completely valid
+            // targetUri (and its nested @Data classes). Drop any broken non-target files from compilationUnits
+            // and hide them from SOURCE_PATH (so javac falls back to compiled .class if available) and retry.
+            if (hasLiveProcessors && !parseErrorsPresent && compilationUnits.size() > 1) {
+                Set<URI> brokenParseUris = collectParseErrorUrisExcluding(diagnostics, targetUri);
+                if (!brokenParseUris.isEmpty()) {
+                    excludedCompanionUris.addAll(brokenParseUris);
+                    List<JavaFileObject> cleanUnits = compilationUnits.stream()
+                            .filter(u -> !excludedCompanionUris.contains(normalizeUri(u.toUri())))
+                            .toList();
+                    if (!cleanUnits.isEmpty()) {
+                        compilationUnits = new ArrayList<>(cleanUnits);
+                        fileManager = new InMemorySourceFileManager(
+                                baseFileManager, documentSnapshot, kotlinStubs, excludedCompanionUris
+                        );
+                        diagnostics = new DiagnosticCollector<>();
+                        task = (JavacTask) compiler.getTask(
+                                null, fileManager, diagnostics, options, null, compilationUnits
+                        );
+                        parsedUnits = task.parse();
+                        parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
+                    }
+                }
+            }
             task.analyze();
+            if (hasLiveProcessors && !parseErrorsPresent) {
+                for (int retry = 0; retry < 2; retry++) {
+                    Set<URI> lazyBrokenUris = collectAptBlockingErrorUrisExcluding(diagnostics, targetUri);
+                    lazyBrokenUris.removeAll(excludedCompanionUris);
+                    if (lazyBrokenUris.isEmpty()) {
+                        break;
+                    }
+                    excludedCompanionUris.addAll(lazyBrokenUris);
+                    List<JavaFileObject> cleanUnits = compilationUnits.stream()
+                            .filter(u -> !excludedCompanionUris.contains(normalizeUri(u.toUri())))
+                            .toList();
+                    if (cleanUnits.isEmpty()) {
+                        break;
+                    }
+                    compilationUnits = new ArrayList<>(cleanUnits);
+                    fileManager = new InMemorySourceFileManager(
+                            baseFileManager, documentSnapshot, kotlinStubs, excludedCompanionUris
+                    );
+                    diagnostics = new DiagnosticCollector<>();
+                    task = (JavacTask) compiler.getTask(
+                            null, fileManager, diagnostics, options, null, compilationUnits
+                    );
+                    parsedUnits = task.parse();
+                    parseErrorsPresent = hasParseErrorsForUri(diagnostics, targetUri);
+                    task.analyze();
+                }
+            }
         } catch (Throwable aptFailure) {
             if (allowClosedFsRetry && isClosedFileSystemException(aptFailure)) {
                 StandardJavaFileManager stale = workspaceFileManagers.remove(wsKey);
@@ -3309,9 +3365,10 @@ public class JavaCompilerEngine {
     private static final class InMemorySourceFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
         private final Map<URI, String> openDocuments;
         private final Map<String, VirtualJavaStub> kotlinStubs;
+        private final Set<URI> excludedSourceUris;
 
         InMemorySourceFileManager(StandardJavaFileManager fileManager, Map<URI, String> openDocuments) {
-            this(fileManager, openDocuments, Map.of());
+            this(fileManager, openDocuments, Map.of(), Set.of());
         }
 
         InMemorySourceFileManager(
@@ -3319,9 +3376,19 @@ public class JavaCompilerEngine {
                 Map<URI, String> openDocuments,
                 Map<String, VirtualJavaStub> kotlinStubs
         ) {
+            this(fileManager, openDocuments, kotlinStubs, Set.of());
+        }
+
+        InMemorySourceFileManager(
+                StandardJavaFileManager fileManager,
+                Map<URI, String> openDocuments,
+                Map<String, VirtualJavaStub> kotlinStubs,
+                Set<URI> excludedSourceUris
+        ) {
             super(fileManager);
             this.openDocuments = openDocuments;
             this.kotlinStubs = kotlinStubs != null ? kotlinStubs : Map.of();
+            this.excludedSourceUris = excludedSourceUris != null ? excludedSourceUris : Set.of();
         }
 
         @Override
@@ -3334,6 +3401,13 @@ public class JavaCompilerEngine {
                 }
             }
             JavaFileObject jfo = super.getJavaFileForInput(location, className, kind);
+            if (location == StandardLocation.SOURCE_PATH
+                    && kind == JavaFileObject.Kind.SOURCE
+                    && jfo != null
+                    && !excludedSourceUris.isEmpty()
+                    && excludedSourceUris.contains(normalizeUri(jfo.toUri()))) {
+                return null;
+            }
             return wrapIfInMemory(jfo, kind);
         }
 
@@ -3353,6 +3427,12 @@ public class JavaCompilerEngine {
             }
             List<JavaFileObject> wrapped = new ArrayList<>();
             for (JavaFileObject jfo : base) {
+                if (location == StandardLocation.SOURCE_PATH
+                        && jfo.getKind() == JavaFileObject.Kind.SOURCE
+                        && !excludedSourceUris.isEmpty()
+                        && excludedSourceUris.contains(normalizeUri(jfo.toUri()))) {
+                    continue;
+                }
                 wrapped.add(wrapIfInMemory(jfo, jfo.getKind()));
             }
             if (includeStubs) {
@@ -4679,6 +4759,7 @@ public class JavaCompilerEngine {
                 }
                 return buildMemberCompletions(
                         resolved.session(),
+                        resolved.receiverPath(),
                         resolved.typeElement(),
                         resolved.isTypeQualifier(),
                         lineIdx,
@@ -4745,6 +4826,7 @@ public class JavaCompilerEngine {
 
     private List<CompletionItem> buildMemberCompletions(
             AnalysisSession session,
+            TreePath receiverPath,
             TypeElement owner,
             boolean staticOnly,
             int lineIdx,
@@ -4753,6 +4835,7 @@ public class JavaCompilerEngine {
             boolean hasExistingParens
     ) {
         Elements elements = session.elements;
+        TypeElement callSiteTopLevel = findTopLevelEnclosingType(session, receiverPath);
         String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
         List<CompletionItem> items = new ArrayList<>();
         Set<String> seen = new java.util.HashSet<>();
@@ -4766,10 +4849,12 @@ public class JavaCompilerEngine {
         );
 
         for (Element member : elements.getAllMembers(owner)) {
-            if (member.getModifiers().contains(Modifier.PRIVATE)) {
+            if (member.getModifiers().contains(Modifier.PRIVATE)
+                    && !isSameTopLevelType(callSiteTopLevel, member)) {
                 continue;
             }
-            if (staticOnly && !member.getModifiers().contains(Modifier.STATIC)) {
+            boolean isNestedType = member instanceof TypeElement;
+            if (staticOnly && !isNestedType && !member.getModifiers().contains(Modifier.STATIC)) {
                 continue;
             }
             String name = member.getSimpleName().toString();
@@ -4833,6 +4918,21 @@ public class JavaCompilerEngine {
                 item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, name)));
                 item.setSortText(sortText(rankScore, name));
                 (isTypoMatch ? typoItems : rankedItems).add(new RankedMember(item, rankScore));
+            } else if (staticOnly && member instanceof TypeElement nestedType) {
+                if (!seen.add("T:" + name)) {
+                    continue;
+                }
+                CompletionItem item = new CompletionItem(name);
+                item.setKind(switch (nestedType.getKind()) {
+                    case INTERFACE -> CompletionItemKind.Interface;
+                    case ENUM -> CompletionItemKind.Enum;
+                    default -> CompletionItemKind.Class;
+                });
+                item.setDetail(nestedType.getQualifiedName().toString());
+                item.setFilterText(isTypoMatch ? prefix : name);
+                item.setTextEdit(Either.forLeft(new TextEdit(replaceRange, name)));
+                item.setSortText(sortText(rankScore, name));
+                (isTypoMatch ? typoItems : rankedItems).add(new RankedMember(item, rankScore));
             }
         }
 
@@ -4847,6 +4947,47 @@ public class JavaCompilerEngine {
             items.add(ranked.item());
         }
         return items;
+    }
+
+    private static TypeElement findTopLevelEnclosingType(AnalysisSession session, TreePath path) {
+        if (session == null || path == null) {
+            return null;
+        }
+        TreePath cur = path;
+        TypeElement enclosing = null;
+        while (cur != null) {
+            if (cur.getLeaf() instanceof ClassTree) {
+                Element el = session.trees.getElement(cur);
+                if (el instanceof TypeElement te) {
+                    enclosing = topLevelTypeOf(te);
+                    if (enclosing != null) {
+                        return enclosing;
+                    }
+                }
+            }
+            cur = cur.getParentPath();
+        }
+        return enclosing;
+    }
+
+    private static TypeElement topLevelTypeOf(Element element) {
+        TypeElement top = element instanceof TypeElement te ? te : null;
+        Element cur = element != null ? element.getEnclosingElement() : null;
+        while (cur != null) {
+            if (cur instanceof TypeElement te) {
+                top = te;
+            }
+            cur = cur.getEnclosingElement();
+        }
+        return top;
+    }
+
+    private static boolean isSameTopLevelType(TypeElement callSiteTopLevel, Element member) {
+        if (callSiteTopLevel == null || member == null) {
+            return false;
+        }
+        TypeElement memberTop = topLevelTypeOf(member);
+        return memberTop != null && memberTop.getQualifiedName().contentEquals(callSiteTopLevel.getQualifiedName());
     }
 
     private static final int TYPO_MATCH_SCORE_BASE = 20_000;
@@ -5057,6 +5198,62 @@ public class JavaCompilerEngine {
             }
         }
         return false;
+    }
+
+    private static Set<URI> collectParseErrorUrisExcluding(
+            DiagnosticCollector<JavaFileObject> diagnostics,
+            URI targetUri
+    ) {
+        Set<URI> broken = new java.util.LinkedHashSet<>();
+        for (Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+            if (d.getKind() == Diagnostic.Kind.ERROR && d.getSource() != null) {
+                URI uri = normalizeUri(d.getSource().toUri());
+                if (!uri.equals(targetUri)) {
+                    broken.add(uri);
+                }
+            }
+        }
+        return broken;
+    }
+
+    private static Set<URI> collectAptBlockingErrorUrisExcluding(
+            DiagnosticCollector<JavaFileObject> diagnostics,
+            URI targetUri
+    ) {
+        Set<URI> broken = new java.util.LinkedHashSet<>();
+        for (Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+            if (d.getKind() != Diagnostic.Kind.ERROR || d.getSource() == null) {
+                continue;
+            }
+            URI uri = normalizeUri(d.getSource().toUri());
+            if (uri.equals(targetUri)) {
+                continue;
+            }
+            String code = d.getCode();
+            if (isSyntaxErrorCode(code)
+                    || "compiler.err.class.public.should.be.in.file".equals(code)
+                    || "compiler.err.duplicate.class".equals(code)) {
+                broken.add(uri);
+            }
+        }
+        return broken;
+    }
+
+    private static boolean isSyntaxErrorCode(String code) {
+        if (code == null) {
+            return false;
+        }
+        return code.startsWith("compiler.err.expected")
+                || code.startsWith("compiler.err.illegal.")
+                || code.startsWith("compiler.err.unclosed.")
+                || code.startsWith("compiler.err.premature.eof")
+                || code.startsWith("compiler.err.eof.")
+                || code.equals("compiler.err.not.stmt")
+                || code.equals("compiler.err.orphaned")
+                || code.equals("compiler.err.empty.char.lit")
+                || code.equals("compiler.err.mod.not.allowed.here")
+                || code.startsWith("compiler.err.invalid.meth.decl")
+                || code.startsWith("compiler.err.class.interface.");
     }
 
     /**
@@ -6667,6 +6864,7 @@ public class JavaCompilerEngine {
                 }
 
                 boolean isThisQualifier = "this".equals(receiverPath.getLeaf().toString());
+                TypeElement callSiteTopLevel = findTopLevelEnclosingType(session, receiverPath);
                 List<Element> candidates = new ArrayList<>();
                 if (isThisQualifier) {
                     candidates.addAll(typeElement.getEnclosedElements());
@@ -6676,7 +6874,8 @@ public class JavaCompilerEngine {
                     if (member.getKind() != ElementKind.METHOD) {
                         continue;
                     }
-                    if (!isThisQualifier && member.getModifiers().contains(Modifier.PRIVATE)) {
+                    if (!isThisQualifier && member.getModifiers().contains(Modifier.PRIVATE)
+                            && !isSameTopLevelType(callSiteTopLevel, member)) {
                         continue;
                     }
                     String mName = member.getSimpleName().toString();
