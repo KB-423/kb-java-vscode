@@ -79,4 +79,33 @@ class MavenSettingsParserTest {
         assertEquals("2.0.16", props.getProperty("slf4j.version"));
         assertEquals("1.2.3", props.getProperty("custom.version"));
     }
+
+    @Test
+    void mirrorOfRespectsNegatedRepositoryExclusions(@TempDir Path tempDir) throws Exception {
+        Path settingsFile = tempDir.resolve("settings.xml");
+        Files.writeString(settingsFile, """
+                <settings>
+                  <mirrors>
+                    <mirror>
+                      <id>public-mirror</id>
+                      <mirrorOf>*,!internal-repo</mirrorOf>
+                      <url>https://mirror.example.com/public</url>
+                    </mirror>
+                  </mirrors>
+                </settings>
+                """);
+
+        MavenSettingsParser.ParsedSettings parsed = MavenSettingsParser.parse(settingsFile);
+        RemoteRepository central = new RemoteRepository.Builder(
+                "central", "default", "https://repo.maven.apache.org/maven2/"
+        ).build();
+        RemoteRepository internal = new RemoteRepository.Builder(
+                "internal-repo", "default", "https://nexus.corp.local/releases/"
+        ).build();
+
+        List<RemoteRepository> effective = MavenSettingsParser.applyMirrors(List.of(central, internal), parsed);
+        assertEquals(2, effective.size());
+        assertEquals("https://mirror.example.com/public", effective.get(0).getUrl());
+        assertEquals("https://nexus.corp.local/releases/", effective.get(1).getUrl());
+    }
 }

@@ -74,13 +74,33 @@ public final class UnifiedWorkspaceService implements WorkspaceService {
         }
         return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).thenApply(v -> {
             Map<String, List<TextEdit>> mergedChanges = new LinkedHashMap<>();
+            List<org.eclipse.lsp4j.jsonrpc.messages.Either<org.eclipse.lsp4j.TextDocumentEdit, org.eclipse.lsp4j.ResourceOperation>> mergedDocChanges = new ArrayList<>();
+            boolean hasDocChanges = false;
             for (CompletableFuture<WorkspaceEdit> f : futures) {
                 WorkspaceEdit edit = f.join();
-                if (edit != null && edit.getChanges() != null) {
+                if (edit == null) {
+                    continue;
+                }
+                if (edit.getDocumentChanges() != null && !edit.getDocumentChanges().isEmpty()) {
+                    hasDocChanges = true;
+                    mergedDocChanges.addAll(edit.getDocumentChanges());
+                }
+                if (edit.getChanges() != null) {
                     for (Map.Entry<String, List<TextEdit>> e : edit.getChanges().entrySet()) {
                         mergedChanges.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).addAll(e.getValue());
                     }
                 }
+            }
+            if (hasDocChanges) {
+                for (Map.Entry<String, List<TextEdit>> e : mergedChanges.entrySet()) {
+                    mergedDocChanges.add(Either.forLeft(new org.eclipse.lsp4j.TextDocumentEdit(
+                            new org.eclipse.lsp4j.VersionedTextDocumentIdentifier(e.getKey(), null),
+                            e.getValue()
+                    )));
+                }
+                WorkspaceEdit unified = new WorkspaceEdit();
+                unified.setDocumentChanges(mergedDocChanges);
+                return unified;
             }
             return mergedChanges.isEmpty() ? null : new WorkspaceEdit(mergedChanges);
         });
@@ -97,8 +117,18 @@ public final class UnifiedWorkspaceService implements WorkspaceService {
         List<CompletableFuture<Either<List<? extends SymbolInformation>, List<? extends WorkspaceSymbol>>>> futures =
                 new ArrayList<>(loaded.size());
         for (LanguagePlugin plugin : loaded) {
-            futures.add(plugin.languageServer().getWorkspaceService().symbol(params)
-                    .exceptionally(err -> Either.forLeft(List.of())));
+            try {
+                CompletableFuture<Either<List<? extends SymbolInformation>, List<? extends WorkspaceSymbol>>> f =
+                        plugin.languageServer().getWorkspaceService().symbol(params);
+                if (f != null) {
+                    futures.add(f.exceptionally(err -> Either.forLeft(List.of())));
+                }
+            } catch (Exception e) {
+                System.err.println("[kb-jvm-server] workspace/symbol failed for " + plugin.id() + ": " + e.getMessage());
+            }
+        }
+        if (futures.isEmpty()) {
+            return CompletableFuture.completedFuture(Either.forLeft(List.of()));
         }
         return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).thenApply(v -> {
             List<SymbolInformation> merged = new ArrayList<>();
@@ -106,6 +136,17 @@ public final class UnifiedWorkspaceService implements WorkspaceService {
                 Either<List<? extends SymbolInformation>, List<? extends WorkspaceSymbol>> res = f.join();
                 if (res != null && res.isLeft() && res.getLeft() != null) {
                     merged.addAll(res.getLeft());
+                } else if (res != null && res.isRight() && res.getRight() != null) {
+                    for (WorkspaceSymbol ws : res.getRight()) {
+                        if (ws != null && ws.getLocation() != null && ws.getLocation().isLeft()) {
+                            SymbolInformation si = new SymbolInformation();
+                            si.setName(ws.getName());
+                            si.setKind(ws.getKind());
+                            si.setContainerName(ws.getContainerName());
+                            si.setLocation(ws.getLocation().getLeft());
+                            merged.add(si);
+                        }
+                    }
                 }
             }
             return Either.forLeft(merged);

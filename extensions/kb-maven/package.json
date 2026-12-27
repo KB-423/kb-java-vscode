@@ -56,6 +56,12 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "kbMavenProjects",
+        "contents": "No Maven projects loaded.\n[Link Maven Project](command:kb.maven.linkProject)\n[Unignore Maven Project](command:kb.maven.unignoreProject)"
+      }
+    ],
     "commands": [
       {
         "command": "kb.maven.linkProject",
@@ -454,6 +460,25 @@
           "type": "boolean",
           "default": false,
           "description": "Run Maven import and goals in offline mode (-o)."
+        },
+        "kb.maven.syncOnBuildFileChange": {
+          "type": "string",
+          "enum": ["manual", "all", "prompt", "never"],
+          "enumDescriptions": [
+            "Sync automatically only on manual save (Ctrl+S); ignore editor auto-saves and prompt on external changes.",
+            "Sync automatically on any save (manual or auto-save) and external pom.xml changes.",
+            "Prompt before syncing whenever a pom.xml changes.",
+            "Never auto-sync or prompt on pom.xml changes; sync only on startup or manual reload."
+          ],
+          "default": "manual",
+          "description": "When to trigger Maven workspace sync after editing pom.xml."
+        },
+        "kb.maven.syncDebounceMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 200,
+          "maximum": 10000,
+          "description": "Debounce delay in milliseconds before running or prompting a Maven sync after pom.xml changes."
         },
         "kb.maven.showBasicPhases": {
           "type": "boolean",

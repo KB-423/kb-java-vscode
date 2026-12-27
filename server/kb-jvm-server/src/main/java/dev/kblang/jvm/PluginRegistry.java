@@ -129,8 +129,35 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
                 null,
                 plugin
         );
-        plugins.put(plugin.id(), rp);
+        RegisteredPlugin previous = plugins.put(plugin.id(), rp);
+        closePreviousPlugin(previous);
         initializeLoadedPlugin(plugin);
+    }
+
+    private void closePreviousPlugin(RegisteredPlugin previous) {
+        if (previous == null) {
+            return;
+        }
+        LanguagePlugin inst = previous.instance;
+        if (inst != null) {
+            try {
+                java.util.concurrent.CompletableFuture<Object> sf = inst.languageServer().shutdown();
+                if (sf != null) {
+                    sf.get(2, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                inst.close();
+            } catch (Exception ignored) {
+            }
+        }
+        if (previous.classLoader != null) {
+            try {
+                previous.classLoader.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     public void registerBuiltin(
@@ -154,7 +181,8 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
             if (s != null && !s.isBlank()) schemes.add(s.toLowerCase(Locale.ROOT));
         }
         RegisteredPlugin rp = new RegisteredPlugin(id, null, null, langs, exts, schemes, factory, null);
-        plugins.put(id, rp);
+        RegisteredPlugin previous = plugins.put(id, rp);
+        closePreviousPlugin(previous);
         if (!lazy) {
             ensureLoaded(rp);
         }
@@ -182,7 +210,8 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
         RegisteredPlugin rp = new RegisteredPlugin(
                 params.getPluginId(), dir, params.getMainClass(), langs, exts, schemes, null, null
         );
-        plugins.put(rp.id, rp);
+        RegisteredPlugin previous = plugins.put(rp.id, rp);
+        closePreviousPlugin(previous);
         System.err.println("[kb-jvm-server] Registered plugin '" + rp.id + "' (lazy=" + params.isLazy()
                 + ", langs=" + langs + ", exts=" + exts + ")");
         if (!params.isLazy()) {
@@ -315,10 +344,17 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
             LanguagePlugin inst = rp.instance;
             if (inst != null) {
                 try {
-                    inst.languageServer().shutdown();
-                    inst.close();
+                    java.util.concurrent.CompletableFuture<Object> shutdownFuture = inst.languageServer().shutdown();
+                    if (shutdownFuture != null) {
+                        shutdownFuture.get(2, java.util.concurrent.TimeUnit.SECONDS);
+                    }
                 } catch (Exception e) {
                     System.err.println("[kb-jvm-server] shutdown error for " + rp.id + ": " + e.getMessage());
+                }
+                try {
+                    inst.close();
+                } catch (Exception e) {
+                    System.err.println("[kb-jvm-server] close error for " + rp.id + ": " + e.getMessage());
                 }
             }
             if (rp.classLoader != null) {
@@ -332,6 +368,7 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
             exec.shutdownNow();
         }
         executors.clear();
+        sharedJarIndex.trimMemory();
     }
 
     private LanguagePlugin ensureLoaded(RegisteredPlugin rp) {
@@ -343,30 +380,44 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
             if (rp.instance != null) {
                 return rp.instance;
             }
+            PluginClassLoader loader = null;
+            LanguagePlugin loaded = null;
             try {
                 long t0 = System.nanoTime();
                 if (rp.factory != null) {
-                    LanguagePlugin loaded = rp.factory.get();
-                    rp.instance = loaded;
+                    loaded = rp.factory.get();
                     initializeLoadedPlugin(loaded);
+                    rp.instance = loaded;
                     long ms = (System.nanoTime() - t0) / 1_000_000;
                     System.err.println("[kb-jvm-server] Initialized built-in module '" + rp.id + "' in " + ms + "ms");
                     return loaded;
                 }
                 URL[] urls = collectJarUrls(rp.pluginDir);
-                PluginClassLoader loader = new PluginClassLoader(
+                loader = new PluginClassLoader(
                         "kb-plugin-" + rp.id, urls, PluginRegistry.class.getClassLoader()
                 );
-                LanguagePlugin loaded = instantiatePlugin(loader, rp.mainClass);
+                loaded = instantiatePlugin(loader, rp.mainClass);
+                initializeLoadedPlugin(loaded);
                 rp.classLoader = loader;
                 rp.instance = loaded;
-                initializeLoadedPlugin(loaded);
                 long ms = (System.nanoTime() - t0) / 1_000_000;
                 System.err.println("[kb-jvm-server] Loaded plugin '" + rp.id + "' in " + ms + "ms (" + urls.length + " JARs)");
                 return loaded;
             } catch (Exception e) {
                 System.err.println("[kb-jvm-server] Failed to load plugin '" + rp.id + "': " + e.getMessage());
                 e.printStackTrace(System.err);
+                if (loaded != null) {
+                    try {
+                        loaded.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (loader != null) {
+                    try {
+                        loader.close();
+                    } catch (IOException ignored) {
+                    }
+                }
                 return null;
             }
         }
@@ -386,9 +437,12 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
         for (Map.Entry<URI, String> entry : documentStore.snapshotOpenDocuments().entrySet()) {
             String uriStr = entry.getKey().toString();
             String lower = uriStr.toLowerCase(Locale.ROOT);
-            boolean matches = plugin.supportedExtensions().stream().anyMatch(lower::endsWith);
-            if (matches) {
-                String langId = documentStore.getLanguageId(entry.getKey())
+            Optional<String> storedLangId = documentStore.getLanguageId(entry.getKey());
+            boolean matchesLang = storedLangId.isPresent()
+                    && plugin.supportedLanguageIds().stream().anyMatch(id -> id.equalsIgnoreCase(storedLangId.get()));
+            boolean matchesExt = plugin.supportedExtensions().stream().anyMatch(lower::endsWith);
+            if (matchesLang || matchesExt) {
+                String langId = storedLangId
                         .orElseGet(() -> plugin.supportedLanguageIds().stream().findFirst().orElse(""));
                 plugin.languageServer().getTextDocumentService().didOpen(
                         new DidOpenTextDocumentParams(new TextDocumentItem(uriStr, langId, 1, entry.getValue()))

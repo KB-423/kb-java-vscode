@@ -60,11 +60,19 @@ final class KotlinJavaStubGenerator {
             SharedDocumentStore docs,
             KotlinCompilerEngine engine
     ) {
-        if (module == null || module.getSourceRoots() == null) {
+        if (module == null) {
+            return List.of();
+        }
+        List<String> roots = new ArrayList<>();
+        if (module.getSourceRoots() != null) roots.addAll(module.getSourceRoots());
+        if (module.getGeneratedSourceRoots() != null) roots.addAll(module.getGeneratedSourceRoots());
+        if (module.getTestSourceRoots() != null) roots.addAll(module.getTestSourceRoots());
+        if (module.getTestGeneratedSourceRoots() != null) roots.addAll(module.getTestGeneratedSourceRoots());
+        if (roots.isEmpty()) {
             return List.of();
         }
         List<VirtualJavaStub> stubs = new ArrayList<>();
-        for (String rootStr : module.getSourceRoots()) {
+        for (String rootStr : roots) {
             Path root = Path.of(rootStr);
             if (!Files.isDirectory(root)) continue;
             try (Stream<Path> walk = Files.walk(root)) {

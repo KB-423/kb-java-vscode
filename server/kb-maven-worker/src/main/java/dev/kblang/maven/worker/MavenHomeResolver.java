@@ -101,18 +101,27 @@ final class MavenHomeResolver {
             }
             builder.redirectErrorStream(true);
             Process process = builder.start();
+            // Drain stdout/stderr concurrently BEFORE waitFor to prevent OS pipe buffer deadlocks
+            // (e.g. when mvnw downloads a Maven distribution on first run).
+            java.util.concurrent.CompletableFuture<String> outputFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                try (InputStream input = process.getInputStream()) {
+                    return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+                } catch (Exception e) {
+                    return "";
+                }
+            });
             boolean exited = process.waitFor(30, TimeUnit.SECONDS);
             if (!exited) {
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
                 process.destroyForcibly();
+                outputFuture.cancel(true);
                 return null;
             }
             if (process.exitValue() != 0) {
+                outputFuture.cancel(true);
                 return null;
             }
-            String output;
-            try (InputStream input = process.getInputStream()) {
-                output = new String(input.readAllBytes(), StandardCharsets.UTF_8);
-            }
+            String output = outputFuture.get(5, TimeUnit.SECONDS);
             Matcher matcher = MAVEN_HOME_PATTERN.matcher(output);
             if (matcher.find()) {
                 return fromPath(Path.of(matcher.group(1).trim()), source);
@@ -124,13 +133,9 @@ final class MavenHomeResolver {
 
     private static Path wrapperExecutable(Path projectRoot) {
         Path root = projectRoot.toAbsolutePath().normalize();
-        for (String name : List.of(isWindows() ? "mvnw.cmd" : "mvnw", "mvnw", "mvnw.cmd")) {
-            Path candidate = root.resolve(name);
-            if (Files.isRegularFile(candidate)) {
-                return candidate;
-            }
-        }
-        return null;
+        String name = isWindows() ? "mvnw.cmd" : "mvnw";
+        Path candidate = root.resolve(name);
+        return Files.isRegularFile(candidate) ? candidate : null;
     }
 
     private static List<String> executableCandidates() {

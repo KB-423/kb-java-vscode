@@ -222,24 +222,40 @@ public final class JavaCodeFormatter {
         if (needsIndentRewrite || cfg.trimTrailingWhitespace()) {
             String[] lines = result.split("\n", -1);
             StringBuilder sb = new StringBuilder(result.length());
+            boolean inTextBlock = false;
             for (int i = 0; i < lines.length; i++) {
                 if (i > 0) sb.append('\n');
                 String line = lines[i];
-                if (cfg.trimTrailingWhitespace()) {
-                    line = line.stripTrailing();
-                }
-                if (needsIndentRewrite && !line.isEmpty()) {
-                    int spaces = 0;
-                    while (spaces < line.length() && line.charAt(spaces) == ' ') {
-                        spaces++;
+                boolean startedInTextBlock = inTextBlock;
+                // Count unescaped triple-quote delimiters to track Java 15+ text blocks
+                int pos = 0;
+                while ((pos = line.indexOf("\"\"\"", pos)) >= 0) {
+                    int backslashes = 0;
+                    for (int b = pos - 1; b >= 0 && line.charAt(b) == '\\'; b--) {
+                        backslashes++;
                     }
-                    if (spaces > 0) {
-                        int levels = spaces / baseIndent;
-                        int rem = spaces % baseIndent;
-                        String prefix = useTabs
-                                ? "\t".repeat(levels) + " ".repeat(rem)
-                                : " ".repeat(levels * targetIndent + rem);
-                        line = prefix + line.substring(spaces);
+                    if ((backslashes & 1) == 0) {
+                        inTextBlock = !inTextBlock;
+                    }
+                    pos += 3;
+                }
+                if (!startedInTextBlock) {
+                    if (cfg.trimTrailingWhitespace()) {
+                        line = line.stripTrailing();
+                    }
+                    if (needsIndentRewrite && !line.isEmpty()) {
+                        int spaces = 0;
+                        while (spaces < line.length() && line.charAt(spaces) == ' ') {
+                            spaces++;
+                        }
+                        if (spaces > 0) {
+                            int levels = spaces / baseIndent;
+                            int rem = spaces % baseIndent;
+                            String prefix = useTabs
+                                    ? "\t".repeat(levels) + " ".repeat(rem)
+                                    : " ".repeat(levels * targetIndent + rem);
+                            line = prefix + line.substring(spaces);
+                        }
                     }
                 }
                 sb.append(line);

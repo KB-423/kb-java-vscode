@@ -120,7 +120,7 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
     private static final Set<String> IGNORED_PREFIXES = [
         'jacoco', 'checkstyle', 'spotbugs', 'pmd', 'detekt', 'ktlint',
         'kotlinCompiler', 'kotlinNative', 'kotlinScriptDef', 'zinc',
-        'incrementalScala'
+        'incrementalScala', 'androidLint', 'lint', 'androidJdkImage', 'androidApis'
     ] as Set
 
     private static final Set<String> IGNORED_EXACT = [
@@ -170,10 +170,28 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
             }
         }
 
+        def isAndroidProject = project.plugins.hasPlugin('com.android.base') ||
+            project.plugins.hasPlugin('com.android.application') ||
+            project.plugins.hasPlugin('com.android.library') ||
+            project.plugins.hasPlugin('com.android.dynamic-feature') ||
+            project.plugins.hasPlugin('com.android.test') ||
+            project.extensions.findByName('android') != null
+
         def configurationsOut = []
         project.configurations.each { Configuration configuration ->
             if (!configuration.canBeResolved) {
                 return
+            }
+            if (isAndroidProject) {
+                // AGP Tooling API v2 models (BasicAndroidProject, AndroidProject, VariantDependencies)
+                // already provide authoritative source sets, variants, classpaths, and dependencies.
+                // Only inspect non-empty annotation processor / kapt configurations for supplemental data,
+                // avoiding configuration-time resolution of androidLintTool, androidJdkImage, etc.
+                def lower = configuration.name.toLowerCase(Locale.ROOT)
+                def isProcessorConfig = lower.contains('annotationprocessor') || lower == 'kapt' || lower.startsWith('kapt')
+                if (!isProcessorConfig || configuration.allDependencies.isEmpty()) {
+                    return
+                }
             }
             def binding = boundConfigs[configuration.name]
             if (binding == null && isIgnoredToolConfiguration(configuration.name)) {
@@ -307,8 +325,14 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
             view.artifacts.artifacts.each { artifact ->
                 def component = artifact.id.componentIdentifier
                 if (component instanceof ProjectComponentIdentifier) {
+                    def buildPath = null
+                    try {
+                        buildPath = component.build?.buildPath
+                    } catch (Throwable ignored) {
+                    }
                     entries << [
                         kind: 'PROJECT',
+                        buildPath: buildPath,
                         projectPath: component.projectPath,
                         file: artifact.file?.absolutePath
                     ]

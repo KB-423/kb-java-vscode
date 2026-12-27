@@ -419,10 +419,12 @@ final class JavaImportManager {
             if (startPos < 0 || endPos <= startPos) {
                 continue;
             }
-            int startLine = (int) Math.max(0, lm.getLineNumber(startPos) - 1);
-            int startCol = (int) Math.max(0, lm.getColumnNumber(startPos) - 1);
-            int endLine = (int) Math.max(startLine, lm.getLineNumber(endPos) - 1);
-            int endCol = (int) Math.max(0, lm.getColumnNumber(endPos) - 1);
+            Position startPosObj = JavaCompilerEngine.offsetToPosition(lm, startPos);
+            Position endPosObj = JavaCompilerEngine.offsetToPosition(lm, endPos);
+            int startLine = startPosObj.getLine();
+            int startCol = startPosObj.getCharacter();
+            int endLine = Math.max(startLine, endPosObj.getLine());
+            int endCol = endPosObj.getCharacter();
 
             // Skip import lines that already have a javac error (e.g. missing package/class)
             if (errorLines != null && errorLines.contains(startLine)) {
@@ -525,10 +527,12 @@ final class JavaImportManager {
             if (startPos < 0 || endPos <= startPos) {
                 return null;
             }
-            int startLine = (int) Math.max(0, lm.getLineNumber(startPos) - 1);
-            int startCol = (int) Math.max(0, lm.getColumnNumber(startPos) - 1);
-            int endLine = (int) Math.max(startLine, lm.getLineNumber(endPos) - 1);
-            int endCol = (int) Math.max(0, lm.getColumnNumber(endPos) - 1);
+            Position startPosObj = JavaCompilerEngine.offsetToPosition(lm, startPos);
+            Position endPosObj = JavaCompilerEngine.offsetToPosition(lm, endPos);
+            int startLine = startPosObj.getLine();
+            int startCol = startPosObj.getCharacter();
+            int endLine = Math.max(startLine, endPosObj.getLine());
+            int endCol = endPosObj.getCharacter();
             if (errorLines != null && errorLines.contains(startLine)) {
                 return null;
             }

@@ -68,18 +68,111 @@
             "storage.type.annotation.java"
           ]
         }
+      },
+      {
+        "language": "kotlin",
+        "scopes": {
+          "annotation": [
+            "storage.type.annotation.kotlin"
+          ]
+        }
       }
     ],
     "breakpoints": [
       {
         "language": "java"
+      },
+      {
+        "language": "kotlin"
       }
     ],
+    "views": {
+      "explorer": [
+        {
+          "id": "kbJavaProjects",
+          "name": "Java Projects",
+          "when": "kb.java.hasProjects"
+        },
+        {
+          "id": "kbJavaExternalLibraries",
+          "name": "External Libraries",
+          "when": "kb.java.hasProjects"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "kb.java.openDecompiledClass",
         "title": "Open Decompiled Java",
         "category": "KB Java"
+      },
+      {
+        "command": "kb.java.openLibraryEntry",
+        "title": "Open Library Entry",
+        "category": "KB Java"
+      },
+      {
+        "command": "kb.java.revealInJavaProjects",
+        "title": "Locate in Java Projects",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/locate.svg",
+          "dark": "resources/icons/actions/dark/locate.svg"
+        }
+      },
+      {
+        "command": "kb.java.refreshJavaProjects",
+        "title": "Refresh Java Projects",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/refresh.svg",
+          "dark": "resources/icons/actions/dark/refresh.svg"
+        }
+      },
+      {
+        "command": "kb.java.collapseJavaProjects",
+        "title": "Collapse All",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/collapseAll.svg",
+          "dark": "resources/icons/actions/dark/collapseAll.svg"
+        }
+      },
+      {
+        "command": "kb.java.revealInExternalLibraries",
+        "title": "Locate in External Libraries",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/locate.svg",
+          "dark": "resources/icons/actions/dark/locate.svg"
+        }
+      },
+      {
+        "command": "kb.java.switchDependencyProject",
+        "title": "Switch Project",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/projectStructure.svg",
+          "dark": "resources/icons/actions/dark/projectStructure.svg"
+        }
+      },
+      {
+        "command": "kb.java.refreshExternalLibraries",
+        "title": "Refresh External Libraries",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/refresh.svg",
+          "dark": "resources/icons/actions/dark/refresh.svg"
+        }
+      },
+      {
+        "command": "kb.java.collapseExternalLibraries",
+        "title": "Collapse All",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/collapseAll.svg",
+          "dark": "resources/icons/actions/dark/collapseAll.svg"
+        }
       }
     ],
     "menus": {
@@ -90,11 +183,55 @@
           "group": "navigation@10"
         }
       ],
+      "editor/title": [
+        {
+          "command": "kb.java.revealInJavaProjects",
+          "when": "resourceScheme == file && (editorLangId == java || editorLangId == kotlin) && kb.java.hasProjects",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kb.java.revealInExternalLibraries",
+          "when": "resourceScheme == kb-jar || resourceScheme == kb-kt-jar",
+          "group": "navigation@1"
+        }
+      ],
       "editor/title/context": [
         {
           "command": "kb.java.openDecompiledClass",
           "when": "resourceExtname == .class",
           "group": "navigation@10"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "kb.java.switchDependencyProject",
+          "when": "view == kbJavaProjects && kb.java.hasMultipleProjects",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kb.java.refreshJavaProjects",
+          "when": "view == kbJavaProjects",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kb.java.collapseJavaProjects",
+          "when": "view == kbJavaProjects",
+          "group": "navigation@3"
+        },
+        {
+          "command": "kb.java.switchDependencyProject",
+          "when": "view == kbJavaExternalLibraries && kb.java.hasMultipleProjects",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kb.java.refreshExternalLibraries",
+          "when": "view == kbJavaExternalLibraries",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kb.java.collapseExternalLibraries",
+          "when": "view == kbJavaExternalLibraries",
+          "group": "navigation@3"
         }
       ]
     },
@@ -198,7 +335,7 @@
       {
         "type": "kb-java",
         "label": "KB Java",
-        "languages": ["java"],
+        "languages": ["java", "kotlin"],
         "configurationAttributes": {
           "launch": {
             "required": ["mainClass"],
@@ -280,7 +417,7 @@
       {
         "type": "java",
         "label": "Java (KB Java)",
-        "languages": ["java"],
+        "languages": ["java", "kotlin"],
         "configurationAttributes": {
           "launch": {
             "required": ["mainClass"],

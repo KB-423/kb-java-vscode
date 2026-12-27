@@ -476,6 +476,95 @@ async function verifyExtensionHostWiring() {
     assert(Array.isArray(dslItems) && dslItems.some((i) => String(i.label).includes('implementation')),
       'Groovy DSL completion inside dependencies{} must suggest implementation');
 
+    // Verify Gradle Kotlin DSL (.gradle.kts) Go-to-Definition for libs.versions.toml
+    const ktsDefEntry = definitionProviders.find((p) =>
+      Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/*.gradle.kts')
+    );
+    const tomlDefEntry = definitionProviders.find((p) =>
+      !Array.isArray(p.selector) && p.selector?.pattern === '**/gradle/libs.versions.toml'
+    );
+    assert(ktsDefEntry && tomlDefEntry,
+      'kb-gradle must register definition providers for **/*.gradle.kts and **/gradle/libs.versions.toml');
+
+    const ktsProjectDir = path.join(tempDir, 'kts-catalog-test');
+    fs.mkdirSync(path.join(ktsProjectDir, 'gradle'), { recursive: true });
+    fs.writeFileSync(path.join(ktsProjectDir, 'settings.gradle.kts'), 'rootProject.name = "kts-catalog-test"\n');
+    const tomlPath = path.join(ktsProjectDir, 'gradle', 'libs.versions.toml');
+    const tomlLines = [
+      '[versions]',
+      'spring-boot = "3.4.0"',
+      '',
+      '[libraries]',
+      'spring-boot-starter = { module = "org.springframework.boot:spring-boot-starter", version.ref = "spring-boot" }',
+      '',
+      '[bundles]',
+      'web = ["spring-boot-starter"]',
+      '',
+      '[plugins]',
+      'kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version = "2.1.0" }',
+    ];
+    fs.writeFileSync(tomlPath, tomlLines.join('\n') + '\n');
+    const ktsFilePath = path.join(ktsProjectDir, 'build.gradle.kts');
+    const ktsLines = [
+      'plugins {',
+      '    alias(libs.plugins.kotlin.jvm)',
+      '}',
+      'val bootVer = libs.versions.spring.boot.get()',
+      'dependencies {',
+      '    implementation(libs.spring.boot.starter)',
+      '    implementation(libs.bundles.web)',
+      '}',
+    ];
+    fs.writeFileSync(ktsFilePath, ktsLines.join('\n') + '\n');
+    const makeMockDoc = (filePath, lang, lines) => ({
+      uri: { fsPath: filePath, path: filePath, scheme: 'file', toString: () => `file://${filePath}` },
+      fileName: filePath,
+      languageId: lang,
+      lineCount: lines.length,
+      lineAt: (l) => ({ text: lines[l] ?? '' }),
+      getText: (r) => {
+        if (!r) return lines.join('\n');
+        return (lines[r.start.line] ?? '').slice(r.start.character, r.end.character);
+      },
+      getWordRangeAtPosition: (pos, re = /[A-Za-z0-9_.-]+/) => {
+        const line = lines[pos.line] ?? '';
+        const g = new RegExp(re.source, 'g');
+        let match;
+        while ((match = g.exec(line)) !== null) {
+          const start = match.index;
+          const end = start + match[0].length;
+          if (pos.character >= start && pos.character <= end) {
+            return { start: { line: pos.line, character: start }, end: { line: pos.line, character: end } };
+          }
+        }
+        return undefined;
+      },
+    });
+    const mockKtsDoc = makeMockDoc(ktsFilePath, 'kotlin', ktsLines);
+    const pluginLoc = await ktsDefEntry.provider.provideDefinition(mockKtsDoc, { line: 1, character: 25 });
+    assert(pluginLoc?.uri?.fsPath === tomlPath && pluginLoc.range.start.line === 10,
+      `KTS libs.plugins.kotlin.jvm should jump to line 10, got ${JSON.stringify(pluginLoc)}`);
+    const verLoc = await ktsDefEntry.provider.provideDefinition(mockKtsDoc, { line: 3, character: 30 });
+    assert(verLoc?.uri?.fsPath === tomlPath && verLoc.range.start.line === 1,
+      `KTS libs.versions.spring.boot.get() should jump to line 1, got ${JSON.stringify(verLoc)}`);
+    const libLoc = await ktsDefEntry.provider.provideDefinition(mockKtsDoc, { line: 5, character: 30 });
+    assert(libLoc?.uri?.fsPath === tomlPath && libLoc.range.start.line === 4,
+      `KTS libs.spring.boot.starter should jump to line 4, got ${JSON.stringify(libLoc)}`);
+    const bundleLoc = await ktsDefEntry.provider.provideDefinition(mockKtsDoc, { line: 6, character: 30 });
+    assert(bundleLoc?.uri?.fsPath === tomlPath && bundleLoc.range.start.line === 7,
+      `KTS libs.bundles.web should jump to line 7, got ${JSON.stringify(bundleLoc)}`);
+
+    // Verify inside libs.versions.toml: version.ref -> [versions], bundle item -> [libraries]
+    const mockTomlDoc = makeMockDoc(tomlPath, 'toml', tomlLines);
+    const refCol = tomlLines[4].indexOf('spring-boot"');
+    const refLoc = await tomlDefEntry.provider.provideDefinition(mockTomlDoc, { line: 4, character: refCol + 2 });
+    assert(refLoc?.uri?.fsPath === tomlPath && refLoc.range.start.line === 1,
+      `TOML version.ref should jump to [versions] line 1, got ${JSON.stringify(refLoc)}`);
+    const bItemCol = tomlLines[7].indexOf('spring-boot-starter');
+    const bItemLoc = await tomlDefEntry.provider.provideDefinition(mockTomlDoc, { line: 7, character: bItemCol + 2 });
+    assert(bItemLoc?.uri?.fsPath === tomlPath && bItemLoc.range.start.line === 4,
+      `TOML bundle item should jump to [libraries] line 4, got ${JSON.stringify(bItemLoc)}`);
+
     // Verify kb-maven pom.xml ${xx.version} hover, definition (parent inheritance), and completion
     const pomHoverEntry = hoverProviders.find((p) =>
       Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/pom.xml')

@@ -16,10 +16,17 @@ import java.util.concurrent.CompletableFuture;
 
 public class GradleServerImpl implements BuildAnalyzerRpc {
     private final GradleProjectImporter importer = new GradleProjectImporter();
+    private final java.util.concurrent.ExecutorService importExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "kb-gradle-import");
+                t.setDaemon(true);
+                return t;
+            });
 
     @Override
     public CompletableFuture<WorkspaceContext> importProject(ImportProjectParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        org.gradle.tooling.CancellationTokenSource cts = org.gradle.tooling.GradleConnector.newCancellationTokenSource();
+        CompletableFuture<WorkspaceContext> future = CompletableFuture.supplyAsync(() -> {
             if (params == null || params.getRootDir() == null || params.getRootDir().isBlank()) {
                 throw new ResponseErrorException(new ResponseError(
                         ResponseErrorCode.InvalidParams, "rootDir is required", null));
@@ -32,15 +39,23 @@ public class GradleServerImpl implements BuildAnalyzerRpc {
             }
             System.err.println("[kb-gradle-server] Importing project: " + rootDir);
             try {
-                WorkspaceContext ctx = importer.importProject(rootDir, params);
+                WorkspaceContext ctx = importer.importProject(rootDir, params, cts.token());
                 System.err.println("[kb-gradle-server] Imported " + ctx.getModules().size() + " module(s)"
                         + (ctx.isFromCache() ? " [cache]" : "") + " in " + ctx.getImportDurationMs() + "ms");
                 return ctx;
             } catch (Exception e) {
                 e.printStackTrace(System.err);
-                throw new java.util.concurrent.CompletionException(e);
+                throw new java.util.concurrent.CompletionException(new ResponseErrorException(new ResponseError(
+                        ResponseErrorCode.InternalError,
+                        "Failed to import Gradle project: " + e.getMessage(), null)));
+            }
+        }, importExecutor);
+        future.whenComplete((r, err) -> {
+            if (future.isCancelled()) {
+                cts.cancel();
             }
         });
+        return future;
     }
 
     @Override

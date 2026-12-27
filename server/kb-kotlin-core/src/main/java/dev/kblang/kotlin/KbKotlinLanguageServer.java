@@ -80,6 +80,7 @@ public class KbKotlinLanguageServer implements LanguageServer, LanguageClientAwa
     public CompletableFuture<Object> shutdown() {
         this.exitCode = 0;
         textDocumentService.shutdown();
+        engine.shutdown();
         return CompletableFuture.completedFuture(null);
     }
 

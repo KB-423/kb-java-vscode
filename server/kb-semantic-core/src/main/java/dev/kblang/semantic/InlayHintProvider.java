@@ -44,6 +44,9 @@ public final class InlayHintProvider {
     }
 
     public static List<InlayHint> provide(JavaCompilerEngine engine, URI fileUri, Range requestedRange) {
+        if ("none".equalsIgnoreCase(engine.getInlayHintsParameterNames())) {
+            return List.of();
+        }
         URI normalized = Path.of(fileUri).toAbsolutePath().normalize().toUri();
         try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) {
@@ -51,7 +54,9 @@ public final class InlayHintProvider {
             }
             CompilationUnitTree targetUnit = null;
             for (CompilationUnitTree u : session.units()) {
-                if (Path.of(u.getSourceFile().toUri()).toAbsolutePath().normalize().toUri().equals(normalized)) {
+                URI uUri = u.getSourceFile().toUri();
+                if ("file".equalsIgnoreCase(uUri.getScheme())
+                        && Path.of(uUri).toAbsolutePath().normalize().toUri().equals(normalized)) {
                     targetUnit = u;
                     break;
                 }

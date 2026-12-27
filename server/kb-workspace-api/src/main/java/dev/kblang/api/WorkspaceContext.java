@@ -177,7 +177,9 @@ public class WorkspaceContext {
                 && Objects.equals(availableProfiles, that.availableProfiles)
                 && Objects.equals(activeProfiles, that.activeProfiles)
                 && Objects.equals(effectiveLocalRepository, that.effectiveLocalRepository)
-                && Objects.equals(repositories, that.repositories);
+                && Objects.equals(repositories, that.repositories)
+                && Objects.equals(scriptClasspath, that.scriptClasspath)
+                && Objects.equals(kotlinDslScripts, that.kotlinDslScripts);
     }
 
     @Override
@@ -191,7 +193,9 @@ public class WorkspaceContext {
                 availableProfiles,
                 activeProfiles,
                 effectiveLocalRepository,
-                repositories
+                repositories,
+                scriptClasspath,
+                kotlinDslScripts
         );
     }
 }

@@ -77,6 +77,12 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "kbGradleProjects",
+        "contents": "No Gradle projects loaded.\n[Link Gradle Project](command:kb.gradle.linkProject)"
+      }
+    ],
     "commands": [
       {
         "command": "kb.gradle.linkProject",
@@ -227,6 +233,14 @@
           "type": "string",
           "default": "",
           "description": "JVM options for Gradle Daemon and task execution (e.g. -Xmx2g)."
+        },
+        "kb.gradle.properties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "boolean"]
+          },
+          "default": {},
+          "description": "Gradle project properties passed as -P<key>=<value> to both Gradle project sync and task execution (e.g. {\"useIntranetNexus\": \"true\"})."
         },
         "kb.gradle.offline": {
           "type": "boolean",

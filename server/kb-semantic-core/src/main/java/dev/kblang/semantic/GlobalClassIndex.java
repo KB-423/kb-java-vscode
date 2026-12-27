@@ -41,11 +41,12 @@ public class GlobalClassIndex {
     ) {
     }
 
-    private final Map<String, ClassEntry> workspaceClasses = new ConcurrentHashMap<>();
-    private final Map<String, ClassEntry> jarClasses = new ConcurrentHashMap<>();
+    private volatile Map<String, ClassEntry> workspaceClasses = Map.of();
+    private volatile Map<String, ClassEntry> jarClasses = Map.of();
     private final Map<String, ClassEntry> jdkClasses = new ConcurrentHashMap<>();
-    private final Map<Path, Map<String, ClassEntry>> sourceRootClasses = new ConcurrentHashMap<>();
-    private final Map<Path, Map<String, ClassEntry>> jarFileClasses = new ConcurrentHashMap<>();
+    private volatile Map<Path, Map<String, ClassEntry>> sourceRootClasses = Map.of();
+    private volatile Map<Path, Map<String, ClassEntry>> jarFileClasses = Map.of();
+    private final Object reindexLock = new Object();
     private volatile SharedJarIndex sharedJarIndex = DiskBackedSharedJarIndex.defaultInstance();
     private volatile boolean jdkIndexed = false;
 
@@ -105,14 +106,12 @@ public class GlobalClassIndex {
             }
         }
 
-        workspaceClasses.clear();
-        workspaceClasses.putAll(newWs);
-        jarClasses.clear();
-        jarClasses.putAll(newJars);
-        sourceRootClasses.clear();
-        sourceRootClasses.putAll(newBySourceRoot);
-        jarFileClasses.clear();
-        jarFileClasses.putAll(newByJar);
+        synchronized (reindexLock) {
+            this.workspaceClasses = java.util.Collections.unmodifiableMap(newWs);
+            this.jarClasses = java.util.Collections.unmodifiableMap(newJars);
+            this.sourceRootClasses = java.util.Collections.unmodifiableMap(newBySourceRoot);
+            this.jarFileClasses = java.util.Collections.unmodifiableMap(newByJar);
+        }
     }
 
     private static void indexSourceRoots(

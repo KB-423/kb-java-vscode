@@ -14,6 +14,12 @@ import java.util.concurrent.CompletionException;
 
 public class MavenServerImpl implements BuildAnalyzerRpc {
     private final MavenProjectImporter importer = new MavenProjectImporter();
+    private final java.util.concurrent.ExecutorService importExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "kb-maven-import");
+                t.setDaemon(true);
+                return t;
+            });
 
     @Override
     public CompletableFuture<WorkspaceContext> importProject(ImportProjectParams params) {
@@ -40,7 +46,7 @@ public class MavenServerImpl implements BuildAnalyzerRpc {
                         ResponseErrorCode.InternalError,
                         "Failed to import Maven project: " + e.getMessage(), null)));
             }
-        });
+        }, importExecutor);
     }
 
     @Override

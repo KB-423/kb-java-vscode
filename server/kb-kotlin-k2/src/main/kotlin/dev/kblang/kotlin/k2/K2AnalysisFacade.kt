@@ -31,6 +31,7 @@ import org.jetbrains.kotlin.analysis.api.symbols.KaConstructorSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaDeclarationSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaEnumEntrySymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaFunctionSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.KaKotlinPropertySymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaLocalVariableSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaNamedClassSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaNamedFunctionSymbol
@@ -110,6 +111,8 @@ class K2AnalysisFacade private constructor(
         private val psiLock = Any()
         private var sharedPsiDisposable: Disposable? = null
         private var sharedPsiFactory: KtPsiFactory? = null
+        private val SYNTHETIC_PARAM_NAME = Regex("^p\\d+$")
+        private val jrtPackageModuleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
         private fun createPathBoundVirtualFile(path: Path, content: String): LightVirtualFile {
             val normalizedPath = path.toAbsolutePath().normalize().toString().replace('\\', '/')
@@ -199,8 +202,14 @@ class K2AnalysisFacade private constructor(
                                 platform = jvmPlatform
                                 moduleName = modSpec.name
                                 for (root in modSpec.sourceRoots) {
-                                    if (!Files.exists(root)) continue
                                     val normRoot = root.toAbsolutePath().normalize()
+                                    if (!Files.exists(normRoot)) {
+                                        val ov = overrides[normRoot]
+                                        if (ov != null) {
+                                            addSourceVirtualFile(createPathBoundVirtualFile(normRoot, ov))
+                                        }
+                                        continue
+                                    }
                                     val hasOverrideUnderRoot = overrides.keys.any { it.startsWith(normRoot) }
                                     if (!hasOverrideUnderRoot) {
                                         addSourceRoot(normRoot)
@@ -242,9 +251,15 @@ class K2AnalysisFacade private constructor(
                                         }
                                     }
                                 }
+                                val androidSdkJars = modSpec.binaryRoots.filter {
+                                    Files.exists(it) && it.fileName?.toString() == "android.jar"
+                                }
+                                for (androidJar in androidSdkJars) {
+                                    addRegularDependency(getOrAddLibrary(androidJar))
+                                }
                                 addRegularDependency(jdkModule)
                                 for (bin in modSpec.binaryRoots) {
-                                    if (Files.exists(bin)) {
+                                    if (Files.exists(bin) && bin.fileName?.toString() != "android.jar") {
                                         addRegularDependency(getOrAddLibrary(bin))
                                     }
                                 }
@@ -262,10 +277,16 @@ class K2AnalysisFacade private constructor(
 
                         for (scriptSpec in spec.scripts) {
                             val normScript = scriptSpec.scriptFile.toAbsolutePath().normalize()
-                            if (!Files.isRegularFile(normScript)) continue
-                            val vf = coreApplicationEnvironment.localFileSystem
-                            .findFileByNioFile(normScript) ?: continue
-                            val ktFile = PsiManager.getInstance(project).findFile(vf) as? KtFile ?: continue
+                            val ovScript = overrides[normScript]
+                            val ktFile = if (ovScript != null) {
+                                val vf = createPathBoundVirtualFile(normScript, ovScript)
+                                PsiManager.getInstance(project).findFile(vf) as? KtFile
+                            } else {
+                                if (!Files.isRegularFile(normScript)) continue
+                                val vf = coreApplicationEnvironment.localFileSystem
+                                    .findFileByNioFile(normScript) ?: continue
+                                PsiManager.getInstance(project).findFile(vf) as? KtFile
+                            } ?: continue
                             scriptKtFiles[normScript] = ktFile
                             addModule(buildKtScriptModule {
                                 platform = jvmPlatform
@@ -415,13 +436,16 @@ class K2AnalysisFacade private constructor(
     offset: Int,
     prefix: String
     ): List<K2ScopeCandidate> {
-        val original = findKtFile(filePath) ?: return emptyList()
-        val baseText = unsavedContent ?: original.text
+        val baseText = synchronized(sessionLock) {
+            if (closed) return emptyList()
+            val original = findKtFile(filePath) ?: return emptyList()
+            unsavedContent ?: original.text
+        }
         val clamped = offset.coerceIn(0, baseText.length)
         val dummyText = baseText.substring(0, clamped) + "__kbDummy" + baseText.substring(clamped)
         val lowerPrefix = prefix.lowercase()
 
-        return withAnalyzedFile(filePath, dummyText, emptyList()) { ktFile ->
+        return withAnalyzedFile(filePath, dummyText, emptyList(), cacheCopy = false) { ktFile ->
             val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile emptyList()
             val qualified: KtQualifiedExpression =
             PsiTreeUtil.getParentOfType(leaf, KtDotQualifiedExpression::class.java, false)
@@ -480,12 +504,15 @@ class K2AnalysisFacade private constructor(
         unsavedContent: String?,
         offset: Int
     ): Set<String> {
-        val original = findKtFile(filePath) ?: return emptySet()
-        val baseText = unsavedContent ?: original.text
+        val baseText = synchronized(sessionLock) {
+            if (closed) return emptySet()
+            val original = findKtFile(filePath) ?: return emptySet()
+            unsavedContent ?: original.text
+        }
         val clamped = offset.coerceIn(0, baseText.length)
         val dummyText = baseText.substring(0, clamped) + "kbDummyIdent" + baseText.substring(clamped)
 
-        return withAnalyzedFile(filePath, dummyText, emptySet()) { ktFile ->
+        return withAnalyzedFile(filePath, dummyText, emptySet(), cacheCopy = false) { ktFile ->
             val leaf = ktFile.findElementAt(clamped) ?: return@withAnalyzedFile emptySet()
             val qualified: KtQualifiedExpression =
                 PsiTreeUtil.getParentOfType(leaf, KtDotQualifiedExpression::class.java, false)
@@ -621,7 +648,14 @@ class K2AnalysisFacade private constructor(
 
             fun renderTypeParams(params: List<KaTypeParameterSymbol>): String {
                 if (params.isEmpty()) return ""
-                return "<" + params.joinToString(", ") { it.name.asString() } + ">"
+                return "<" + params.joinToString(", ") { tp ->
+                    val name = tp.name.asString()
+                    val bounds = tp.upperBounds
+                        .map { mapTypeToJava(it, true) }
+                        .filter { it != "java.lang.Object" && it != "Object" }
+                        .distinct()
+                    if (bounds.isEmpty()) name else "$name extends ${bounds.joinToString(" & ")}"
+                } + ">"
             }
 
             fun renderMethod(
@@ -637,7 +671,7 @@ class K2AnalysisFacade private constructor(
                 val params = fn.valueParameters.mapIndexed { idx, p ->
                     val pType = mapTypeToJava(p.returnType, false)
                     val pName = p.name.asString().ifBlank { "arg$idx" }
-                    "$pType $pName"
+                    if (p.isVararg) "$pType... $pName" else "$pType $pName"
                 }.joinToString(", ")
                 return if (isInterface && !isStatic) {
                     "${indent}${tpPrefix}$retType $fnName($params);"
@@ -667,9 +701,17 @@ class K2AnalysisFacade private constructor(
                 val propName = prop.name.asString()
                 val propLine = lineOf(prop.psi)
                 val jType = mapTypeToJava(prop.returnType, false)
+                linesOut.putIfAbsent(propName, propLine)
+                val isConst = (prop as? KaKotlinPropertySymbol)?.isConst == true
+                if (isConst || hasAnnotationFqn(prop, "kotlin.jvm.JvmField")) {
+                    val staticMod = if (isStatic || isConst) "static " else ""
+                    val finalMod = if (prop.isVal || isConst) "final " else ""
+                    val initVal = if (prop.isVal || isConst) " = ${defaultJavaLiteral(jType)}" else ""
+                    outList.add("${indent}public ${staticMod}${finalMod}$jType $propName$initVal;")
+                    return
+                }
                 val getter = propertyAccessorName("get", propName)
                 linesOut.putIfAbsent(getter, propLine)
-                linesOut.putIfAbsent(propName, propLine)
                 if (isInterface && !isStatic) {
                     outList.add("${indent}$jType $getter();")
                 } else {
@@ -686,6 +728,68 @@ class K2AnalysisFacade private constructor(
                         outList.add("${indent}${mod}void $setter($jType value) { throw new RuntimeException(\"Stub\"); }")
                     }
                 }
+            }
+
+            fun renderNestedType(
+                nested: KtClassOrObject,
+                indent: String,
+                linesOut: MutableMap<String, Int>,
+                outList: MutableList<String>
+            ) {
+                val nCls = nested.symbol as? KaNamedClassSymbol ?: return
+                if (!isJvmVisible(nCls.visibility)) return
+                val nName = nCls.name.asString()
+                val nIsInterface = nCls.classKind == KaClassKind.INTERFACE
+                val nIsEnum = nCls.classKind == KaClassKind.ENUM_CLASS
+                val nIsObject = nCls.classKind == KaClassKind.OBJECT
+                val nIsInner = nCls.isInner
+                linesOut.putIfAbsent(nName, lineOf(nested))
+                val kindKw = when {
+                    nIsInterface -> "interface"
+                    nIsEnum -> "enum"
+                    else -> "class"
+                }
+                val staticMod = if (!nIsInner && !nIsInterface && !nIsEnum) "static " else ""
+                val abstractMod = if (!nIsInterface && !nIsEnum && nCls.modality == KaSymbolModality.ABSTRACT) "abstract " else ""
+                val nSb = StringBuilder()
+                nSb.append("${indent}public ${staticMod}${abstractMod}$kindKw $nName${renderTypeParams(nCls.typeParameters)} {\n")
+                if (nIsEnum) {
+                    val entries = nCls.declaredMemberScope.callables
+                        .filterIsInstance<KaEnumEntrySymbol>()
+                        .map { it.name.asString() }
+                        .toList()
+                    nSb.append("${indent}    ").append(if (entries.isNotEmpty()) entries.joinToString(", ") else "").append(";\n")
+                }
+                if (nIsObject) {
+                    nSb.append("${indent}    public static final $nName INSTANCE = new $nName();\n")
+                }
+                val nMembers = mutableListOf<String>()
+                for (m in nCls.declaredMemberScope.callables) {
+                    if (!isJvmVisible(m.visibility)) continue
+                    val objStatic = nIsObject && hasAnnotationFqn(m, "kotlin.jvm.JvmStatic")
+                    when (m) {
+                        is KaNamedFunctionSymbol -> {
+                            if (m.receiverParameter != null) continue
+                            linesOut.putIfAbsent(m.name.asString(), lineOf(m.psi))
+                            nMembers.add(renderMethod(m, objStatic, nIsInterface, "$indent    "))
+                        }
+                        is KaPropertySymbol -> {
+                            if (m.receiverParameter != null) continue
+                            renderPropertyAccessors(m, objStatic, nIsInterface, "$indent    ", linesOut, nMembers)
+                        }
+                        else -> {}
+                    }
+                }
+                for (child in nested.declarations) {
+                    if (child is KtClassOrObject && !(child is org.jetbrains.kotlin.psi.KtObjectDeclaration && child.isCompanion())) {
+                        renderNestedType(child, "$indent    ", linesOut, nMembers)
+                    }
+                }
+                for (m in nMembers) {
+                    nSb.append(m).append("\n")
+                }
+                nSb.append("${indent}}")
+                outList.add(nSb.toString())
             }
 
             for (decl in ktFile.declarations) {
@@ -751,7 +855,9 @@ class K2AnalysisFacade private constructor(
                             for (ctor in cls.declaredMemberScope.constructors) {
                                 if (!isJvmVisible(ctor.visibility)) continue
                                 val params = ctor.valueParameters.mapIndexed { idx, p ->
-                                    "${mapTypeToJava(p.returnType, false)} ${p.name.asString().ifBlank { "arg$idx" }}"
+                                    val pType = mapTypeToJava(p.returnType, false)
+                                    val pName = p.name.asString().ifBlank { "arg$idx" }
+                                    if (p.isVararg) "$pType... $pName" else "$pType $pName"
                                 }.joinToString(", ")
                                 sb.append("    public ").append(clsName).append("(").append(params).append(") {}\n")
                             }
@@ -760,15 +866,16 @@ class K2AnalysisFacade private constructor(
                         val renderedMembers = mutableListOf<String>()
                         for (member in cls.declaredMemberScope.callables) {
                             if (!isJvmVisible(member.visibility)) continue
+                            val objectJvmStatic = isObject && hasAnnotationFqn(member, "kotlin.jvm.JvmStatic")
                             when (member) {
                                 is KaNamedFunctionSymbol -> {
                                     if (member.receiverParameter != null) continue
                                     memberLines.putIfAbsent(member.name.asString(), lineOf(member.psi))
-                                    renderedMembers.add(renderMethod(member, false, isInterface, "    "))
+                                    renderedMembers.add(renderMethod(member, objectJvmStatic, isInterface, "    "))
                                 }
                                 is KaPropertySymbol -> {
                                     if (member.receiverParameter != null) continue
-                                    renderPropertyAccessors(member, false, isInterface, "    ", memberLines, renderedMembers)
+                                    renderPropertyAccessors(member, objectJvmStatic, isInterface, "    ", memberLines, renderedMembers)
                                 }
                                 else -> {}
                             }
@@ -800,14 +907,20 @@ class K2AnalysisFacade private constructor(
                                         else -> {}
                                     }
                                 }
-                                if (!isInterface) {
-                                    renderedMembers.add("    public static final $compName $compName = new $compName();")
-                                }
+                                renderedMembers.add("    public static final $compName $compName = new $compName();")
                                 val compSb = StringBuilder()
                                 compSb.append("    public static final class ").append(compName).append(" {\n")
                                 for (m in compMembers) compSb.append(m).append("\n")
                                 compSb.append("    }")
                                 renderedMembers.add(compSb.toString())
+                            }
+                        }
+
+                        for (nestedDecl in decl.declarations) {
+                            if (nestedDecl is KtClassOrObject && nestedDecl !is org.jetbrains.kotlin.psi.KtObjectDeclaration) {
+                                renderNestedType(nestedDecl, "    ", memberLines, renderedMembers)
+                            } else if (nestedDecl is org.jetbrains.kotlin.psi.KtObjectDeclaration && !nestedDecl.isCompanion()) {
+                                renderNestedType(nestedDecl, "    ", memberLines, renderedMembers)
                             }
                         }
 
@@ -1004,7 +1117,7 @@ class K2AnalysisFacade private constructor(
                                 val arg = args[i]
                                 if (arg.isNamed()) continue
                                 val pName = params[i].name.asString()
-                                if (pName.isEmpty() || (pName.startsWith("p") && pName.length <= 3)) continue
+                                if (pName.isEmpty() || SYNTHETIC_PARAM_NAME.matches(pName)) continue
                                 val argExpr = arg.getArgumentExpression()
                                 if (argExpr is KtNameReferenceExpression && argExpr.getReferencedName() == pName) {
                                     continue
@@ -1146,10 +1259,11 @@ class K2AnalysisFacade private constructor(
             val results = mutableListOf<K2TextSpan>()
 
             for ((path, indexedFile) in filesByPath) {
-                analyze(indexedFile) {
+                val targetUnsaved = if (path == normPath) unsavedContent else null
+                withAnalyzedFile(path, targetUnsaved, Unit) { ktFile ->
                     if (kind == "CLASS" && targetClassId != null) {
-                        val targetCls = findClass(targetClassId) ?: return@analyze
-                        indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                        val targetCls = findClass(targetClassId) ?: return@withAnalyzedFile
+                        ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
                             override fun visitElement(element: PsiElement) {
                                 if (element is KtClassOrObject && element.nameIdentifier != null) {
                                     val cand = element.symbol as? KaClassSymbol
@@ -1162,7 +1276,7 @@ class K2AnalysisFacade private constructor(
                             }
                         })
                     } else if (kind == "CALLABLE") {
-                        indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+                        ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
                             override fun visitElement(element: PsiElement) {
                                 if (element is KtNamedFunction && element.nameIdentifier != null) {
                                     val cand = element.symbol as? KaCallableSymbol
@@ -1306,8 +1420,12 @@ class K2AnalysisFacade private constructor(
                 ?: return@withAnalyzedFile Optional.empty()
             val clsSym = targetClass.symbol as? KaClassSymbol ?: return@withAnalyzedFile Optional.empty()
 
-            val implemented = targetClass.declarations
-                .filterIsInstance<KtNamedDeclaration>()
+            val implementedFunctions = targetClass.declarations
+                .filterIsInstance<KtNamedFunction>()
+                .mapNotNull { fn -> fn.name?.let { it to fn.valueParameters.size } }
+                .toSet()
+            val implementedProperties = targetClass.declarations
+                .filterIsInstance<KtProperty>()
                 .mapNotNull { it.name }
                 .toSet()
 
@@ -1316,9 +1434,9 @@ class K2AnalysisFacade private constructor(
             for (member in clsSym.memberScope.callables) {
                 if (member.modality != KaSymbolModality.ABSTRACT) continue
                 val name = (member as? KaNamedSymbol)?.name?.asString() ?: continue
-                if (name in implemented) continue
                 when (member) {
                     is KaNamedFunctionSymbol -> {
+                        if ((name to member.valueParameters.size) in implementedFunctions) continue
                         stubs.append("\n    override fun ").append(name).append("(")
                         val params = member.valueParameters
                         for (i in params.indices) {
@@ -1336,11 +1454,15 @@ class K2AnalysisFacade private constructor(
                         count++
                     }
                     is KaPropertySymbol -> {
+                        if (name in implementedProperties) continue
                         val pType = member.returnType.render(KaTypeRendererForSource.WITH_SHORT_NAMES, Variance.INVARIANT)
                         stubs.append("\n    override ")
                             .append(if (member.isVal) "val " else "var ")
                             .append(name).append(": ").append(pType)
                             .append("\n        get() = TODO(\"Not yet implemented\")\n")
+                        if (!member.isVal) {
+                            stubs.append("        set(value) = TODO(\"Not yet implemented\")\n")
+                        }
                         count++
                     }
                 }
@@ -1368,9 +1490,10 @@ class K2AnalysisFacade private constructor(
             if (targetKey.isEmpty()) return emptyList()
 
             val edges = mutableListOf<K2CallHierarchyEdge>()
-            for ((path, indexedFile) in filesByPath) {
-                analyze(indexedFile) {
-                    indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+            for ((path, _) in filesByPath) {
+                val targetUnsaved = if (path == normPath) unsavedContent else null
+                withAnalyzedFile(path, targetUnsaved, Unit) { ktFile ->
+                    ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
                         override fun visitElement(element: PsiElement) {
                             if (element is KtCallExpression) {
                                 val callee = element.calleeExpression as? KtReferenceExpression
@@ -1506,10 +1629,11 @@ class K2AnalysisFacade private constructor(
             } ?: return emptyList()
 
             val subs = mutableListOf<K2TypeHierarchyNode>()
-            for ((path, indexedFile) in filesByPath) {
-                analyze(indexedFile) {
-                    val targetCls = findClass(targetClassId) ?: return@analyze
-                    indexedFile.accept(object : PsiRecursiveElementWalkingVisitor() {
+            for ((path, _) in filesByPath) {
+                val targetUnsaved = if (path == normPath) unsavedContent else null
+                withAnalyzedFile(path, targetUnsaved, Unit) { ktFile ->
+                    val targetCls = findClass(targetClassId) ?: return@withAnalyzedFile
+                    ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
                         override fun visitElement(element: PsiElement) {
                             if (element is KtClassOrObject && element.nameIdentifier != null) {
                                 val cand = element.symbol as? KaClassSymbol
@@ -1738,6 +1862,7 @@ class K2AnalysisFacade private constructor(
         filePath: Path,
         unsavedContent: String?,
         defaultValue: R,
+        cacheCopy: Boolean = true,
         action: KaSession.(KtFile) -> R
     ): R {
         synchronized(sessionLock) {
@@ -1751,13 +1876,15 @@ class K2AnalysisFacade private constructor(
             }
             // Reuse the dangling copy for repeated requests against the same unsaved buffer so
             // K2 doesn't re-parse and discard FIR caches on every scroll/hover/semanticTokens call.
-            val copy = if (cachedCopyPath == normPath && cachedCopyContent == unsavedContent && cachedCopyFile != null) {
+            val copy = if (cacheCopy && cachedCopyPath == normPath && cachedCopyContent == unsavedContent && cachedCopyFile != null) {
                 cachedCopyFile!!
             } else {
                 val created = KtPsiFactory.contextual(original).createFile(original.name, unsavedContent)
-                cachedCopyPath = normPath
-                cachedCopyContent = unsavedContent
-                cachedCopyFile = created
+                if (cacheCopy) {
+                    cachedCopyPath = normPath
+                    cachedCopyContent = unsavedContent
+                    cachedCopyFile = created
+                }
                 created
             }
             activeCopyPath = normPath
@@ -1938,7 +2065,8 @@ class K2AnalysisFacade private constructor(
         val mod = runCatching { effective.containingModule }.getOrNull() as? KaLibraryModule
         if (mod != null && internalPath != null) {
             if (mod.isSdk) {
-                return "kb-kt-jar://jrt/java.base/$internalPath"
+                val jrtMod = resolveJrtModuleForClass(internalPath)
+                return "kb-kt-jar://jrt/$jrtMod/$internalPath"
             }
             val candidatePaths = buildList {
                 add(internalPath)
@@ -1966,7 +2094,8 @@ class K2AnalysisFacade private constructor(
         if (mappedJavaClassId != null) {
             val pkg = mappedJavaClassId.packageFqName.asString()
             if (pkg == "java" || pkg.startsWith("java.") || pkg == "javax" || pkg.startsWith("javax.")) {
-                return "kb-kt-jar://jrt/java.base/${toInternalClassPath(mappedJavaClassId)}"
+                val mappedPath = toInternalClassPath(mappedJavaClassId)
+                return "kb-kt-jar://jrt/${resolveJrtModuleForClass(mappedPath)}/$mappedPath"
             }
         }
 
@@ -1986,9 +2115,43 @@ class K2AnalysisFacade private constructor(
 
         if (jvmClassName != null && internalPath != null
             && (jvmClassName.startsWith("java.") || jvmClassName.startsWith("javax."))) {
-            return "kb-kt-jar://jrt/java.base/$internalPath"
+            return "kb-kt-jar://jrt/${resolveJrtModuleForClass(internalPath)}/$internalPath"
         }
         return null
+    }
+
+    private fun defaultJavaLiteral(javaType: String): String = when (javaType) {
+        "boolean" -> "false"
+        "byte", "short", "int", "long", "char" -> "0"
+        "float" -> "0.0f"
+        "double" -> "0.0d"
+        else -> "null"
+    }
+
+    private fun resolveJrtModuleForClass(internalPath: String): String {
+        val lastSlash = internalPath.lastIndexOf('/')
+        val pkgDir = if (lastSlash > 0) internalPath.substring(0, lastSlash) else ""
+        jrtPackageModuleCache[pkgDir]?.let { cached ->
+            return cached
+        }
+        return runCatching {
+            val jrtFs = java.nio.file.FileSystems.getFileSystem(java.net.URI.create("jrt:/"))
+            if (Files.exists(jrtFs.getPath("modules", "java.base", internalPath))) {
+                jrtPackageModuleCache[pkgDir] = "java.base"
+                return@runCatching "java.base"
+            }
+            val modulesRoot = jrtFs.getPath("modules")
+            Files.list(modulesRoot).use { stream ->
+                val found = stream
+                    .filter { Files.isDirectory(it) && it.fileName?.toString() != "java.base" }
+                    .filter { Files.exists(it.resolve(internalPath)) }
+                    .map { it.fileName.toString() }
+                    .findFirst()
+                    .orElse("java.base")
+                jrtPackageModuleCache[pkgDir] = found
+                found
+            }
+        }.getOrDefault("java.base")
     }
 
     private fun toInternalClassPath(classId: ClassId): String {

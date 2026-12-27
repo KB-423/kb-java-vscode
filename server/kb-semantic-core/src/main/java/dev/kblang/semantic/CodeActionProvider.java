@@ -285,7 +285,9 @@ public final class CodeActionProvider {
             }
             CompilationUnitTree unit = null;
             for (CompilationUnitTree u : session.units()) {
-                if (Path.of(u.getSourceFile().toUri()).toAbsolutePath().normalize().toUri().equals(normalizedUri)) {
+                URI uUri = u.getSourceFile().toUri();
+                if ("file".equalsIgnoreCase(uUri.getScheme())
+                        && Path.of(uUri).toAbsolutePath().normalize().toUri().equals(normalizedUri)) {
                     unit = u;
                     break;
                 }
@@ -323,9 +325,18 @@ public final class CodeActionProvider {
             }
 
             Set<String> implementedSigs = new HashSet<>();
-            for (Element member : targetType[0].getEnclosedElements()) {
-                if (member instanceof ExecutableElement exec && !exec.getModifiers().contains(Modifier.ABSTRACT)) {
-                    implementedSigs.add(methodKey(exec));
+            TypeElement walk = targetType[0];
+            while (walk != null && !"java.lang.Object".equals(walk.getQualifiedName().toString())) {
+                for (Element member : walk.getEnclosedElements()) {
+                    if (member instanceof ExecutableElement exec && !exec.getModifiers().contains(Modifier.ABSTRACT)) {
+                        implementedSigs.add(methodKey(exec));
+                    }
+                }
+                TypeMirror sup = walk.getSuperclass();
+                if (sup instanceof javax.lang.model.type.DeclaredType dt && dt.asElement() instanceof TypeElement supTe) {
+                    walk = supTe;
+                } else {
+                    break;
                 }
             }
 
@@ -342,34 +353,57 @@ public final class CodeActionProvider {
                 return null;
             }
 
+            long classStart = positions.getStartPosition(unit, targetClass[0]);
             long classEnd = positions.getEndPosition(unit, targetClass[0]);
             if (classEnd <= 0) {
                 return null;
             }
+            int startLine = classStart >= 0 ? (int) Math.max(0, lm.getLineNumber(classStart) - 1) : -1;
             int insertLine = (int) Math.max(0, lm.getLineNumber(classEnd) - 1);
+            Position insertPos;
+            if (insertLine == startLine && classEnd > 1) {
+                int closeCol = (int) Math.max(0, lm.getColumnNumber(classEnd - 1) - 1);
+                insertPos = new Position(insertLine, closeCol);
+            } else {
+                insertPos = new Position(insertLine, 0);
+            }
+            javax.lang.model.type.DeclaredType targetDeclared =
+                    (targetType[0].asType() instanceof javax.lang.model.type.DeclaredType dt) ? dt : null;
             StringBuilder stubs = new StringBuilder();
             for (ExecutableElement exec : missing) {
+                TypeMirror returnType = exec.getReturnType();
+                List<? extends TypeMirror> paramTypes = exec.getParameters().stream().map(VariableElement::asType).toList();
+                if (targetDeclared != null) {
+                    try {
+                        TypeMirror asMem = session.types().asMemberOf(targetDeclared, exec);
+                        if (asMem instanceof javax.lang.model.type.ExecutableType execType) {
+                            returnType = execType.getReturnType();
+                            paramTypes = execType.getParameterTypes();
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                }
+                List<String> paramNames = engine.resolveParameterNamesPublic(session, exec);
                 stubs.append("\n    @Override\n    public ")
-                        .append(simplify(exec.getReturnType()))
+                        .append(simplify(returnType))
                         .append(" ")
                         .append(exec.getSimpleName())
                         .append("(");
-                List<? extends VariableElement> params = exec.getParameters();
-                for (int i = 0; i < params.size(); i++) {
+                for (int i = 0; i < paramTypes.size(); i++) {
                     if (i > 0) stubs.append(", ");
-                    stubs.append(simplify(params.get(i).asType()))
+                    String pName = i < paramNames.size() ? paramNames.get(i) : exec.getParameters().get(i).getSimpleName().toString();
+                    stubs.append(simplify(paramTypes.get(i)))
                             .append(" ")
-                            .append(params.get(i).getSimpleName());
+                            .append(pName);
                 }
                 stubs.append(") {\n");
-                String retType = exec.getReturnType().toString();
+                String retType = returnType.toString();
                 if (!"void".equals(retType)) {
                     stubs.append("        return ").append(defaultReturnValue(retType)).append(";\n");
                 }
                 stubs.append("    }\n");
             }
 
-            Position insertPos = new Position(insertLine, 0);
             TextEdit edit = new TextEdit(new Range(insertPos, insertPos), stubs.toString());
             CodeAction action = new CodeAction("Implement unimplemented methods (" + missing.size() + ")");
             action.setKind(CodeActionKind.QuickFix);
@@ -394,7 +428,9 @@ public final class CodeActionProvider {
             }
             CompilationUnitTree unit = null;
             for (CompilationUnitTree u : session.units()) {
-                if (Path.of(u.getSourceFile().toUri()).toAbsolutePath().normalize().toUri().equals(normalizedUri)) {
+                URI uUri = u.getSourceFile().toUri();
+                if ("file".equalsIgnoreCase(uUri.getScheme())
+                        && Path.of(uUri).toAbsolutePath().normalize().toUri().equals(normalizedUri)) {
                     unit = u;
                     break;
                 }

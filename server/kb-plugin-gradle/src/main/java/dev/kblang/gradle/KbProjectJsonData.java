@@ -36,6 +36,7 @@ final class ConfigurationData {
 
 final class ConfigurationEntry {
     String kind;
+    String buildPath;
     String projectPath;
     String group;
     String name;

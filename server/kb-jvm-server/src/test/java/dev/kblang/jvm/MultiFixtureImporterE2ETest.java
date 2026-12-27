@@ -253,6 +253,25 @@ class MultiFixtureImporterE2ETest {
         assertFalse(importer.supports(f5Root), "F5 outer root must not be detected directly as Gradle root");
         assertTrue(importer.supports(androidRoot), "F5 nested android/ must be detected as Gradle root");
 
+        String userHome = System.getProperty("user.home", "");
+        boolean sdkAvailable = Files.isDirectory(Path.of(userHome, "Android", "platforms"))
+                || Files.isDirectory(Path.of(userHome, "Android", "Sdk", "platforms"))
+                || (System.getenv("ANDROID_HOME") != null && !System.getenv("ANDROID_HOME").isBlank())
+                || (System.getenv("ANDROID_SDK_ROOT") != null && !System.getenv("ANDROID_SDK_ROOT").isBlank())
+                || Files.isRegularFile(androidRoot.resolve("local.properties"));
+        if (sdkAvailable) {
+            ImportProjectParams agpParams = gradleParams(androidRoot);
+            agpParams.setOffline(false);
+            WorkspaceContext imported = importer.importProject(androidRoot, agpParams);
+            assertFalse(imported.isStale(), "F5 real AGP import must succeed: " + imported.getSyncError());
+            assertTrue(imported.getModules().stream()
+                            .anyMatch(m -> "android-app".equals(m.getName()) && "android".equals(m.getPackaging())),
+                    "F5 real AGP import must include android-app with packaging=android");
+            assertTrue(imported.getModules().stream()
+                            .anyMatch(m -> "android-lib".equals(m.getName()) && "android".equals(m.getPackaging())),
+                    "F5 real AGP import must include android-lib with packaging=android");
+        }
+
         Path libRoot = androidRoot.resolve("android-lib");
         Path appRoot = androidRoot.resolve("android-app");
 

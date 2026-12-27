@@ -244,8 +244,9 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
             return;
         }
         try {
-            URI uri = URI.create(rawUri);
+            URI uri = resolveAnalysisUri(rawUri);
             openUris.remove(uri);
+            openRawUris.remove(uri);
             ScheduledFuture<?> prev = pendingDiagnostics.remove(uri);
             if (prev != null) {
                 prev.cancel(false);
@@ -265,7 +266,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         if (!rawUri.startsWith("file:")) {
             return;
         }
-        publishDiagnosticsNow(URI.create(rawUri));
+        publishDiagnosticsNow(resolveAnalysisUri(rawUri));
     }
 
     @Override
@@ -391,7 +392,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends TextEdit>> formatting(DocumentFormattingParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isEditableUri(rawUri)) {
                 return List.of();
@@ -402,7 +403,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends TextEdit>> rangeFormatting(DocumentRangeFormattingParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isEditableUri(rawUri)) return List.of();
             return engine.rangeFormat(resolveAnalysisUri(rawUri), params.getRange(), params.getOptions());
@@ -454,7 +455,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> typeDefinition(
             TypeDefinitionParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isEditableUri(rawUri)) return Either.forLeft(List.of());
             return Either.forLeft(remapLocations(
@@ -465,7 +466,7 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<CallHierarchyItem>> prepareCallHierarchy(CallHierarchyPrepareParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isEditableUri(rawUri)) return List.of();
             return KotlinIdeaFeatures.prepareCallHierarchy(engine, resolveAnalysisUri(rawUri), params.getPosition());
@@ -476,19 +477,19 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
     public CompletableFuture<List<CallHierarchyIncomingCall>> callHierarchyIncomingCalls(
             CallHierarchyIncomingCallsParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.incomingCalls(engine, params.getItem()));
+        return runCancelable(() -> KotlinIdeaFeatures.incomingCalls(engine, params.getItem()));
     }
 
     @Override
     public CompletableFuture<List<CallHierarchyOutgoingCall>> callHierarchyOutgoingCalls(
             CallHierarchyOutgoingCallsParams params
     ) {
-        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.outgoingCalls(engine, params.getItem()));
+        return runCancelable(() -> KotlinIdeaFeatures.outgoingCalls(engine, params.getItem()));
     }
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> prepareTypeHierarchy(TypeHierarchyPrepareParams params) {
-        return CompletableFuture.supplyAsync(() -> {
+        return runCancelable(() -> {
             String rawUri = params.getTextDocument().getUri();
             if (!isEditableUri(rawUri)) return List.of();
             return KotlinIdeaFeatures.prepareTypeHierarchy(engine, resolveAnalysisUri(rawUri), params.getPosition());
@@ -497,12 +498,12 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySupertypes(TypeHierarchySupertypesParams params) {
-        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.supertypes(engine, params.getItem()));
+        return runCancelable(() -> KotlinIdeaFeatures.supertypes(engine, params.getItem()));
     }
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySubtypes(TypeHierarchySubtypesParams params) {
-        return CompletableFuture.supplyAsync(() -> KotlinIdeaFeatures.subtypes(engine, params.getItem()));
+        return runCancelable(() -> KotlinIdeaFeatures.subtypes(engine, params.getItem()));
     }
 
     @Override
@@ -540,39 +541,65 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         if (prev != null) {
             prev.cancel(false);
         }
-        ScheduledFuture<?> next = diagScheduler.schedule(() -> publishDiagnosticsSync(uri),
+        long gen = nextDiagGeneration(uri);
+        ScheduledFuture<?> next = diagScheduler.schedule(
+                () -> CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri, gen)),
                 delayMs, TimeUnit.MILLISECONDS);
         pendingDiagnostics.put(uri, next);
     }
 
+    private final Map<URI, java.util.concurrent.atomic.AtomicLong> diagGenerations = new ConcurrentHashMap<>();
+
+    private long nextDiagGeneration(URI uri) {
+        return diagGenerations.computeIfAbsent(uri, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+    }
+
     private void publishDiagnosticsNow(URI uri) {
-        CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri));
+        long gen = nextDiagGeneration(uri);
+        ScheduledFuture<?> prev = pendingDiagnostics.remove(uri);
+        if (prev != null) {
+            prev.cancel(false);
+        }
+        CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri, gen));
     }
 
     private void publishSyntaxDiagnosticsNow(URI uri) {
         if (engine.isSyncInProgress()) {
             return;
         }
+        long gen = nextDiagGeneration(uri);
         CompletableFuture.runAsync(() -> {
-            if (engine.isSyncInProgress()) {
+            if (engine.isSyncInProgress() || !openUris.contains(uri)) {
+                return;
+            }
+            java.util.concurrent.atomic.AtomicLong currentGen = diagGenerations.get(uri);
+            if (currentGen != null && currentGen.get() != gen) {
+                return;
+            }
+            List<Diagnostic> syntaxDiags = engine.diagnoseSyntax(uri);
+            if (!openUris.contains(uri) || (currentGen != null && currentGen.get() != gen)) {
                 return;
             }
             LanguageClient currentClient = this.client;
             if (currentClient != null) {
                 currentClient.publishDiagnostics(
-                        new PublishDiagnosticsParams(openRawUris.getOrDefault(uri, uri.toString()), engine.diagnoseSyntax(uri))
+                        new PublishDiagnosticsParams(openRawUris.getOrDefault(uri, uri.toString()), syntaxDiags)
                 );
             }
         });
     }
 
-    private void publishDiagnosticsSync(URI uri) {
+    private void publishDiagnosticsSync(URI uri, long expectedGen) {
         LanguageClient c = this.client;
         if (c == null || !openUris.contains(uri)) {
             return;
         }
+        java.util.concurrent.atomic.AtomicLong currentGen = diagGenerations.get(uri);
+        if (currentGen != null && currentGen.get() != expectedGen) {
+            return;
+        }
         List<Diagnostic> diags = engine.diagnose(uri);
-        if (!openUris.contains(uri)) {
+        if (!openUris.contains(uri) || (currentGen != null && currentGen.get() != expectedGen)) {
             return;
         }
         c.publishDiagnostics(new PublishDiagnosticsParams(openRawUris.getOrDefault(uri, uri.toString()), diags));

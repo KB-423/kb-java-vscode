@@ -293,6 +293,10 @@ public final class JavaIdeaFeatures {
                         declUnit.getLineMap(), declText, te.getSimpleName().toString());
                 return List.of(new Location(declUnit.getSourceFile().toUri().toString(), r));
             }
+            Optional<Location> wsLoc = engine.resolveWorkspaceLocationPublic(session, te);
+            if (wsLoc.isPresent()) {
+                return List.of(wsLoc.get());
+            }
             Optional<Location> ext = engine.resolveExternalLocationPublic(session, te);
             return ext.map(List::of).orElse(List.of());
         } catch (Exception e) {
@@ -311,8 +315,22 @@ public final class JavaIdeaFeatures {
             Element el = JavaCompilerEngine.findElementAtPublic(session, normalized, pos);
             if (!(el instanceof ExecutableElement exec)) return List.of();
             TreePath declPath = session.trees().getPath(exec);
-            if (declPath == null) return List.of();
-            return List.of(toCallHierarchyItem(engine, session, exec, declPath));
+            if (declPath != null) {
+                return List.of(toCallHierarchyItem(engine, session, exec, declPath));
+            }
+            Optional<Location> wsLoc = engine.resolveWorkspaceLocationPublic(session, exec);
+            if (wsLoc.isPresent()) {
+                CallHierarchyItem item = new CallHierarchyItem(
+                        exec.getSimpleName().toString(),
+                        exec.getKind() == ElementKind.CONSTRUCTOR ? SymbolKind.Constructor : SymbolKind.Method,
+                        wsLoc.get().getUri(),
+                        wsLoc.get().getRange(),
+                        wsLoc.get().getRange()
+                );
+                item.setDetail(exec.getEnclosingElement() != null ? exec.getEnclosingElement().getSimpleName().toString() : null);
+                return List.of(item);
+            }
+            return List.of();
         } catch (Exception e) {
             return List.of();
         }
@@ -391,9 +409,24 @@ public final class JavaIdeaFeatures {
                     Element invoked = session.trees().getElement(getCurrentPath());
                     if (invoked instanceof ExecutableElement calleeExec) {
                         TreePath calleeDecl = session.trees().getPath(calleeExec);
+                        CallHierarchyItem calleeItem = null;
                         if (calleeDecl != null) {
-                            CallHierarchyItem calleeItem = toCallHierarchyItem(
-                                    engine, session, calleeExec, calleeDecl);
+                            calleeItem = toCallHierarchyItem(engine, session, calleeExec, calleeDecl);
+                        } else {
+                            Optional<Location> wsLoc = engine.resolveWorkspaceLocationPublic(session, calleeExec);
+                            if (wsLoc.isPresent()) {
+                                calleeItem = new CallHierarchyItem(
+                                        calleeExec.getSimpleName().toString(),
+                                        calleeExec.getKind() == ElementKind.CONSTRUCTOR ? SymbolKind.Constructor : SymbolKind.Method,
+                                        wsLoc.get().getUri(),
+                                        wsLoc.get().getRange(),
+                                        wsLoc.get().getRange()
+                                );
+                                calleeItem.setDetail(calleeExec.getEnclosingElement() != null
+                                        ? calleeExec.getEnclosingElement().getSimpleName().toString() : null);
+                            }
+                        }
+                        if (calleeItem != null) {
                             Range r = JavaCompilerEngine.toRangePublic(unit, node, session.positions(), lm);
                             grouped.computeIfAbsent(calleeItem, k -> new ArrayList<>()).add(r);
                         }
@@ -423,8 +456,20 @@ public final class JavaIdeaFeatures {
             Element el = JavaCompilerEngine.findElementAtPublic(session, normalized, pos);
             if (!(el instanceof TypeElement te)) return List.of();
             TreePath declPath = session.trees().getPath(te);
-            if (declPath == null) return List.of();
-            return List.of(toTypeHierarchyItem(engine, session, te, declPath));
+            if (declPath != null) {
+                return List.of(toTypeHierarchyItem(engine, session, te, declPath));
+            }
+            Optional<Location> wsLoc = engine.resolveWorkspaceLocationPublic(session, te);
+            if (wsLoc.isPresent()) {
+                return List.of(new TypeHierarchyItem(
+                        te.getSimpleName().toString(),
+                        te.getKind() == ElementKind.INTERFACE ? SymbolKind.Interface : SymbolKind.Class,
+                        wsLoc.get().getUri(),
+                        wsLoc.get().getRange(),
+                        wsLoc.get().getRange()
+                ));
+            }
+            return List.of();
         } catch (Exception e) {
             return List.of();
         }
@@ -440,18 +485,39 @@ public final class JavaIdeaFeatures {
 
             List<TypeHierarchyItem> parents = new ArrayList<>();
             if (te.getSuperclass() instanceof DeclaredType st && st.asElement() instanceof TypeElement superTe) {
-                TreePath p = session.trees().getPath(superTe);
-                if (p != null) parents.add(toTypeHierarchyItem(engine, session, superTe, p));
+                addTypeHierarchyTarget(engine, session, superTe, parents);
             }
             for (TypeMirror iface : te.getInterfaces()) {
                 if (iface instanceof DeclaredType it && it.asElement() instanceof TypeElement ifaceTe) {
-                    TreePath p = session.trees().getPath(ifaceTe);
-                    if (p != null) parents.add(toTypeHierarchyItem(engine, session, ifaceTe, p));
+                    addTypeHierarchyTarget(engine, session, ifaceTe, parents);
                 }
             }
             return parents;
         } catch (Exception e) {
             return List.of();
+        }
+    }
+
+    private static void addTypeHierarchyTarget(
+            JavaCompilerEngine engine,
+            JavaCompilerEngine.AnalysisSession session,
+            TypeElement te,
+            List<TypeHierarchyItem> out
+    ) {
+        TreePath p = session.trees().getPath(te);
+        if (p != null) {
+            out.add(toTypeHierarchyItem(engine, session, te, p));
+            return;
+        }
+        Optional<Location> wsLoc = engine.resolveWorkspaceLocationPublic(session, te);
+        if (wsLoc.isPresent()) {
+            out.add(new TypeHierarchyItem(
+                    te.getSimpleName().toString(),
+                    te.getKind() == ElementKind.INTERFACE ? SymbolKind.Interface : SymbolKind.Class,
+                    wsLoc.get().getUri(),
+                    wsLoc.get().getRange(),
+                    wsLoc.get().getRange()
+            ));
         }
     }
 

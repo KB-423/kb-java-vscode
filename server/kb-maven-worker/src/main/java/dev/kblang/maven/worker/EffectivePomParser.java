@@ -26,13 +26,23 @@ final class EffectivePomParser {
         factory.setExpandEntityReferences(false);
 
         Document document = factory.newDocumentBuilder().parse(effectivePom.toFile());
-        NodeList projects = document.getElementsByTagName("project");
+        Element root = document.getDocumentElement();
         List<EffectiveProjectInfo> result = new ArrayList<>();
-        for (int i = 0; i < projects.getLength(); i++) {
-            if (projects.item(i) instanceof Element project) {
-                EffectiveProjectInfo info = parseProject(project);
+        if (root != null) {
+            if ("project".equals(root.getTagName())) {
+                EffectiveProjectInfo info = parseProject(root);
                 if (info != null) {
                     result.add(info);
+                }
+            } else {
+                NodeList children = root.getChildNodes();
+                for (int i = 0; i < children.getLength(); i++) {
+                    if (children.item(i) instanceof Element child && "project".equals(child.getTagName())) {
+                        EffectiveProjectInfo info = parseProject(child);
+                        if (info != null) {
+                            result.add(info);
+                        }
+                    }
                 }
             }
         }
@@ -58,9 +68,16 @@ final class EffectivePomParser {
                     && !directory.getTextContent().isBlank()) {
                 Path buildDir = Path.of(directory.getTextContent().trim())
                         .toAbsolutePath().normalize();
-                info.moduleRoot = buildDir.getParent() != null
-                        ? buildDir.getParent().toString()
-                        : null;
+                Path candidate = buildDir.getParent();
+                Path foundRoot = candidate;
+                for (int depth = 0; depth < 4 && candidate != null; depth++) {
+                    if (java.nio.file.Files.isRegularFile(candidate.resolve("pom.xml"))) {
+                        foundRoot = candidate;
+                        break;
+                    }
+                    candidate = candidate.getParent();
+                }
+                info.moduleRoot = foundRoot != null ? foundRoot.toString() : null;
             }
             Element plugins = firstChild(build, "plugins");
             if (plugins != null) {

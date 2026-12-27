@@ -3,6 +3,7 @@ package dev.kblang.gradle;
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.rpc.ImportProjectParams;
 import org.gradle.tooling.GradleConnector;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
@@ -327,6 +328,94 @@ class GradleProjectImporterTest {
                 "Expected :sub-app:appCustomTask in sub-app tasks");
         assertFalse(appMod.getTasks().stream().anyMatch(t -> ":sub-lib:libCustomTask".equals(t.getPath())),
                 "sub-app must not contain sub-lib tasks");
+    }
+
+    @Test
+    void detectAndroidSdkHomeSkipsWhenLocalPropertiesPresent(@TempDir Path tempDir) throws Exception {
+        Path fakeSdk = tempDir.resolve("fake-sdk");
+        Files.createDirectories(fakeSdk.resolve("platforms"));
+        String escaped = fakeSdk.toAbsolutePath().normalize().toString().replace("\\", "\\\\").replace(":", "\\:");
+        Files.writeString(tempDir.resolve("local.properties"), "sdk.dir=" + escaped + "\n");
+
+        assertTrue(GradleProjectImporter.hasConfiguredAndroidSdk(tempDir));
+        assertNull(GradleProjectImporter.detectAndroidSdkHome(tempDir));
+    }
+
+    @Test
+    void isLikelyAndroidProjectDistinguishesJvmAndAndroidProjects(@TempDir Path tempDir) throws Exception {
+        Path jvmProject = Files.createDirectories(tempDir.resolve("pure-jvm"));
+        Files.writeString(jvmProject.resolve("settings.gradle.kts"), "rootProject.name = \"jvm\"");
+        Files.writeString(jvmProject.resolve("build.gradle.kts"), "plugins { java }");
+        assertFalse(GradleProjectImporter.isLikelyAndroidProject(jvmProject));
+
+        Path androidProject = Files.createDirectories(tempDir.resolve("android-sample"));
+        Files.writeString(androidProject.resolve("settings.gradle.kts"), "rootProject.name = \"app\"");
+        Files.writeString(androidProject.resolve("build.gradle.kts"),
+                "plugins { id(\"com.android.application\") version \"9.5.3\" }");
+        assertTrue(GradleProjectImporter.isLikelyAndroidProject(androidProject));
+
+        Path agpFixture = locateAgpFixture();
+        if (agpFixture != null) {
+            assertTrue(GradleProjectImporter.isLikelyAndroidProject(agpFixture));
+        }
+    }
+
+    @Test
+    void importsAgpMultiModuleFixtureWhenAndroidSdkAvailable() throws Exception {
+        Path androidRoot = locateAgpFixture();
+        Assumptions.assumeTrue(androidRoot != null && Files.isDirectory(androidRoot),
+                "test-fixtures/gradle-agp-multi/android not present");
+        boolean sdkAvailable = GradleProjectImporter.hasConfiguredAndroidSdk(androidRoot)
+                || GradleProjectImporter.detectAndroidSdkHome(androidRoot) != null;
+        Assumptions.assumeTrue(sdkAvailable, "Android SDK not available in environment");
+
+        ImportProjectParams params = testParams(androidRoot);
+        params.setForceRefresh(true);
+        params.setOffline(false);
+
+        WorkspaceContext context = new GradleProjectImporter().importProject(androidRoot, params);
+        assertFalse(context.isStale(), "AGP fixture import must not be stale: " + context.getSyncError());
+        assertNull(context.getSyncError());
+
+        var app = context.getModules().stream()
+                .filter(module -> "android-app".equals(module.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Missing android-app module: "
+                        + context.getModules().stream().map(m -> m.getName()).toList()));
+        var lib = context.getModules().stream()
+                .filter(module -> "android-lib".equals(module.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Missing android-lib module"));
+
+        assertEquals("android", app.getPackaging());
+        assertEquals("android", lib.getPackaging());
+        assertEquals("debug", app.getActiveVariant());
+        assertEquals("debug", lib.getActiveVariant());
+        assertFalse(app.getSourceRoots().isEmpty(), "android-app must expose sourceRoots");
+        assertFalse(lib.getSourceRoots().isEmpty(), "android-lib must expose sourceRoots");
+        assertTrue(app.getClasspath().stream().anyMatch(entry -> entry.endsWith("android.jar")),
+                "android-app classpath must include android.jar");
+        assertTrue(app.getDependencies().stream().anyMatch(dep ->
+                        "project".equals(dep.getGroupId()) && "android-lib".equals(dep.getArtifactId())),
+                "android-app must declare project dependency on android-lib");
+    }
+
+    private static Path locateAgpFixture() {
+        String fixturesProp = System.getProperty("kb.fixtures.root", "").trim();
+        if (!fixturesProp.isBlank()) {
+            Path candidate = Path.of(fixturesProp).resolve("gradle-agp-multi/android").toAbsolutePath().normalize();
+            if (Files.isDirectory(candidate)) {
+                return candidate;
+            }
+        }
+        Path cur = Path.of("").toAbsolutePath().normalize();
+        for (int i = 0; i < 4 && cur != null; i++, cur = cur.getParent()) {
+            Path candidate = cur.resolve("test-fixtures/gradle-agp-multi/android");
+            if (Files.isDirectory(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     private static ImportProjectParams testParams(Path root) throws Exception {

@@ -138,11 +138,23 @@ public final class KotlinCodeActionProvider {
             return null;
         }
         K2AbstractMembersResult res = resOpt.get();
-        Position closePos = KotlinCompilerEngine.offsetToPositionPublic(
-                sourceText, Math.max(0, Math.min(res.classEndOffset() - 1, sourceText.length()))
-        );
-        Position insertPos = new Position(closePos.getLine(), 0);
-        TextEdit edit = new TextEdit(new Range(insertPos, insertPos), res.stubsText());
+        int endIdx = Math.max(0, Math.min(res.classEndOffset(), sourceText.length()));
+        boolean hasBody = endIdx > 0 && sourceText.charAt(endIdx - 1) == '}';
+        TextEdit edit;
+        if (hasBody) {
+            Position closePos = KotlinCompilerEngine.offsetToPositionPublic(sourceText, endIdx - 1);
+            int openBrace = sourceText.lastIndexOf('{', endIdx - 1);
+            Position openPos = openBrace >= 0
+                    ? KotlinCompilerEngine.offsetToPositionPublic(sourceText, openBrace)
+                    : null;
+            Position insertPos = (openPos != null && openPos.getLine() == closePos.getLine())
+                    ? closePos
+                    : new Position(closePos.getLine(), 0);
+            edit = new TextEdit(new Range(insertPos, insertPos), res.stubsText());
+        } else {
+            Position endPos = KotlinCompilerEngine.offsetToPositionPublic(sourceText, endIdx);
+            edit = new TextEdit(new Range(endPos, endPos), " {" + res.stubsText() + "}");
+        }
         CodeAction ca = new CodeAction("Implement abstract members (" + res.memberCount() + ")");
         ca.setKind(CodeActionKind.QuickFix);
         ca.setIsPreferred(true);

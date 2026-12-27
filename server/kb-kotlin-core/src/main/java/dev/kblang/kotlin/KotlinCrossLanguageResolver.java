@@ -87,6 +87,20 @@ final class KotlinCrossLanguageResolver {
             }
         }
 
+        // 2b. Property declaration in this file
+        Matcher propMatcher = PROP_DECL_PATTERN.matcher(line);
+        if (propMatcher.find() && propMatcher.start(1) == span[0]) {
+            String owner = findEnclosingTypeIfIndented(lines, pos.getLine());
+            if (owner != null) {
+                String ownerFqn = header.packageName.isEmpty() ? owner : header.packageName + "." + owner;
+                return Optional.of(new CrossLanguageSymbol(ownerFqn, ident));
+            }
+            String facade = fileFacadeFqn(uri, header.packageName);
+            if (!facade.isEmpty()) {
+                return Optional.of(new CrossLanguageSymbol(facade, ident));
+            }
+        }
+
         // 3. Qualified reference: Qualifier.ident
         if (span[0] > 0 && line.charAt(span[0] - 1) == '.') {
             String qualifier = extractQualifierBeforeDot(line, span[0] - 1);
@@ -112,6 +126,11 @@ final class KotlinCrossLanguageResolver {
                 }
             }
             return Optional.of(new CrossLanguageSymbol(imported, null));
+        }
+
+        // 5. Same-package unqualified type fallback
+        if (!ident.isEmpty() && Character.isUpperCase(ident.charAt(0)) && !header.packageName.isEmpty()) {
+            return Optional.of(new CrossLanguageSymbol(header.packageName + "." + ident, null));
         }
 
         return Optional.empty();
@@ -149,11 +168,30 @@ final class KotlinCrossLanguageResolver {
             }
 
             Pattern tokenPattern = Pattern.compile("\\b" + Pattern.quote(targetToken) + "\\b");
+            boolean inBlockComment = false;
             for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
                 String rawLine = lines[lineIdx];
                 String trimmed = rawLine.trim();
-                if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*") || trimmed.startsWith("package ")) {
+                if (inBlockComment) {
+                    int endIdx = rawLine.indexOf("*/");
+                    if (endIdx < 0) {
+                        continue;
+                    }
+                    inBlockComment = false;
+                    rawLine = " ".repeat(endIdx + 2) + rawLine.substring(endIdx + 2);
+                    trimmed = rawLine.trim();
+                }
+                if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("package ")) {
                     continue;
+                }
+                if (trimmed.startsWith("/*")) {
+                    int endIdx = rawLine.indexOf("*/", rawLine.indexOf("/*") + 2);
+                    if (endIdx < 0) {
+                        inBlockComment = true;
+                        continue;
+                    }
+                    rawLine = " ".repeat(endIdx + 2) + rawLine.substring(endIdx + 2);
+                    trimmed = rawLine.trim();
                 }
                 if (trimmed.startsWith("import ")) {
                     if (isTypeOnly && rawLine.contains(symbolFqn)) {
@@ -179,7 +217,8 @@ final class KotlinCrossLanguageResolver {
                     if (isInsideStringOrComment(rawLine, start)) {
                         continue;
                     }
-                    if (!includeDeclaration && isDeclarationSite(rawLine, start, isTypeOnly)) {
+                    boolean isDecl = isDeclarationSite(rawLine, start, isTypeOnly);
+                    if (!includeDeclaration && isDecl) {
                         continue;
                     }
                     if (isTypeOnly) {
@@ -188,11 +227,16 @@ final class KotlinCrossLanguageResolver {
                     } else {
                         boolean qualified = start > 0 && rawLine.charAt(start - 1) == '.';
                         boolean isCall = end < rawLine.length() && rawLine.substring(end).stripLeading().startsWith("(");
-                        if (qualified || (directStaticImport && isCall)) {
+                        if (qualified || (directStaticImport && isCall) || (includeDeclaration && isDecl)) {
                             results.add(new Location(fileUri.toString(),
                                     new Range(new Position(lineIdx, start), new Position(lineIdx, end))));
                         }
                     }
+                }
+                int openBlock = lines[lineIdx].lastIndexOf("/*");
+                int closeBlock = lines[lineIdx].lastIndexOf("*/");
+                if (openBlock > closeBlock && !isInsideStringOrComment(lines[lineIdx], openBlock)) {
+                    inBlockComment = true;
                 }
             }
         }
@@ -232,6 +276,20 @@ final class KotlinCrossLanguageResolver {
                                 new Range(new Position(i, m.start(1)), new Position(i, m.end(1)))));
                     } else {
                         Pattern overridePattern = Pattern.compile("\\boverride\\s+fun\\s+" + Pattern.quote(memberName) + "\\b");
+                        int braceDepth = 0;
+                        boolean seenOpenBrace = false;
+                        for (int c = 0; c < lines[i].length(); c++) {
+                            char ch = lines[i].charAt(c);
+                            if (ch == '{') {
+                                braceDepth++;
+                                seenOpenBrace = true;
+                            } else if (ch == '}') {
+                                braceDepth--;
+                            }
+                        }
+                        if (seenOpenBrace && braceDepth <= 0) {
+                            continue;
+                        }
                         for (int j = i + 1; j < lines.length; j++) {
                             String ml = lines[j];
                             Matcher om = overridePattern.matcher(ml);
@@ -242,6 +300,18 @@ final class KotlinCrossLanguageResolver {
                                             new Range(new Position(j, nameStart), new Position(j, nameStart + memberName.length()))));
                                     break;
                                 }
+                            }
+                            for (int c = 0; c < ml.length(); c++) {
+                                char ch = ml.charAt(c);
+                                if (ch == '{') {
+                                    braceDepth++;
+                                    seenOpenBrace = true;
+                                } else if (ch == '}') {
+                                    braceDepth--;
+                                }
+                            }
+                            if (seenOpenBrace && braceDepth <= 0) {
+                                break;
                             }
                         }
                     }
@@ -273,7 +343,9 @@ final class KotlinCrossLanguageResolver {
             if (ws.getModules() == null) continue;
             for (ModuleInfo mod : ws.getModules()) {
                 addRoots(files, mod.getSourceRoots());
+                addRoots(files, mod.getGeneratedSourceRoots());
                 addRoots(files, mod.getTestSourceRoots());
+                addRoots(files, mod.getTestGeneratedSourceRoots());
             }
         }
         return new ArrayList<>(files);

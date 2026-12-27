@@ -1,7 +1,9 @@
 package dev.kblang.api.rpc;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 public class ImportProjectParams {
     private String rootDir;
@@ -15,6 +17,7 @@ public class ImportProjectParams {
     private String gradleUserHome;
     private String mavenWorkerClasspath;
     private String vmOptions;
+    private Map<String, String> properties = new LinkedHashMap<>();
     private boolean offline;
     private boolean downloadSources;
 
@@ -111,6 +114,14 @@ public class ImportProjectParams {
 
     public void setVmOptions(String vmOptions) {
         this.vmOptions = vmOptions;
+    }
+
+    public Map<String, String> getProperties() {
+        return properties;
+    }
+
+    public void setProperties(Map<String, String> properties) {
+        this.properties = properties != null ? new LinkedHashMap<>(properties) : new LinkedHashMap<>();
     }
 
     public boolean isOffline() {

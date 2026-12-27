@@ -145,7 +145,7 @@ function packageExtension(extensionName) {
   if (fs.existsSync(localVsce)) {
     run(localVsce, packageArgs, extensionDir);
   } else {
-    run(isWindows ? 'npx.cmd' : 'npx', ['--yes', '@vscode/vsce', ...packageArgs], extensionDir);
+    run(isWindows ? 'npx.cmd' : 'npx', ['--yes', '@vscode/vsce@3.2.2', ...packageArgs], extensionDir);
   }
   console.log(`[vsix] ${path.join(extensionDir, output)}`);
 }

@@ -45,12 +45,17 @@ final class MavenCliRunner {
         String previousMavenHome = System.getProperty("maven.home");
         String previousProjectRoot = System.getProperty("maven.multiModuleProjectDirectory");
         ClassLoader previousContext = Thread.currentThread().getContextClassLoader();
+        PrintStream previousOut = System.out;
         ByteArrayOutputStream stdout = new ByteArrayOutputStream();
         ByteArrayOutputStream stderr = new ByteArrayOutputStream();
         try (URLClassLoader loader = new URLClassLoader(
                 urls.toArray(URL[]::new),
                 ClassLoader.getPlatformClassLoader()
         )) {
+            PrintStream capturedOut = new PrintStream(stdout, true, StandardCharsets.UTF_8);
+            PrintStream capturedErr = new PrintStream(stderr, true, StandardCharsets.UTF_8);
+            // Redirect System.out during in-process MavenCli execution so plugin/extension prints never corrupt JSON stdout.
+            System.setOut(capturedOut);
             System.setProperty("maven.home", mavenHome.toString());
             System.setProperty("maven.multiModuleProjectDirectory", projectRoot.toString());
             Thread.currentThread().setContextClassLoader(loader);
@@ -68,8 +73,8 @@ final class MavenCliRunner {
                     cli,
                     mavenArguments(arguments, output),
                     projectRoot.toString(),
-                    new PrintStream(stdout, true, StandardCharsets.UTF_8),
-                    new PrintStream(stderr, true, StandardCharsets.UTF_8)
+                    capturedOut,
+                    capturedErr
             );
             String log = stderr.toString(StandardCharsets.UTF_8);
             if (!log.isBlank()) {
@@ -86,6 +91,7 @@ final class MavenCliRunner {
                 );
             }
         } finally {
+            System.setOut(previousOut);
             Thread.currentThread().setContextClassLoader(previousContext);
             restoreProperty("maven.home", previousMavenHome);
             restoreProperty("maven.multiModuleProjectDirectory", previousProjectRoot);

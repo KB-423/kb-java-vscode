@@ -27,7 +27,8 @@
 # Kotlin runtime metadata & reflection
 -keep class kotlin.Metadata { *; }
 -keep class kotlin.jvm.internal.** { *; }
--keep class kotlin.reflect.jvm.internal.** { *; }
+-keep class kotlin.reflect.** { *; }
+-keep class kotlin.metadata.** { *; }
 -keep class kotlin.coroutines.** { *; }
 -keep class kotlin.script.** { *; }
 -keep class kotlinx.coroutines.** { *; }
@@ -40,6 +41,8 @@
 -keep class org.jetbrains.kotlin.analysis.api.standalone.** { *; }
 -keep class org.jetbrains.kotlin.analysis.api.platform.** { *; }
 -keep class org.jetbrains.kotlin.scripting.** { *; }
+-keep class org.jetbrains.kotlin.assignment.** { *; }
+-keep class org.jetbrains.kotlin.cli.common.arguments.** { *; }
 
 # IntelliJ Platform VFS / PSI / ResourceBundle core services instantiated dynamically
 -keep class com.intellij.DynamicBundle { *; }
@@ -49,6 +52,12 @@
 -keep class com.intellij.openapi.vfs.impl.** { *; }
 -keep class com.intellij.openapi.application.impl.** { *; }
 -keep class com.sun.jna.** { *; }
+
+# Kotlin KDoc & IntelliJ PSI elements instantiated reflectively via getConstructor(ASTNode.class) / StubElement subtypes
+-keep class org.jetbrains.kotlin.kdoc.** { *; }
+-keepclassmembers class * implements com.intellij.psi.PsiElement {
+    public <init>(...);
+}
 
 # Caffeine dynamically constructs cache/node class names via Class.forName (e.g. SSMS, PSA, etc.)
 -keep class com.github.benmanes.caffeine.cache.** { *; }

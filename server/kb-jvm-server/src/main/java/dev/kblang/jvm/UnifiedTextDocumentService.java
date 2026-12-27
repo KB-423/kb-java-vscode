@@ -91,13 +91,13 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
         if (params == null || params.getTextDocument() == null) return;
         String rawUri = params.getTextDocument().getUri();
         String langId = params.getTextDocument().getLanguageId();
-        try {
-            documentStore.open(URI.create(rawUri), langId, params.getTextDocument().getText());
-        } catch (IllegalArgumentException ignored) {
-        }
         Optional<LanguagePlugin> plugin = registry.resolveForLanguageId(langId);
         if (plugin.isEmpty()) {
             plugin = registry.resolveForUri(rawUri);
+        }
+        try {
+            documentStore.open(URI.create(rawUri), langId, params.getTextDocument().getText());
+        } catch (IllegalArgumentException ignored) {
         }
         plugin.ifPresent(p -> p.languageServer().getTextDocumentService().didOpen(params));
     }
@@ -150,40 +150,56 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
         }
     }
 
+    private static String extractUri(org.eclipse.lsp4j.TextDocumentIdentifier id) {
+        return id != null ? id.getUri() : null;
+    }
+
     @Override
     public CompletableFuture<Either<List<CompletionItem>, CompletionList>> completion(CompletionParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.completion(params), Either.forLeft(List.of()));
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.completion(params), Either.forLeft(List.of()));
     }
 
     @Override
     public CompletableFuture<Hover> hover(HoverParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.hover(params), null);
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.hover(params), null);
     }
 
     @Override
     public CompletableFuture<SignatureHelp> signatureHelp(SignatureHelpParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.signatureHelp(params), new SignatureHelp(List.of(), 0, 0));
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.signatureHelp(params), new SignatureHelp(List.of(), 0, 0));
     }
 
     @Override
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> definition(DefinitionParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.definition(params), Either.forRight(List.of()));
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.definition(params), Either.forRight(List.of()));
     }
 
     @Override
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> typeDefinition(TypeDefinitionParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.typeDefinition(params), Either.forLeft(List.of()));
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.typeDefinition(params), Either.forLeft(List.of()));
     }
 
     @Override
     public CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> implementation(ImplementationParams params) {
-        String rawUri = params.getTextDocument().getUri();
+        String rawUri = params != null ? extractUri(params.getTextDocument()) : null;
+        if (rawUri == null) {
+            return CompletableFuture.completedFuture(Either.forLeft(List.of()));
+        }
         Optional<LanguagePlugin> originOpt = registry.resolveForUri(rawUri);
         if (originOpt.isEmpty()) {
             return CompletableFuture.completedFuture(Either.forLeft(List.of()));
         }
         LanguagePlugin origin = originOpt.get();
-        return origin.languageServer().getTextDocumentService().implementation(params).thenApply(res -> {
+        CompletableFuture<Either<List<? extends Location>, List<? extends LocationLink>>> primaryFuture;
+        try {
+            primaryFuture = origin.languageServer().getTextDocumentService().implementation(params);
+        } catch (Exception e) {
+            return CompletableFuture.completedFuture(Either.forLeft(List.of()));
+        }
+        if (primaryFuture == null) {
+            return CompletableFuture.completedFuture(Either.forLeft(List.of()));
+        }
+        return primaryFuture.exceptionally(err -> Either.forLeft(List.of())).thenApply(res -> {
             if (!registry.hasMixedLanguageWorkspace()) {
                 return res;
             }
@@ -208,15 +224,17 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
                 for (LocationLink link : res.getRight()) {
                     if (link != null && link.getTargetUri() != null) {
                         Range r = link.getTargetSelectionRange() != null ? link.getTargetSelectionRange() : link.getTargetRange();
-                        Location loc = new Location(link.getTargetUri(), r);
-                        if (seen.add(locKey(loc))) {
-                            merged.add(loc);
+                        if (r != null) {
+                            Location loc = new Location(link.getTargetUri(), r);
+                            if (seen.add(locKey(loc))) {
+                                merged.add(loc);
+                            }
                         }
                     }
                 }
             }
             for (Location loc : extra) {
-                if (seen.add(locKey(loc))) {
+                if (loc != null && loc.getUri() != null && loc.getRange() != null && seen.add(locKey(loc))) {
                     merged.add(loc);
                 }
             }
@@ -226,14 +244,26 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends Location>> references(ReferenceParams params) {
-        String rawUri = params.getTextDocument().getUri();
+        String rawUri = params != null ? extractUri(params.getTextDocument()) : null;
+        if (rawUri == null) {
+            return CompletableFuture.completedFuture(List.of());
+        }
         Optional<LanguagePlugin> originOpt = registry.resolveForUri(rawUri);
         if (originOpt.isEmpty()) {
             return CompletableFuture.completedFuture(List.of());
         }
         LanguagePlugin origin = originOpt.get();
         boolean includeDecl = params.getContext() != null && params.getContext().isIncludeDeclaration();
-        return origin.languageServer().getTextDocumentService().references(params).thenApply(primary -> {
+        CompletableFuture<List<? extends Location>> primaryFuture;
+        try {
+            primaryFuture = origin.languageServer().getTextDocumentService().references(params);
+        } catch (Exception e) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        if (primaryFuture == null) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        return primaryFuture.exceptionally(err -> List.of()).thenApply(primary -> {
             if (!registry.hasMixedLanguageWorkspace()) {
                 return primary != null ? primary : List.of();
             }
@@ -256,7 +286,7 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
                 }
             }
             for (Location loc : extra) {
-                if (seen.add(locKey(loc))) {
+                if (loc != null && loc.getUri() != null && loc.getRange() != null && seen.add(locKey(loc))) {
                     merged.add(loc);
                 }
             }
@@ -266,48 +296,60 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
 
     @Override
     public CompletableFuture<List<? extends DocumentHighlight>> documentHighlight(DocumentHighlightParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.documentHighlight(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.documentHighlight(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>> documentSymbol(DocumentSymbolParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.documentSymbol(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.documentSymbol(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<Either<Command, CodeAction>>> codeAction(CodeActionParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.codeAction(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.codeAction(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<? extends CodeLens>> codeLens(CodeLensParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.codeLens(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.codeLens(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<? extends TextEdit>> formatting(DocumentFormattingParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.formatting(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.formatting(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<? extends TextEdit>> rangeFormatting(DocumentRangeFormattingParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.rangeFormatting(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.rangeFormatting(params), List.of());
     }
 
     @Override
     public CompletableFuture<Either3<Range, PrepareRenameResult, PrepareRenameDefaultBehavior>> prepareRename(PrepareRenameParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.prepareRename(params), null);
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.prepareRename(params), null);
     }
 
     @Override
     public CompletableFuture<WorkspaceEdit> rename(RenameParams params) {
-        String rawUri = params.getTextDocument().getUri();
+        String rawUri = params != null ? extractUri(params.getTextDocument()) : null;
+        if (rawUri == null) {
+            return CompletableFuture.completedFuture(new WorkspaceEdit());
+        }
         Optional<LanguagePlugin> originOpt = registry.resolveForUri(rawUri);
         if (originOpt.isEmpty()) {
             return CompletableFuture.completedFuture(new WorkspaceEdit());
         }
         LanguagePlugin origin = originOpt.get();
-        return origin.languageServer().getTextDocumentService().rename(params).thenApply(edit -> {
+        CompletableFuture<WorkspaceEdit> primaryFuture;
+        try {
+            primaryFuture = origin.languageServer().getTextDocumentService().rename(params);
+        } catch (Exception e) {
+            return CompletableFuture.completedFuture(new WorkspaceEdit());
+        }
+        if (primaryFuture == null) {
+            return CompletableFuture.completedFuture(new WorkspaceEdit());
+        }
+        return primaryFuture.exceptionally(err -> new WorkspaceEdit()).thenApply(edit -> {
             if (!registry.hasMixedLanguageWorkspace()) {
                 return edit != null ? edit : new WorkspaceEdit();
             }
@@ -321,6 +363,30 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
                 return edit != null ? edit : new WorkspaceEdit();
             }
             WorkspaceEdit result = edit != null ? edit : new WorkspaceEdit();
+            if (result.getDocumentChanges() != null && !result.getDocumentChanges().isEmpty()) {
+                Map<String, List<TextEdit>> extraByUri = new LinkedHashMap<>();
+                for (Location loc : extra) {
+                    List<TextEdit> list = extraByUri.computeIfAbsent(loc.getUri(), k -> new ArrayList<>());
+                    boolean duplicate = list.stream().anyMatch(te ->
+                            te.getRange() != null
+                                    && te.getRange().getStart().getLine() == loc.getRange().getStart().getLine()
+                                    && te.getRange().getStart().getCharacter() == loc.getRange().getStart().getCharacter()
+                    );
+                    if (!duplicate) {
+                        list.add(new TextEdit(loc.getRange(), params.getNewName()));
+                    }
+                }
+                List<Either<org.eclipse.lsp4j.TextDocumentEdit, org.eclipse.lsp4j.ResourceOperation>> docChanges =
+                        new ArrayList<>(result.getDocumentChanges());
+                for (Map.Entry<String, List<TextEdit>> e : extraByUri.entrySet()) {
+                    docChanges.add(Either.forLeft(new org.eclipse.lsp4j.TextDocumentEdit(
+                            new org.eclipse.lsp4j.VersionedTextDocumentIdentifier(e.getKey(), null),
+                            e.getValue()
+                    )));
+                }
+                result.setDocumentChanges(docChanges);
+                return result;
+            }
             Map<String, List<TextEdit>> changes = result.getChanges() != null
                     ? new LinkedHashMap<>(result.getChanges())
                     : new LinkedHashMap<>();
@@ -357,60 +423,63 @@ public final class UnifiedTextDocumentService implements TextDocumentService {
     }
 
     private static String locKey(Location loc) {
+        if (loc == null || loc.getUri() == null || loc.getRange() == null || loc.getRange().getStart() == null) {
+            return "";
+        }
         return loc.getUri() + ":" + loc.getRange().getStart().getLine() + ":" + loc.getRange().getStart().getCharacter();
     }
 
     @Override
     public CompletableFuture<SemanticTokens> semanticTokensFull(SemanticTokensParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.semanticTokensFull(params), new SemanticTokens(List.of()));
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.semanticTokensFull(params), new SemanticTokens(List.of()));
     }
 
     @Override
     public CompletableFuture<List<InlayHint>> inlayHint(InlayHintParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.inlayHint(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.inlayHint(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<FoldingRange>> foldingRange(FoldingRangeRequestParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.foldingRange(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.foldingRange(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<SelectionRange>> selectionRange(SelectionRangeParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.selectionRange(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.selectionRange(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<CallHierarchyItem>> prepareCallHierarchy(CallHierarchyPrepareParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.prepareCallHierarchy(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.prepareCallHierarchy(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<CallHierarchyIncomingCall>> callHierarchyIncomingCalls(CallHierarchyIncomingCallsParams params) {
-        String uri = params.getItem() != null ? params.getItem().getUri() : null;
+        String uri = params != null && params.getItem() != null ? params.getItem().getUri() : null;
         return route(uri, s -> s.callHierarchyIncomingCalls(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<CallHierarchyOutgoingCall>> callHierarchyOutgoingCalls(CallHierarchyOutgoingCallsParams params) {
-        String uri = params.getItem() != null ? params.getItem().getUri() : null;
+        String uri = params != null && params.getItem() != null ? params.getItem().getUri() : null;
         return route(uri, s -> s.callHierarchyOutgoingCalls(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> prepareTypeHierarchy(TypeHierarchyPrepareParams params) {
-        return route(params.getTextDocument().getUri(), s -> s.prepareTypeHierarchy(params), List.of());
+        return route(params != null ? extractUri(params.getTextDocument()) : null, s -> s.prepareTypeHierarchy(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySupertypes(TypeHierarchySupertypesParams params) {
-        String uri = params.getItem() != null ? params.getItem().getUri() : null;
+        String uri = params != null && params.getItem() != null ? params.getItem().getUri() : null;
         return route(uri, s -> s.typeHierarchySupertypes(params), List.of());
     }
 
     @Override
     public CompletableFuture<List<TypeHierarchyItem>> typeHierarchySubtypes(TypeHierarchySubtypesParams params) {
-        String uri = params.getItem() != null ? params.getItem().getUri() : null;
+        String uri = params != null && params.getItem() != null ? params.getItem().getUri() : null;
         return route(uri, s -> s.typeHierarchySubtypes(params), List.of());
     }
 }

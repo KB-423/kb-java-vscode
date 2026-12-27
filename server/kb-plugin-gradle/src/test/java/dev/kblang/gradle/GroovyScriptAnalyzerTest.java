@@ -84,6 +84,28 @@ class GroovyScriptAnalyzerTest {
     }
 
     @Test
+    void recoversSymbolsAndBlockPathWhenSyntaxErrorIsOnAnotherLine() {
+        String brokenElsewhere = """
+                plugins {
+                    id 'java'
+                def bad = ((((
+                }
+
+                dependencies {
+                    implementation 'org.slf4j:slf4j-api:2.0.16'
+                }
+                """;
+        AnalyzeGroovyScriptResult res = GroovyScriptAnalyzer.analyze(
+                new AnalyzeGroovyScriptParams("build.gradle", brokenElsewhere, 6, 4)
+        );
+        assertFalse(res.getDiagnostics().isEmpty(), "Expected Groovy syntax diagnostic on broken line");
+        assertEquals(List.of("dependencies"), res.getBlockPath(),
+                "Expected blockPath recovery even when syntax error is on a different line");
+        assertTrue(res.getSymbols().stream().anyMatch(s -> "dependencies".equals(s.getName())),
+                "Expected symbols recovery even when syntax error is on a different line");
+    }
+
+    @Test
     void extractsIncludeAndIncludeBuildReferencesFromSettingsGradle() {
         String settings = """
                 rootProject.name = 'demo'

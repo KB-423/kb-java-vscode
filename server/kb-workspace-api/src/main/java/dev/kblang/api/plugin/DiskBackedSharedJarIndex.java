@@ -55,6 +55,8 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
     private record CachedCallableShard(long size, long mtimeMillis, List<JarCallableEntry> entries) {
     }
 
+    private static final int MAX_MEMORY_SHARDS = 512;
+
     private final Path cacheDir;
     private final ConcurrentHashMap<Path, CachedJarShard> jarShards = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Path, CachedCallableShard> callableShards = new ConcurrentHashMap<>();
@@ -140,6 +142,7 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
             if (loaded != null) {
                 diskHits.incrementAndGet();
                 Map<String, JarSymbolEntry> unmodifiable = Collections.unmodifiableMap(loaded);
+                evictIfFull(jarShards);
                 jarShards.put(jarPath, new CachedJarShard(size, mtime, unmodifiable));
                 return unmodifiable;
             }
@@ -147,6 +150,7 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
             diskMisses.incrementAndGet();
             Map<String, JarSymbolEntry> scanned = scanJar(jarPath);
             Map<String, JarSymbolEntry> unmodifiable = Collections.unmodifiableMap(scanned);
+            evictIfFull(jarShards);
             jarShards.put(jarPath, new CachedJarShard(size, mtime, unmodifiable));
             writeJarShardToDisk(shardFile, jarPath.toString(), size, mtime, unmodifiable);
             return unmodifiable;
@@ -238,6 +242,7 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
             if (loaded != null) {
                 diskHits.incrementAndGet();
                 List<JarCallableEntry> unmodifiable = List.copyOf(loaded);
+                evictIfFull(callableShards);
                 callableShards.put(jarPath, new CachedCallableShard(size, mtime, unmodifiable));
                 return unmodifiable;
             }
@@ -245,9 +250,23 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
             diskMisses.incrementAndGet();
             List<JarCallableEntry> scanned = scanJarKotlinCallables(jarPath, extractor);
             List<JarCallableEntry> unmodifiable = List.copyOf(scanned);
+            evictIfFull(callableShards);
             callableShards.put(jarPath, new CachedCallableShard(size, mtime, unmodifiable));
             writeCallableShardToDisk(shardFile, jarPath.toString(), size, mtime, unmodifiable);
             return unmodifiable;
+        }
+    }
+
+    private static <K, V> void evictIfFull(ConcurrentHashMap<K, V> map) {
+        if (map.size() < MAX_MEMORY_SHARDS) {
+            return;
+        }
+        int toRemove = Math.max(1, map.size() - MAX_MEMORY_SHARDS + 64);
+        var it = map.keySet().iterator();
+        while (toRemove > 0 && it.hasNext()) {
+            it.next();
+            it.remove();
+            toRemove--;
         }
     }
 
@@ -255,7 +274,6 @@ public final class DiskBackedSharedJarIndex implements SharedJarIndex {
     public void trimMemory() {
         jarShards.clear();
         callableShards.clear();
-        jarLocks.clear();
         synchronized (jdkLock) {
             jdkSymbols = null;
         }

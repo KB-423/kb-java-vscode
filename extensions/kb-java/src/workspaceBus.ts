@@ -8,7 +8,7 @@ import type {
 
 export interface WorkspaceBusHooks {
   onWorkspacePublished?: (workspace: WorkspaceContext) => void;
-  onWorkspaceCleared?: (workspaceId: string) => void;
+  onWorkspaceCleared?: (workspaceId: string, source?: BuildSource) => void;
   sendJvmRequest?: <R = unknown>(method: string, params?: unknown) => Promise<R | undefined>;
   sendJvmNotification?: (method: string, params?: unknown) => void;
 }
@@ -48,7 +48,7 @@ export function createWorkspaceBus(
       const existing = store.get(cacheKey(rootPath, source));
       store.delete(cacheKey(rootPath, source));
       if (existing) {
-        hooks.onWorkspaceCleared?.(existing.workspaceId);
+        hooks.onWorkspaceCleared?.(existing.workspaceId, source);
       }
     },
     getWorkspace(rootPath, source) {

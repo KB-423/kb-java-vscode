@@ -43,4 +43,24 @@ class WorkspaceApiTest {
 
         assertEquals(ctx, restored);
     }
+
+    @Test
+    void equalsAndHashCodeCoverAllSemanticFields() {
+        WorkspaceContext a = new WorkspaceContext("/tmp/demo", "/tmp/demo", "gradle");
+        WorkspaceContext b = new WorkspaceContext("/tmp/demo", "/tmp/demo", "gradle");
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
+
+        b.setScriptClasspath(List.of("/tmp/gradle-api.jar"));
+        assertNotEquals(a, b);
+
+        ModuleInfo m1 = new ModuleInfo("app", "/tmp/demo/app");
+        ModuleInfo m2 = new ModuleInfo("app", "/tmp/demo/app");
+        assertEquals(m1, m2);
+        m2.getAnnotationProcessorPath().add("/tmp/lombok.jar");
+        assertNotEquals(m1, m2);
+        m2.setAnnotationProcessorPath(List.of());
+        m2.getTasks().add(new BuildTaskInfo("compileJava", ":compileJava", "build", "Compile Java"));
+        assertNotEquals(m1, m2);
+    }
 }

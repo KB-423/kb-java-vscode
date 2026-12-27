@@ -163,6 +163,21 @@ public class JavaCompilerEngine {
         return stateRevision.get();
     }
 
+    private volatile String inlayHintsParameterNames = "literals";
+
+    public String getInlayHintsParameterNames() {
+        return inlayHintsParameterNames;
+    }
+
+    public boolean setInlayHintsParameterNames(String mode) {
+        String normalized = (mode != null && "none".equalsIgnoreCase(mode.trim())) ? "none" : "literals";
+        if (normalized.equals(this.inlayHintsParameterNames)) {
+            return false;
+        }
+        this.inlayHintsParameterNames = normalized;
+        return true;
+    }
+
     public Path getConfiguredJavaHome() {
         return configuredJavaHome;
     }
@@ -306,6 +321,16 @@ public class JavaCompilerEngine {
                             boolean dirty = !Files.isRegularFile(classFile)
                                     || Files.getLastModifiedTime(javaFile).toMillis()
                                     > Files.getLastModifiedTime(classFile).toMillis();
+                            if (!dirty) {
+                                URI javaUri = normalizeUri(javaFile.toUri());
+                                String openContent = openDocuments.get(javaUri);
+                                if (openContent != null) {
+                                    String diskContent = readDiskContent(javaUri);
+                                    if (!openContent.equals(diskContent)) {
+                                        dirty = true;
+                                    }
+                                }
+                            }
                             if (dirty) {
                                 dirtyFiles.add(javaFile);
                             }
@@ -318,12 +343,26 @@ public class JavaCompilerEngine {
                     continue;
                 }
 
+                List<ModuleInfo> visibleMods = workspaceIndex.collectVisibleModules(workspace, mod);
+                List<File> modOutputDirs = new ArrayList<>();
+                for (ModuleInfo vm : visibleMods) {
+                    if (vm.getOutputDir() != null) {
+                        Path p = Path.of(vm.getOutputDir());
+                        if (Files.isDirectory(p)) modOutputDirs.add(p.toFile());
+                    }
+                    for (String cd : vm.getClassesDirs()) {
+                        Path p = Path.of(cd);
+                        if (Files.isDirectory(p) && !modOutputDirs.contains(p.toFile())) modOutputDirs.add(p.toFile());
+                    }
+                }
+                List<Path> modSourceRoots = workspaceIndex.collectSourceRoots(workspace, mod, false);
+
                 // If kb.java.javaHome points to a different JDK (e.g. JDK 8 on a JDK 25 server),
                 // invoke `<kb.java.javaHome>/bin/javac` directly so cross-version APIs & bytecode match 100%.
                 Path externalJavac = resolveExternalJavac();
                 if (externalJavac != null) {
                     List<String> extErrors = compileDirtyWithExternalJavac(
-                            externalJavac, mod, dirtyFiles, allOutputDirs, allSourceRoots,
+                            externalJavac, mod, dirtyFiles, modOutputDirs, modSourceRoots,
                             lombokJars, outDir, workspace.getTargetJavaVersion()
                     );
                     totalCompiled += dirtyFiles.size();
@@ -335,7 +374,7 @@ public class JavaCompilerEngine {
                 }
 
                 try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
-                    List<File> cpFiles = new ArrayList<>(allOutputDirs);
+                    List<File> cpFiles = new ArrayList<>(modOutputDirs);
                     for (String cpEntry : mod.getClasspath()) {
                         Path p = Path.of(cpEntry);
                         if (Files.exists(p)) {
@@ -345,9 +384,9 @@ public class JavaCompilerEngine {
                     if (!cpFiles.isEmpty()) {
                         fm.setLocation(StandardLocation.CLASS_PATH, cpFiles);
                     }
-                    if (!allSourceRoots.isEmpty()) {
+                    if (!modSourceRoots.isEmpty()) {
                         fm.setLocation(StandardLocation.SOURCE_PATH,
-                                allSourceRoots.stream().map(Path::toFile).toList());
+                                modSourceRoots.stream().map(Path::toFile).toList());
                     }
                     Files.createDirectories(outDir);
                     fm.setLocation(StandardLocation.CLASS_OUTPUT, List.of(outDir.toFile()));
@@ -481,11 +520,17 @@ public class JavaCompilerEngine {
             if (targetJavaVersion != null) {
                 String ver = normalizeReleaseVersion(targetJavaVersion);
                 if (ver != null) {
-                    if (isJdk8) {
+                    boolean targetIs8 = "8".equals(ver) || "1.8".equals(ver);
+                    if (isJdk8 && targetIs8) {
                         argLines.add("-source");
                         argLines.add("1.8");
                         argLines.add("-target");
                         argLines.add("1.8");
+                    } else if (isJdk8) {
+                        argLines.add("-source");
+                        argLines.add(ver);
+                        argLines.add("-target");
+                        argLines.add(ver);
                     } else {
                         argLines.add("--release");
                         argLines.add(ver);
@@ -619,16 +664,17 @@ public class JavaCompilerEngine {
 
     public void openDocument(URI uri, String content) {
         URI normalized = normalizeUri(uri);
-        String prev = openDocuments.put(normalized, content);
+        String safeContent = content != null ? content : "";
+        String prev = openDocuments.put(normalized, safeContent);
         if (prev != null) {
-            if (!prev.equals(content)) {
+            if (!prev.equals(safeContent)) {
                 stateRevision.incrementAndGet();
                 invalidateCompletionSessionsExcept(normalized);
             }
             return;
         }
         String disk = readDiskContent(normalized);
-        if (disk == null || !disk.equals(content)) {
+        if (disk == null || !disk.equals(safeContent)) {
             stateRevision.incrementAndGet();
             invalidateCompletionSessionsExcept(normalized);
         }
@@ -636,8 +682,9 @@ public class JavaCompilerEngine {
 
     public void updateDocument(URI uri, String content) {
         URI normalized = normalizeUri(uri);
-        String prev = openDocuments.put(normalized, content);
-        if (!content.equals(prev)) {
+        String safeContent = content != null ? content : "";
+        String prev = openDocuments.put(normalized, safeContent);
+        if (!safeContent.equals(prev)) {
             stateRevision.incrementAndGet();
             invalidateCompletionSessionsExcept(normalized);
         }
@@ -658,10 +705,10 @@ public class JavaCompilerEngine {
                     int startOffset = positionToStringOffset(text, range.getStart());
                     int endOffset = positionToStringOffset(text, range.getEnd());
                     if (startOffset >= 0 && endOffset >= startOffset && endOffset <= text.length()) {
-                        text = text.substring(0, startOffset) + change.getText() + text.substring(endOffset);
-                    } else {
-                        text = change.getText();
+                        String repl = change.getText() != null ? change.getText() : "";
+                        text = text.substring(0, startOffset) + repl + text.substring(endOffset);
                     }
+                    // Ignore out-of-bounds incremental edits rather than replacing the entire file.
                 }
             }
             return text;
@@ -727,7 +774,8 @@ public class JavaCompilerEngine {
     ).toAbsolutePath().normalize();
 
     static boolean isVirtualUri(URI uri) {
-        return uri != null && JarSourceResolver.SCHEME.equalsIgnoreCase(uri.getScheme());
+        return uri != null && (JarSourceResolver.SCHEME.equalsIgnoreCase(uri.getScheme())
+                || JarSourceResolver.CLASS_SCHEME.equalsIgnoreCase(uri.getScheme()));
     }
 
     static boolean isUntitledUri(String rawUri) {
@@ -1254,7 +1302,7 @@ public class JavaCompilerEngine {
             }
 
             List<Path> candidateFiles = workspace != null
-                    ? prefilterWorkspaceFilesContaining(workspace, targetName)
+                    ? prefilterWorkspaceFilesContaining(workspace, targetPath, targetName)
                     : List.of(targetPath);
 
             try (AnalysisSession session = createMultiFileSession(normalizedUri, candidateFiles, workspace)) {
@@ -1383,7 +1431,7 @@ public class JavaCompilerEngine {
             }
 
             List<Path> candidateFiles = workspace != null
-                    ? prefilterWorkspaceFilesContaining(workspace, searchToken)
+                    ? prefilterWorkspaceFilesContaining(workspace, targetPath, searchToken)
                     : List.of(targetPath);
 
             try (AnalysisSession session = createMultiFileSession(normalizedUri, candidateFiles, workspace)) {
@@ -1470,7 +1518,10 @@ public class JavaCompilerEngine {
                 return null;
             }
             Element el = resolveElement(session.trees, session.elements, path);
-            if (el == null || session.trees.getPath(el) == null) {
+            if (el == null) {
+                return null;
+            }
+            if (session.trees.getPath(el) == null && resolveWorkspaceSourceLocation(session, el).isEmpty()) {
                 return null; // Cannot rename external library symbols
             }
             String unitText = readCurrentContent(normalizedUri);
@@ -1555,11 +1606,17 @@ public class JavaCompilerEngine {
                 return null;
             }
             TreePath declPath = session.trees.getPath(typeEl);
-            if (declPath == null || declPath.getCompilationUnit() == null
-                    || declPath.getCompilationUnit().getSourceFile() == null) {
-                return null;
+            URI declUri;
+            if (declPath != null && declPath.getCompilationUnit() != null
+                    && declPath.getCompilationUnit().getSourceFile() != null) {
+                declUri = normalizeUri(declPath.getCompilationUnit().getSourceFile().toUri());
+            } else {
+                Optional<Location> wsLoc = resolveWorkspaceSourceLocation(session, typeEl);
+                if (wsLoc.isEmpty()) {
+                    return null;
+                }
+                declUri = normalizeUri(URI.create(wsLoc.get().getUri()));
             }
-            URI declUri = normalizeUri(declPath.getCompilationUnit().getSourceFile().toUri());
             if (!"file".equalsIgnoreCase(declUri.getScheme())) {
                 return null;
             }
@@ -1858,21 +1915,22 @@ public class JavaCompilerEngine {
 
         // Check for @ annotation completion: @<prefix>
         int atIdx = findAnnotationAtIndex(beforeCursor);
-        if (atIdx >= 0) {
+        if (atIdx >= 0 && !isOffsetInsideStringOrComment(source, lineIdx, atIdx)) {
             String prefix = beforeCursor.substring(atIdx + 1);
             return completeAnnotations(normalizedUri, source, prefix);
         }
 
         // Check for method reference completion: <expr>::<prefix>
         int colonIdx = findMemberReferenceColonIndex(beforeCursor);
-        if (colonIdx > 0) {
+        if (colonIdx > 0 && !isOffsetInsideStringOrComment(source, lineIdx, colonIdx)) {
             String prefix = beforeCursor.substring(colonIdx + 2);
             return completeMethodReferences(normalizedUri, source, lineIdx, colonIdx, prefix);
         }
 
         // Check for member completion & IDEA postfix completion: <expr>.<prefix>
         int dotIdx = findMemberDotIndex(beforeCursor);
-        if (dotIdx > 0) {
+        if (dotIdx > 0 && !isOffsetInsideStringOrComment(source, lineIdx, dotIdx)
+                && !isNumericDecimalDot(beforeCursor, dotIdx)) {
             String prefix = beforeCursor.substring(dotIdx + 1);
             List<CompletionItem> members = completeMembers(normalizedUri, source, lineIdx, dotIdx, prefix);
             List<CompletionItem> postfix = PostfixCompletionProvider.provide(lineText, lineIdx, dotIdx, prefix);
@@ -2369,6 +2427,11 @@ public class JavaCompilerEngine {
             if (lineStart < 0) {
                 return -1;
             }
+            long nextLineStart = lineMap.getStartPosition(targetLine + 1L);
+            if (nextLineStart > lineStart) {
+                long maxCol = nextLineStart - lineStart - 1L;
+                targetChar = (int) Math.min(targetChar, Math.max(0L, maxCol));
+            }
             return lineStart + targetChar;
         } catch (Exception e) {
             return -1;
@@ -2808,10 +2871,43 @@ public class JavaCompilerEngine {
     }
 
     private List<Path> prefilterWorkspaceFilesContaining(WorkspaceContext workspace, String token) {
+        return prefilterWorkspaceFilesContaining(workspace, null, token);
+    }
+
+    private List<Path> prefilterWorkspaceFilesContaining(WorkspaceContext workspace, Path targetFile, String token) {
         if (token == null || token.isBlank()) {
             return List.of();
         }
-        List<Path> all = workspaceIndex.collectAllJavaSourceFiles(workspace);
+        List<Path> all;
+        ModuleInfo targetModule = targetFile != null
+                ? workspaceIndex.findModuleForFile(workspace, targetFile).orElse(null)
+                : null;
+        if (targetModule != null && workspace.getModules() != null && workspace.getModules().size() > 1) {
+            Set<Path> scoped = new java.util.LinkedHashSet<>();
+            Set<String> allowedModules = new java.util.HashSet<>();
+            for (ModuleInfo m : workspaceIndex.collectVisibleModules(workspace, targetModule)) {
+                allowedModules.add(m.getName());
+            }
+            for (ModuleInfo m : workspace.getModules()) {
+                if (m != null && !allowedModules.contains(m.getName())) {
+                    for (ModuleInfo dep : workspaceIndex.collectVisibleModules(workspace, m)) {
+                        if (targetModule.getName().equals(dep.getName())) {
+                            allowedModules.add(m.getName());
+                            break;
+                        }
+                    }
+                }
+            }
+            for (Path p : workspaceIndex.collectAllJavaSourceFiles(workspace)) {
+                ModuleInfo owner = workspaceIndex.findModuleForFile(workspace, p).orElse(null);
+                if (owner == null || allowedModules.contains(owner.getName())) {
+                    scoped.add(p);
+                }
+            }
+            all = new ArrayList<>(scoped);
+        } else {
+            all = workspaceIndex.collectAllJavaSourceFiles(workspace);
+        }
         List<Path> matched = new ArrayList<>();
         for (Path p : all) {
             URI uri = normalizeUri(p.toUri());
@@ -2894,18 +2990,17 @@ public class JavaCompilerEngine {
             if (!lombokJars.isEmpty()) {
                 baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
             }
-            workspaceFileManagers.put(wsKey, baseFileManager);
-        }
-
-        // Configure SOURCE_PATH with the owning module and its project dependencies so javac lazily
-        // loads referenced siblings without mixing unrelated modules from the same workspace.
-        if (workspace != null) {
-            List<Path> srcRoots = workspaceIndex.collectSourceRoots(
-                    workspace, targetModule, testSource
-            );
-            if (!srcRoots.isEmpty()) {
-                baseFileManager.setLocation(StandardLocation.SOURCE_PATH, srcRoots.stream().map(Path::toFile).toList());
+            // Configure SOURCE_PATH with the owning module and its project dependencies once before publishing
+            // baseFileManager so concurrent AnalysisSessions never race on JavacFileManager location tables.
+            if (workspace != null) {
+                List<Path> srcRoots = workspaceIndex.collectSourceRoots(
+                        workspace, targetModule, testSource
+                );
+                if (!srcRoots.isEmpty()) {
+                    baseFileManager.setLocation(StandardLocation.SOURCE_PATH, srcRoots.stream().map(Path::toFile).toList());
+                }
             }
+            workspaceFileManagers.put(wsKey, baseFileManager);
         }
 
         Map<String, VirtualJavaStub> kotlinStubs = collectKotlinStubsForModule(workspace, targetModule);
@@ -3337,14 +3432,9 @@ public class JavaCompilerEngine {
         }
         CrossLanguageBridge bridge = hs.bridge();
         Map<String, VirtualJavaStub> stubs = new HashMap<>();
-        List<ModuleInfo> modulesToCheck = new ArrayList<>();
-        modulesToCheck.add(targetModule);
-        if (workspace.getModules() != null) {
-            for (ModuleInfo mod : workspace.getModules()) {
-                if (mod != targetModule && mod.getLanguages() != null && mod.getLanguages().contains("kotlin")) {
-                    modulesToCheck.add(mod);
-                }
-            }
+        List<ModuleInfo> modulesToCheck = workspaceIndex.collectVisibleModules(workspace, targetModule);
+        if (modulesToCheck.isEmpty()) {
+            modulesToCheck = List.of(targetModule);
         }
         for (ModuleInfo mod : modulesToCheck) {
             if (mod.getLanguages() != null && mod.getLanguages().contains("kotlin")) {
@@ -4575,6 +4665,107 @@ public class JavaCompilerEngine {
             backslashes++;
         }
         return (backslashes & 1) == 1;
+    }
+
+    private static boolean isNumericDecimalDot(String beforeCursor, int dotIdx) {
+        if (dotIdx <= 0) {
+            return false;
+        }
+        int i = dotIdx - 1;
+        if (!Character.isDigit(beforeCursor.charAt(i))) {
+            return false;
+        }
+        while (i >= 0 && (Character.isDigit(beforeCursor.charAt(i)) || beforeCursor.charAt(i) == '_')) {
+            i--;
+        }
+        return i < 0 || !Character.isJavaIdentifierPart(beforeCursor.charAt(i));
+    }
+
+    private static boolean isOffsetInsideStringOrComment(String source, int lineIdx, int col) {
+        if (source == null || lineIdx < 0 || col < 0) {
+            return false;
+        }
+        String[] lines = source.split("\n", -1);
+        if (lineIdx >= lines.length) {
+            return false;
+        }
+        boolean inBlockComment = false;
+        boolean inTextBlock = false;
+        for (int li = 0; li <= lineIdx; li++) {
+            String line = lines[li];
+            int limit = li == lineIdx ? Math.min(col, line.length()) : line.length();
+            boolean inString = false;
+            boolean inChar = false;
+            for (int i = 0; i < limit; i++) {
+                char c = line.charAt(i);
+                char next = i + 1 < line.length() ? line.charAt(i + 1) : '\0';
+                if (inBlockComment) {
+                    if (c == '*' && next == '/') {
+                        inBlockComment = false;
+                        i++;
+                    }
+                    continue;
+                }
+                if (inTextBlock) {
+                    if (c == '\\' && i + 1 < limit) {
+                        i++;
+                        continue;
+                    }
+                    if (c == '"' && next == '"' && i + 2 < line.length() && line.charAt(i + 2) == '"') {
+                        inTextBlock = false;
+                        i += 2;
+                    }
+                    continue;
+                }
+                if (inString) {
+                    if (c == '\\' && i + 1 < limit) {
+                        i++;
+                        continue;
+                    }
+                    if (c == '"') {
+                        inString = false;
+                    }
+                    continue;
+                }
+                if (inChar) {
+                    if (c == '\\' && i + 1 < limit) {
+                        i++;
+                        continue;
+                    }
+                    if (c == '\'') {
+                        inChar = false;
+                    }
+                    continue;
+                }
+                if (c == '/' && next == '/') {
+                    if (li == lineIdx) {
+                        return true;
+                    }
+                    break;
+                }
+                if (c == '/' && next == '*') {
+                    inBlockComment = true;
+                    i++;
+                    continue;
+                }
+                if (c == '"' && next == '"' && i + 2 < line.length() && line.charAt(i + 2) == '"') {
+                    inTextBlock = true;
+                    i += 2;
+                    continue;
+                }
+                if (c == '"') {
+                    inString = true;
+                    continue;
+                }
+                if (c == '\'') {
+                    inChar = true;
+                }
+            }
+            if (li == lineIdx) {
+                return inBlockComment || inTextBlock || inString || inChar;
+            }
+        }
+        return false;
     }
 
     private static int findMemberDotIndex(String beforeCursor) {
@@ -6560,6 +6751,11 @@ public class JavaCompilerEngine {
                 visibleJarsForFile(normalizedUri)
         );
         if (matches.isEmpty()) {
+            // Allow external nested types (e.g. Outer.Inner) when outer class is known.
+            if (lastDot > 0) {
+                String outerQualifier = coreType.substring(0, lastDot);
+                return isKnownTypeForCompletion(normalizedUri, sourceText, outerQualifier);
+            }
             return false;
         }
         if (lastDot < 0) {
@@ -6681,6 +6877,14 @@ public class JavaCompilerEngine {
             return Path.of(uri).toAbsolutePath().normalize().toUri();
         }
         return uri;
+    }
+
+    Optional<Location> resolveWorkspaceLocationPublic(AnalysisSession session, Element element) {
+        return resolveWorkspaceSourceLocation(session, element);
+    }
+
+    List<String> resolveParameterNamesPublic(AnalysisSession session, ExecutableElement exec) {
+        return resolveParameterNames(session, exec);
     }
 
     Optional<Location> resolveExternalLocationPublic(AnalysisSession session, Element element) throws IOException {

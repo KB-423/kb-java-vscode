@@ -196,7 +196,7 @@ public class KotlinCompilerEngine {
     private final Object k2FacadeLock = new Object();
     private final Map<String, K2SessionEntry> k2Facades = new ConcurrentHashMap<>();
     private final Map<String, String> gradleDslOwnerUriCache = new ConcurrentHashMap<>();
-    private final Map<Integer, URLClassLoader> semanticClassLoaders = new ConcurrentHashMap<>();
+    private final Map<List<String>, URLClassLoader> semanticClassLoaders = new ConcurrentHashMap<>();
     private final Map<String, Optional<PropertyAccessorNames>> propertyAccessorCache =
             new ConcurrentHashMap<>();
 
@@ -253,6 +253,14 @@ public class KotlinCompilerEngine {
         clearSemanticClasspathCaches();
     }
 
+    public void shutdown() {
+        clearK2Facades();
+        javaStubGenerator.clearCache();
+        clearSemanticClasspathCaches();
+        gradleDslOwnerUriCache.clear();
+        openDocuments.clear();
+    }
+
     public String getDocumentContent(URI normalizedUri) {
         return readCurrentContent(normalizedUri);
     }
@@ -269,7 +277,7 @@ public class KotlinCompilerEngine {
         if (context != null && context.getWorkspaceId() != null) {
             workspaces.put(context.getWorkspaceId(), context);
             stateRevision.incrementAndGet();
-            clearK2Facades();
+            invalidateWorkspaceK2Facades(context.getWorkspaceId(), context);
             gradleDslOwnerUriCache.clear();
             clearSemanticClasspathCaches();
             globalIndex.reindexWorkspaceSourcesSync(workspaces.values());
@@ -279,9 +287,9 @@ public class KotlinCompilerEngine {
 
     public void removeWorkspace(String workspaceId) {
         if (workspaceId != null) {
-            workspaces.remove(workspaceId);
+            WorkspaceContext removed = workspaces.remove(workspaceId);
             stateRevision.incrementAndGet();
-            clearK2Facades();
+            invalidateWorkspaceK2Facades(workspaceId, removed);
             gradleDslOwnerUriCache.clear();
             clearSemanticClasspathCaches();
             globalIndex.reindexWorkspaceSourcesSync(workspaces.values());
@@ -329,10 +337,80 @@ public class KotlinCompilerEngine {
     public void closeDocument(URI uri) {
         URI normalized = normalizeUri(uri);
         String previous = openDocuments.remove(normalized);
+        semanticTokensCache.remove(normalized);
+        if (normalized != null && "file".equalsIgnoreCase(normalized.getScheme())) {
+            try {
+                Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+                if (normalized.toString().endsWith(".kts")) {
+                    invalidateK2Key("script:" + filePath);
+                } else if (normalized.toString().endsWith(".kt") && previous != null) {
+                    WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
+                    if (ws != null && ws.getWorkspaceId() != null) {
+                        invalidateK2Key("ws:" + ws.getWorkspaceId());
+                    }
+                    invalidateK2Key("standalone:" + filePath);
+                }
+            } catch (Exception ignored) {
+            }
+        }
         String persisted = readPersistedContent(normalized);
         if (previous != null && !previous.equals(persisted)) {
             stateRevision.incrementAndGet();
             notifyJavaStubsIfApiChanged(normalized, persisted);
+        }
+    }
+
+    private void invalidateK2Key(String key) {
+        synchronized (k2FacadeLock) {
+            K2SessionEntry removed = k2Facades.remove(key);
+            if (removed != null) {
+                try {
+                    removed.facade().close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    public void handleWatchedFilesChanged(List<org.eclipse.lsp4j.FileEvent> changes) {
+        if (changes == null || changes.isEmpty()) {
+            return;
+        }
+        boolean anyRelevant = false;
+        Set<String> keysToInvalidate = new java.util.LinkedHashSet<>();
+        for (org.eclipse.lsp4j.FileEvent change : changes) {
+            if (change == null || change.getUri() == null) {
+                continue;
+            }
+            String raw = change.getUri();
+            if (!raw.startsWith("file:")) {
+                continue;
+            }
+            String lower = raw.toLowerCase(Locale.ROOT);
+            if (!lower.endsWith(".kt") && !lower.endsWith(".kts") && !lower.endsWith(".java")) {
+                continue;
+            }
+            anyRelevant = true;
+            try {
+                Path filePath = Path.of(URI.create(raw)).toAbsolutePath().normalize();
+                if (lower.endsWith(".kts")) {
+                    keysToInvalidate.add("script:" + filePath);
+                } else {
+                    keysToInvalidate.add("standalone:" + filePath);
+                    WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
+                    if (ws != null && ws.getWorkspaceId() != null) {
+                        keysToInvalidate.add("ws:" + ws.getWorkspaceId());
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (anyRelevant) {
+            for (String key : keysToInvalidate) {
+                invalidateK2Key(key);
+            }
+            stateRevision.incrementAndGet();
+            globalIndex.reindexWorkspaceSourcesSync(workspaces.values());
         }
     }
 
@@ -438,7 +516,7 @@ public class KotlinCompilerEngine {
         boolean isKts = normalized.toString().endsWith(".kts");
         WorkspaceContext matchedWorkspace = findWorkspaceForFile(filePath).orElse(null);
         boolean awaitingOwnWorkspace = matchedWorkspace == null && isAwaitingWorkspaceImport(filePath);
-        boolean workspaceReady = !syncInProgress && !workspaces.isEmpty() && !awaitingOwnWorkspace;
+        boolean workspaceReady = !syncInProgress && !awaitingOwnWorkspace;
 
         List<Diagnostic> result = new ArrayList<>(diagnoseSyntax(normalized));
         if (!workspaceReady) {
@@ -513,15 +591,21 @@ public class KotlinCompilerEngine {
         if (offset < 0) {
             return Optional.empty();
         }
-        if (normalized.toString().endsWith(".kts")) {
-            Optional<DefinitionTarget> gradleDsl = resolveGradleDslDefinitionFast(
-                    normalized, text, offset
-            );
-            if (gradleDsl.isPresent()) {
-                return gradleDsl;
+        Optional<DefinitionTarget> k2Def = resolveDefinitionWithK2(normalized, text, position, offset);
+        if (k2Def.isPresent()) {
+            if (GradleKtsScriptManager.isGradleKts(normalized)
+                    && k2Def.get().targetUri() != null
+                    && k2Def.get().targetUri().contains("org/gradle/accessors/dm/LibrariesFor")) {
+                // Let kb-gradle's version catalog provider jump directly to gradle/libs.versions.toml
+                // without VS Code showing a 2-target picker against generated LibrariesForLibs.
+                return Optional.empty();
             }
+            return k2Def;
         }
-        return resolveDefinitionWithK2(normalized, text, position, offset);
+        if (GradleKtsScriptManager.isGradleKts(normalized)) {
+            return resolveGradleDslDefinitionFast(normalized, text, offset);
+        }
+        return Optional.empty();
     }
 
     private static boolean isSingleLineRange(Range r) {
@@ -645,11 +729,10 @@ public class KotlinCompilerEngine {
             String ownerFqn,
             String propertyName
     ) {
-        int classpathKey = classpath.stream()
+        List<String> classpathKey = classpath.stream()
                 .map(file -> file.toPath().toAbsolutePath().normalize().toString())
-                .toList()
-                .hashCode();
-        String cacheKey = classpathKey + "|" + ownerFqn + "|" + propertyName;
+                .toList();
+        String cacheKey = String.join(File.pathSeparator, classpathKey) + "|" + ownerFqn + "|" + propertyName;
         Optional<PropertyAccessorNames> cached = propertyAccessorCache.get(cacheKey);
         if (cached != null) {
             return cached;
@@ -681,7 +764,10 @@ public class KotlinCompilerEngine {
                     continue;
                 }
                 for (Method method : type.getDeclaredMethods()) {
-                    if (Modifier.isStatic(method.getModifiers()) || method.isSynthetic() || method.isBridge()) {
+                    if (!Modifier.isPublic(method.getModifiers())
+                            || Modifier.isStatic(method.getModifiers())
+                            || method.isSynthetic()
+                            || method.isBridge()) {
                         continue;
                     }
                     String candidate = propertyNameForMethod(method);
@@ -1177,19 +1263,19 @@ public class KotlinCompilerEngine {
         int tabSize = options != null && options.getTabSize() > 0 ? options.getTabSize() : 4;
         boolean insertSpaces = options == null || options.isInsertSpaces();
         String indentUnit = insertSpaces ? " ".repeat(tabSize) : "\t";
-        String formatted = formatKotlinText(text, indentUnit);
-        if (formatted.equals(text)) return List.of();
-        String[] origLines = text.replace("\r\n", "\n").split("\n", -1);
-        String[] fmtLines = formatted.split("\n", -1);
+        String normalized = text.replace("\r\n", "\n").replace("\r", "\n");
+        String[] origLines = normalized.split("\n", -1);
         int s = Math.max(0, range.getStart().getLine());
-        int e = Math.min(Math.min(origLines.length - 1, fmtLines.length - 1), range.getEnd().getLine());
+        int e = Math.min(origLines.length - 1, range.getEnd().getLine());
         if (s > e) return List.of();
+        List<String> formattedLines = formatKotlinLinesPreservingCount(origLines, indentUnit);
         List<TextEdit> edits = new ArrayList<>();
-        for (int i = s; i <= e; i++) {
-            if (!origLines[i].equals(fmtLines[i])) {
+        for (int i = s; i <= e && i < formattedLines.size(); i++) {
+            String fmtLine = formattedLines.get(i);
+            if (!origLines[i].equals(fmtLine)) {
                 edits.add(new TextEdit(
                         new Range(new Position(i, 0), new Position(i, origLines[i].length())),
-                        fmtLines[i]
+                        fmtLine
                 ));
             }
         }
@@ -1298,6 +1384,102 @@ public class KotlinCompilerEngine {
 
     // --- Internals (K2 Analysis API) ---
 
+    private void invalidateWorkspaceK2Facades(String workspaceId, WorkspaceContext context) {
+        Set<Path> rootPaths = new LinkedHashSet<>();
+        if (context != null) {
+            if (context.getProjectRoot() != null && !context.getProjectRoot().isBlank()) {
+                try {
+                    rootPaths.add(Path.of(context.getProjectRoot()).toAbsolutePath().normalize());
+                } catch (Exception ignored) {
+                }
+            }
+            for (ModuleInfo module : context.getModules()) {
+                if (module != null && module.getRootDir() != null && !module.getRootDir().isBlank()) {
+                    try {
+                        rootPaths.add(Path.of(module.getRootDir()).toAbsolutePath().normalize());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        synchronized (k2FacadeLock) {
+            K2SessionEntry wsRemoved = k2Facades.remove("ws:" + workspaceId);
+            if (wsRemoved != null) {
+                try {
+                    wsRemoved.facade().close();
+                } catch (Exception ignored) {
+                }
+            }
+            var it = k2Facades.entrySet().iterator();
+            while (it.hasNext()) {
+                var entry = it.next();
+                String key = entry.getKey();
+                String pathStr = null;
+                if (key.startsWith("script:")) {
+                    pathStr = key.substring("script:".length());
+                } else if (key.startsWith("standalone:")) {
+                    pathStr = key.substring("standalone:".length());
+                }
+                if (pathStr == null) {
+                    continue;
+                }
+                boolean matches = rootPaths.isEmpty();
+                if (!matches) {
+                    try {
+                        Path candidate = Path.of(pathStr).toAbsolutePath().normalize();
+                        for (Path root : rootPaths) {
+                            if (candidate.startsWith(root)) {
+                                matches = true;
+                                break;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (matches) {
+                    try {
+                        entry.getValue().facade().close();
+                    } catch (Exception ignored) {
+                    }
+                    it.remove();
+                }
+            }
+        }
+        semanticTokensCache.entrySet().removeIf(entry -> isUriInRoots(entry.getKey(), rootPaths));
+        inlayHintsCache.entrySet().removeIf(entry -> {
+            if (rootPaths.isEmpty()) {
+                return true;
+            }
+            String key = entry.getKey();
+            int sep = key.indexOf('|');
+            String uriStr = sep >= 0 ? key.substring(0, sep) : key;
+            try {
+                return isUriInRoots(URI.create(uriStr), rootPaths);
+            } catch (Exception ignored) {
+                return false;
+            }
+        });
+    }
+
+    private static boolean isUriInRoots(URI uri, Set<Path> rootPaths) {
+        if (rootPaths.isEmpty()) {
+            return true;
+        }
+        if (uri == null || !"file".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        try {
+            Path p = Path.of(uri).toAbsolutePath().normalize();
+            for (Path root : rootPaths) {
+                if (p.startsWith(root)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     private void clearK2Facades() {
         synchronized (k2FacadeLock) {
             for (K2SessionEntry entry : k2Facades.values()) {
@@ -1307,7 +1489,11 @@ public class KotlinCompilerEngine {
                 }
             }
             k2Facades.clear();
+            gradleKtsScriptManager.clear();
         }
+        semanticTokensCache.clear();
+        inlayHintsCache.clear();
+        jarSourceResolver.clearCache();
     }
 
     Optional<List<K2TextSpan>> collectK2DocumentHighlights(URI normalizedUri, Position pos) {
@@ -1593,33 +1779,34 @@ public class KotlinCompilerEngine {
             return null;
         }
 
-        // 2. Workspace .kt file (rebuilds only when sibling .kt/.java files have unsaved changes)
+        // 2. Workspace .kt file (uses full dirty workspace snapshot so switching between dirty files
+        //    never thrashes/rebuilds the K2 session)
         WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
         if (ws != null && ws.getWorkspaceId() != null) {
-            Map<Path, String> siblingOverrides = collectUnsavedSiblingOverrides(ws, filePath);
+            Map<Path, String> dirtyOverrides = collectUnsavedSiblingOverrides(ws, null);
             String wsKey = "ws:" + ws.getWorkspaceId();
             K2SessionEntry cached = k2Facades.get(wsKey);
             if (cached != null
-                    && cached.unsavedOverrides().equals(siblingOverrides)
+                    && cached.unsavedOverrides().equals(dirtyOverrides)
                     && cached.facade().getIndexedKotlinFiles().contains(filePath)) {
                 return cached;
             }
             synchronized (k2FacadeLock) {
                 cached = k2Facades.get(wsKey);
                 if (cached != null
-                        && cached.unsavedOverrides().equals(siblingOverrides)
+                        && cached.unsavedOverrides().equals(dirtyOverrides)
                         && cached.facade().getIndexedKotlinFiles().contains(filePath)) {
                     return cached;
                 }
                 try {
                     K2WorkspaceSpec spec = K2WorkspaceSpecBuilder.fromWorkspaceContext(
-                            ws, jdkHome, extraStdlib, false, siblingOverrides
+                            ws, jdkHome, extraStdlib, false, dirtyOverrides
                     );
                     if (!spec.modules().isEmpty()) {
                         K2AnalysisFacade facade = K2AnalysisFacade.create(spec);
                         if (facade.getIndexedKotlinFiles().contains(filePath)) {
                             K2SessionEntry prev = k2Facades.put(
-                                    wsKey, new K2SessionEntry(facade, false, Map.copyOf(siblingOverrides))
+                                    wsKey, new K2SessionEntry(facade, false, Map.copyOf(dirtyOverrides))
                             );
                             if (prev != null) {
                                 try {
@@ -1653,16 +1840,22 @@ public class KotlinCompilerEngine {
             if (standalone != null) {
                 return standalone;
             }
+            Map<Path, String> standaloneOverrides = Map.of();
             if (!Files.isRegularFile(filePath)) {
-                return null;
+                String unsaved = openDocuments.get(normalizeUri(filePath.toUri()));
+                if (unsaved == null) {
+                    return null;
+                }
+                standaloneOverrides = Map.of(filePath, unsaved);
             }
             try {
                 K2WorkspaceSpec spec = new K2WorkspaceSpec(
                         jdkHome,
                         List.of(new K2ModuleSpec("standalone", List.of(filePath), extraStdlib, List.of())),
-                        List.of()
+                        List.of(),
+                        standaloneOverrides
                 );
-                K2SessionEntry created = new K2SessionEntry(K2AnalysisFacade.create(spec), false, Map.of());
+                K2SessionEntry created = new K2SessionEntry(K2AnalysisFacade.create(spec), false, standaloneOverrides);
                 k2Facades.put(standaloneKey, created);
                 return created;
             } catch (Exception e) {
@@ -2006,6 +2199,14 @@ public class KotlinCompilerEngine {
                         if (f.exists()) files.add(f);
                     }
                 }
+                boolean hasStdlibForScript = files.stream().anyMatch(f -> f.getName().startsWith("kotlin-stdlib"));
+                if (!hasStdlibForScript) {
+                    File bundledStdlib = locateBundledKotlinStdlib();
+                    if (bundledStdlib != null && bundledStdlib.exists()) {
+                        files.add(bundledStdlib);
+                    }
+                }
+                return new ArrayList<>(files);
             }
             ModuleInfo module = findModuleForFile(ws, Path.of(targetUri)).orElse(null);
             if (module != null) {
@@ -2320,29 +2521,127 @@ public class KotlinCompilerEngine {
         String[] lines = normalized.split("\n", -1);
         boolean trailing = normalized.endsWith("\n");
         int count = trailing ? lines.length - 1 : lines.length;
+        String[] slice = new String[count];
+        System.arraycopy(lines, 0, slice, 0, count);
+        List<String> indented = formatKotlinLinesPreservingCount(slice, indentUnit);
         List<String> out = new ArrayList<>(count);
-        int depth = 0;
-        for (int i = 0; i < count; i++) {
-            String trimmed = lines[i].strip();
-            if (trimmed.isEmpty()) {
+        for (String line : indented) {
+            if (line.isEmpty()) {
                 if (!out.isEmpty() && !out.get(out.size() - 1).isEmpty()) {
                     out.add("");
                 }
-                continue;
-            }
-            int leadClose = 0;
-            for (int j = 0; j < trimmed.length() && trimmed.charAt(j) == '}'; j++) {
-                leadClose++;
-            }
-            out.add(indentUnit.repeat(Math.max(0, depth - leadClose)) + trimmed);
-            for (int j = 0; j < trimmed.length(); j++) {
-                char c = trimmed.charAt(j);
-                if (c == '{') depth++;
-                else if (c == '}') depth = Math.max(0, depth - 1);
+            } else {
+                out.add(line);
             }
         }
         String joined = String.join("\n", out);
         return (trailing || !joined.isEmpty()) ? joined + "\n" : joined;
+    }
+
+    private static List<String> formatKotlinLinesPreservingCount(String[] lines, String indentUnit) {
+        List<String> out = new ArrayList<>(lines.length);
+        int depth = 0;
+        int blockCommentDepth = 0;
+        boolean inTripleQuote = false;
+        for (String rawLine : lines) {
+            if (inTripleQuote) {
+                out.add(rawLine);
+                inTripleQuote = updateTripleQuoteState(rawLine, true);
+                continue;
+            }
+            String trimmed = rawLine.strip();
+            if (trimmed.isEmpty()) {
+                out.add("");
+                continue;
+            }
+            int leadClose = 0;
+            if (blockCommentDepth == 0) {
+                for (int j = 0; j < trimmed.length() && trimmed.charAt(j) == '}'; j++) {
+                    leadClose++;
+                }
+            }
+            out.add(indentUnit.repeat(Math.max(0, depth - leadClose)) + trimmed);
+
+            boolean inString = false;
+            boolean inChar = false;
+            for (int j = 0; j < trimmed.length(); j++) {
+                char c = trimmed.charAt(j);
+                char next = j + 1 < trimmed.length() ? trimmed.charAt(j + 1) : '\0';
+                if (blockCommentDepth > 0) {
+                    if (c == '/' && next == '*') {
+                        blockCommentDepth++;
+                        j++;
+                    } else if (c == '*' && next == '/') {
+                        blockCommentDepth--;
+                        j++;
+                    }
+                    continue;
+                }
+                if (inTripleQuote) {
+                    if (c == '"' && j + 2 < trimmed.length()
+                            && trimmed.charAt(j + 1) == '"' && trimmed.charAt(j + 2) == '"') {
+                        inTripleQuote = false;
+                        j += 2;
+                    }
+                    continue;
+                }
+                if (inString) {
+                    if (c == '\\') {
+                        j++;
+                    } else if (c == '"') {
+                        inString = false;
+                    }
+                    continue;
+                }
+                if (inChar) {
+                    if (c == '\\') {
+                        j++;
+                    } else if (c == '\'') {
+                        inChar = false;
+                    }
+                    continue;
+                }
+                if (c == '/' && next == '/') {
+                    break;
+                }
+                if (c == '/' && next == '*') {
+                    blockCommentDepth++;
+                    j++;
+                    continue;
+                }
+                if (c == '"' && j + 2 < trimmed.length()
+                        && trimmed.charAt(j + 1) == '"' && trimmed.charAt(j + 2) == '"') {
+                    inTripleQuote = true;
+                    j += 2;
+                    continue;
+                }
+                if (c == '"') {
+                    inString = true;
+                    continue;
+                }
+                if (c == '\'') {
+                    inChar = true;
+                    continue;
+                }
+                if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth = Math.max(0, depth - 1);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean updateTripleQuoteState(String line, boolean currentlyInside) {
+        boolean inside = currentlyInside;
+        for (int j = 0; j + 2 < line.length(); j++) {
+            if (line.charAt(j) == '"' && line.charAt(j + 1) == '"' && line.charAt(j + 2) == '"') {
+                inside = !inside;
+                j += 2;
+            }
+        }
+        return inside;
     }
 
     private static boolean isValVarNamePosition(String before) {
@@ -2351,6 +2650,20 @@ public class KotlinCompilerEngine {
                 || trimmed.contains(" val ") || trimmed.contains(" var ")) {
             int lastVal = Math.max(before.lastIndexOf("val "), before.lastIndexOf("var "));
             if (lastVal >= 0) {
+                boolean inString = false;
+                for (int i = 0; i < lastVal; i++) {
+                    char ch = before.charAt(i);
+                    if (ch == '\\' && inString) {
+                        i++;
+                        continue;
+                    }
+                    if (ch == '"') {
+                        inString = !inString;
+                    }
+                }
+                if (inString) {
+                    return false;
+                }
                 String afterKw = before.substring(lastVal + 4);
                 return !afterKw.contains(":") && !afterKw.contains("=") && !afterKw.contains("(") && !afterKw.contains(".");
             }
@@ -2377,6 +2690,20 @@ public class KotlinCompilerEngine {
     private static boolean isTypeAnnotationPosition(String before) {
         int colon = before.lastIndexOf(':');
         if (colon < 0) return false;
+        // Ignore callable references (`::`) and colons inside string literals (e.g. `"http:`)
+        if (colon > 0 && before.charAt(colon - 1) == ':') return false;
+        boolean inString = false;
+        for (int i = 0; i < colon; i++) {
+            char ch = before.charAt(i);
+            if (ch == '\\' && inString) {
+                i++;
+                continue;
+            }
+            if (ch == '"') {
+                inString = !inString;
+            }
+        }
+        if (inString) return false;
         String afterColon = before.substring(colon + 1);
         return !afterColon.contains("=") && !afterColon.contains("(") && !afterColon.contains("{") && !afterColon.contains(".");
     }

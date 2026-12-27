@@ -178,7 +178,11 @@ public class MavenProjectImporter implements ProjectImporter {
             Map<Path, Model> resolvedModels = new LinkedHashMap<>();
             Set<String> availableProfiles = new LinkedHashSet<>();
 
-            List<RemoteRepository> baseRemoteRepos = MavenSettingsParser.applyMirrors(List.of(MAVEN_CENTRAL), settings);
+            List<RemoteRepository> initialRepos = new ArrayList<>(settings.activeRepositories(activeProfiles));
+            if (initialRepos.stream().noneMatch(r -> "central".equals(r.getId()))) {
+                initialRepos.add(MAVEN_CENTRAL);
+            }
+            List<RemoteRepository> baseRemoteRepos = MavenSettingsParser.applyMirrors(initialRepos, settings);
             System.err.println("[kb-maven-server] Remote repositories: " + baseRemoteRepos.stream()
                     .map(repo -> repo.getId() + " -> " + safeRepositoryUrl(repo.getUrl()))
                     .toList());
@@ -399,7 +403,17 @@ public class MavenProjectImporter implements ProjectImporter {
         resolvedModels.put(normalizedPom, effectiveModel);
 
         for (String subModule : effectiveModel.getModules()) {
-            Path subPom = normalizedPom.getParent().resolve(subModule).resolve("pom.xml");
+            if (subModule == null) {
+                continue;
+            }
+            String trimmedSub = subModule.trim();
+            if (trimmedSub.isEmpty()) {
+                continue;
+            }
+            Path candidate = normalizedPom.getParent().resolve(trimmedSub);
+            Path subPom = (trimmedSub.endsWith(".xml") || Files.isRegularFile(candidate))
+                    ? candidate
+                    : candidate.resolve("pom.xml");
             collectModuleModels(
                     subPom,
                     repoSystem,
@@ -440,6 +454,7 @@ public class MavenProjectImporter implements ProjectImporter {
         addIfExists(sourceRoots, moduleDir.resolve("src/main/java"));
         addIfExists(testSourceRoots, moduleDir.resolve("src/test/java"));
         addIfExists(resourceRoots, moduleDir.resolve("src/main/resources"));
+        addIfExists(resourceRoots, moduleDir.resolve("src/test/resources"));
 
         if (model.getBuild() != null) {
             if (model.getBuild().getSourceDirectory() != null) {
@@ -448,8 +463,28 @@ public class MavenProjectImporter implements ProjectImporter {
             if (model.getBuild().getTestSourceDirectory() != null) {
                 addIfExists(testSourceRoots, resolvePath(moduleDir, model.getBuild().getTestSourceDirectory()));
             }
+            if (model.getBuild().getResources() != null) {
+                for (var res : model.getBuild().getResources()) {
+                    if (res != null && res.getDirectory() != null) {
+                        addIfExists(resourceRoots, resolvePath(moduleDir, res.getDirectory()));
+                    }
+                }
+            }
+            if (model.getBuild().getTestResources() != null) {
+                for (var res : model.getBuild().getTestResources()) {
+                    if (res != null && res.getDirectory() != null) {
+                        addIfExists(resourceRoots, resolvePath(moduleDir, res.getDirectory()));
+                    }
+                }
+            }
             if (model.getBuild().getOutputDirectory() != null) {
                 info.setOutputDir(resolvePath(moduleDir, model.getBuild().getOutputDirectory()).toString());
+            }
+            if (model.getBuild().getTestOutputDirectory() != null) {
+                Path testOut = resolvePath(moduleDir, model.getBuild().getTestOutputDirectory());
+                if (Files.exists(testOut)) {
+                    info.getTestClassesDirs().add(testOut.toString());
+                }
             }
         }
         if (info.getOutputDir() == null) {
@@ -457,7 +492,7 @@ public class MavenProjectImporter implements ProjectImporter {
         }
 
         List<RemoteRepository> remoteRepos = MavenSettingsParser.applyMirrors(
-                buildRemoteRepositories(model), settings
+                buildRemoteRepositories(model, settings), settings
         );
         Set<String> reactorCoords = new LinkedHashSet<>();
         for (Model reactorModel : reactorModels.values()) {
@@ -615,7 +650,16 @@ public class MavenProjectImporter implements ProjectImporter {
             Set<String> reactorCoords,
             Map<String, Set<String>> out
     ) {
-        if (node == null) {
+        collectScopesByJar(node, reactorCoords, out, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+    }
+
+    private static void collectScopesByJar(
+            DependencyNode node,
+            Set<String> reactorCoords,
+            Map<String, Set<String>> out,
+            Set<DependencyNode> visited
+    ) {
+        if (node == null || !visited.add(node)) {
             return;
         }
         if (node.getDependency() != null && node.getDependency().getArtifact() != null) {
@@ -632,7 +676,7 @@ public class MavenProjectImporter implements ProjectImporter {
             }
         }
         for (DependencyNode child : node.getChildren()) {
-            collectScopesByJar(child, reactorCoords, out);
+            collectScopesByJar(child, reactorCoords, out, visited);
         }
     }
 
@@ -649,6 +693,7 @@ public class MavenProjectImporter implements ProjectImporter {
                 case JavaScopes.PROVIDED -> {
                     compileCp.add(jarPath);
                     testCompileCp.add(jarPath);
+                    testRuntimeCp.add(jarPath);
                 }
                 case JavaScopes.RUNTIME -> {
                     runtimeCp.add(jarPath);
@@ -838,7 +883,8 @@ public class MavenProjectImporter implements ProjectImporter {
             for (ArtifactResult ar : depResult.getArtifactResults()) {
                 Artifact resolved = ar.getArtifact();
                 if (resolved != null && resolved.getFile() != null && resolved.getFile().exists()
-                        && !"pom".equalsIgnoreCase(resolved.getExtension())) {
+                        && !"pom".equalsIgnoreCase(resolved.getExtension())
+                        && !resolved.getFile().getName().endsWith(".xml")) {
                     jars.add(resolved.getFile().toPath().toAbsolutePath().normalize().toString());
                 }
             }
@@ -1020,9 +1066,12 @@ public class MavenProjectImporter implements ProjectImporter {
             return List.of();
         }
         String key = pluginKey(plugin) + ":" + plugin.getVersion();
-        List<PluginGoalInfo> cached = pluginGoalCache.get(key);
-        if (cached != null) {
-            return cached;
+        boolean isSnapshot = plugin.getVersion().endsWith("-SNAPSHOT");
+        if (!isSnapshot) {
+            List<PluginGoalInfo> cached = pluginGoalCache.get(key);
+            if (cached != null) {
+                return cached;
+            }
         }
 
         List<PluginGoalInfo> discovered = List.of();
@@ -1049,7 +1098,12 @@ public class MavenProjectImporter implements ProjectImporter {
                     + ": META-INF/maven/plugin.xml was not readable");
             return List.of();
         }
-        pluginGoalCache.put(key, discovered);
+        if (!isSnapshot) {
+            if (pluginGoalCache.size() >= 512) {
+                pluginGoalCache.clear();
+            }
+            pluginGoalCache.put(key, discovered);
+        }
         return discovered;
     }
 
@@ -1344,21 +1398,33 @@ public class MavenProjectImporter implements ProjectImporter {
         return Optional.empty();
     }
 
-    private static List<RemoteRepository> buildRemoteRepositories(Model model) {
+    private static List<RemoteRepository> buildRemoteRepositories(
+            Model model,
+            MavenSettingsParser.ParsedSettings settings
+    ) {
         List<RemoteRepository> repos = new ArrayList<>();
+        Set<String> seenIds = new LinkedHashSet<>();
         if (model.getRepositories() != null) {
             for (Repository repo : model.getRepositories()) {
                 if (repo.getUrl() != null && !repo.getUrl().isBlank()) {
+                    String id = repo.getId() != null ? repo.getId() : "custom";
+                    seenIds.add(id);
                     repos.add(new RemoteRepository.Builder(
-                            repo.getId() != null ? repo.getId() : "custom",
+                            id,
                             repo.getLayout() != null ? repo.getLayout() : "default",
                             repo.getUrl()
                     ).build());
                 }
             }
         }
-        boolean hasCentral = repos.stream().anyMatch(r -> "central".equals(r.getId()));
-        if (!hasCentral) {
+        if (settings != null) {
+            for (RemoteRepository sr : settings.activeRepositories(null)) {
+                if (seenIds.add(sr.getId())) {
+                    repos.add(sr);
+                }
+            }
+        }
+        if (!seenIds.contains("central")) {
             repos.add(MAVEN_CENTRAL);
         }
         return repos;
@@ -1397,24 +1463,41 @@ public class MavenProjectImporter implements ProjectImporter {
 
     private static String extractJavaVersion(Model model, Path moduleDir, Properties extraProps) {
         Properties props = model.getProperties();
-        if (props == null) {
-            return null;
+        if (props != null) {
+            String release = interpolateProperties(props.getProperty("maven.compiler.release"), model, moduleDir, extraProps);
+            if (release != null && !release.isBlank()) {
+                return release.trim();
+            }
+            String target = interpolateProperties(props.getProperty("maven.compiler.target"), model, moduleDir, extraProps);
+            if (target != null && !target.isBlank()) {
+                return target.trim();
+            }
+            String source = interpolateProperties(props.getProperty("maven.compiler.source"), model, moduleDir, extraProps);
+            if (source != null && !source.isBlank()) {
+                return source.trim();
+            }
+            String javaVersion = interpolateProperties(props.getProperty("java.version"), model, moduleDir, extraProps);
+            if (javaVersion != null && !javaVersion.isBlank()) {
+                return javaVersion.trim();
+            }
         }
-        String release = interpolateProperties(props.getProperty("maven.compiler.release"), model, moduleDir, extraProps);
-        if (release != null && !release.isBlank()) {
-            return release.trim();
-        }
-        String target = interpolateProperties(props.getProperty("maven.compiler.target"), model, moduleDir, extraProps);
-        if (target != null && !target.isBlank()) {
-            return target.trim();
-        }
-        String source = interpolateProperties(props.getProperty("maven.compiler.source"), model, moduleDir, extraProps);
-        if (source != null && !source.isBlank()) {
-            return source.trim();
-        }
-        String javaVersion = interpolateProperties(props.getProperty("java.version"), model, moduleDir, extraProps);
-        if (javaVersion != null && !javaVersion.isBlank()) {
-            return javaVersion.trim();
+        if (model.getBuild() != null && model.getBuild().getPlugins() != null) {
+            for (Plugin plugin : model.getBuild().getPlugins()) {
+                if (!"maven-compiler-plugin".equals(plugin.getArtifactId())) {
+                    continue;
+                }
+                if (plugin.getConfiguration() instanceof org.codehaus.plexus.util.xml.Xpp3Dom dom) {
+                    for (String tag : List.of("release", "target", "source")) {
+                        org.codehaus.plexus.util.xml.Xpp3Dom child = dom.getChild(tag);
+                        if (child != null && child.getValue() != null && !child.getValue().isBlank()) {
+                            String val = interpolateProperties(child.getValue().trim(), model, moduleDir, extraProps);
+                            if (val != null && !val.isBlank()) {
+                                return val.trim();
+                            }
+                        }
+                    }
+                }
+            }
         }
         return null;
     }
@@ -1706,9 +1789,17 @@ public class MavenProjectImporter implements ProjectImporter {
             if (artifact == null) {
                 return null;
             }
+            if (artifact.getClassifier() != null && !artifact.getClassifier().isBlank()) {
+                return null;
+            }
             String key = artifact.getGroupId() + ":" + artifact.getArtifactId();
             Path pomPath = coordToPom.get(key);
             if (pomPath == null) {
+                return null;
+            }
+            String reactorVersion = coordToVersion.get(key);
+            if (reactorVersion != null && artifact.getVersion() != null && !artifact.getVersion().isBlank()
+                    && !reactorVersion.equals(artifact.getVersion())) {
                 return null;
             }
             // For both POM descriptors and reactor JAR artifacts, return the local pom.xml so Aether

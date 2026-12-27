@@ -53,6 +53,7 @@ final class ClassParameterNameReader {
 
     private static final int ACC_STATIC = 0x0008;
 
+    private static final int MAX_CLASS_CACHE = 2048;
     private final Map<String, Map<String, List<String>>> classCache = new ConcurrentHashMap<>();
 
     void clearCache() {
@@ -89,6 +90,9 @@ final class ClassParameterNameReader {
         }
 
         String binaryName = session.elements().getBinaryName(owner).toString();
+        if (classCache.size() > MAX_CLASS_CACHE) {
+            classCache.clear();
+        }
         Map<String, List<String>> methodMap = classCache.computeIfAbsent(binaryName,
                 bn -> loadParameterNamesForClass(session, jarSourceResolver, owner, bn));
         if (methodMap.isEmpty()) {

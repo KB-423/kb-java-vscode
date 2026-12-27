@@ -11,12 +11,22 @@ import {
   ServerOptions,
   StreamInfo,
 } from 'vscode-languageclient/node';
-import type { KbWorkspaceBusApi } from '@kb-lang/workspace-protocol';
+import {
+  spawnCrossPlatform,
+  type KbWorkspaceBusApi,
+} from '@kb-lang/workspace-protocol';
 import { ModuleInfo, WorkspaceContext } from './api';
 import {
   formatBackendLaunch,
   resolveBackendLaunch,
 } from './backendRuntime';
+import {
+  ExternalLibrariesTreeProvider,
+  ListJdkEntriesResponse,
+  parseVirtualJarUri,
+} from './externalLibrariesProvider';
+import { readArchiveEntryText } from './jarArchive';
+import { JavaProjectsTreeProvider } from './javaProjectsProvider';
 import {
   GradleLaunchSessionAdapter,
   GradleMainLaunchPlan,
@@ -210,6 +220,25 @@ function stripCommentsAndStringsForTopLevelScan(source: string): string {
         if (source[i] === '*' && i + 1 < n && source[i + 1] === '/') {
           out += '  ';
           i += 2;
+          break;
+        }
+        out += source[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    if (c === '"' && source[i + 1] === '"' && source[i + 2] === '"') {
+      out += '   ';
+      i += 3;
+      while (i < n) {
+        if (source[i] === '\\' && i + 1 < n) {
+          out += '  ';
+          i += 2;
+          continue;
+        }
+        if (source[i] === '"' && source[i + 1] === '"' && source[i + 2] === '"') {
+          out += '   ';
+          i += 3;
           break;
         }
         out += source[i] === '\n' ? '\n' : ' ';
@@ -473,10 +502,15 @@ function findWorkspaceAndModule(
   const workspaces = Array.from(pendingWorkspaces.values());
   let ws: WorkspaceContext | undefined;
 
+  const isPathInside = (target: string, rootDir: string): boolean => {
+    const root = path.resolve(rootDir);
+    return target === root || target.startsWith(root + path.sep);
+  };
+
   if (fsPath) {
     const resolved = path.resolve(fsPath);
     ws = workspaces
-      .filter((w) => resolved.startsWith(path.resolve(w.projectRoot)))
+      .filter((w) => isPathInside(resolved, w.projectRoot))
       .sort((a, b) => b.projectRoot.length - a.projectRoot.length)[0];
   }
   if (!ws && projectName) {
@@ -496,7 +530,7 @@ function findWorkspaceAndModule(
   if (!mod && fsPath) {
     const resolved = path.resolve(fsPath);
     mod = ws.modules
-      .filter((m) => m.rootDir && resolved.startsWith(path.resolve(m.rootDir)))
+      .filter((m) => m.rootDir && isPathInside(resolved, m.rootDir))
       .sort((a, b) => b.rootDir.length - a.rootDir.length)[0];
   }
   if (!mod && mainClass) {
@@ -717,10 +751,9 @@ async function compileModuleBeforeLaunch(
     },
     (_progress, token) =>
       new Promise<boolean>((resolve) => {
-        const child = cp.spawn(cmd, args, {
+        const child = spawnCrossPlatform(cmd, args, {
           cwd: projectRoot,
           env: buildEnv,
-          shell: process.platform === 'win32',
         });
         token.onCancellationRequested(() => {
           child.kill('SIGTERM');
@@ -751,14 +784,6 @@ async function compileModuleBeforeLaunch(
   );
 }
 
-function writeClasspathArgFile(classPaths: string[], mainClass: string): string {
-  const hash = crypto.createHash('sha1').update(mainClass).digest('hex').slice(0, 10);
-  const argFile = path.join(os.tmpdir(), `kb-java-run-${hash}.argfile`);
-  const cpJoined = classPaths.join(path.delimiter).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  fs.writeFileSync(argFile, `-cp "${cpJoined}"\n`, 'utf8');
-  return argFile;
-}
-
 export async function activate(context: vscode.ExtensionContext): Promise<KbWorkspaceBusApi> {
   const outputChannel = vscode.window.createOutputChannel('KB Java & Kotlin');
   const serverOptions = createServerOptions(context, outputChannel);
@@ -783,24 +808,118 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
 
   client = new LanguageClient('kb-jvm-server', 'KB Java & Kotlin Language Server', serverOptions, clientOptions);
 
+  const externalLibrariesProvider: ExternalLibrariesTreeProvider = new ExternalLibrariesTreeProvider(
+    context.extensionPath,
+    (params) => sendJavaServerRequest<ListJdkEntriesResponse>('kb/listJdkEntries', params),
+    (): string | undefined => {
+      const primary = externalLibrariesProvider.getActivePrimaryWorkspace();
+      const scope = primary ? vscode.Uri.file(primary.projectRoot) : undefined;
+      const candidates = [
+        vscode.workspace.getConfiguration('kb.java', scope).get<string>('javaHome', '').trim(),
+        primary?.buildTool === 'gradle'
+          ? vscode.workspace.getConfiguration('kb.gradle', scope).get<string>('javaHome', '').trim()
+          : primary?.buildTool === 'maven'
+            ? vscode.workspace.getConfiguration('kb.maven', scope).get<string>('javaHome', '').trim()
+            : '',
+        vscode.workspace.getConfiguration('kb.gradle', scope).get<string>('javaHome', '').trim(),
+        vscode.workspace.getConfiguration('kb.maven', scope).get<string>('javaHome', '').trim(),
+        vscode.workspace.getConfiguration('kb.backend', scope).get<string>('javaHome', '').trim(),
+        process.env.JAVA_HOME?.trim() ?? '',
+      ];
+      return candidates.find((c) => c.length > 0 && fs.existsSync(c));
+    }
+  );
+
+  const javaProjectsProvider = new JavaProjectsTreeProvider(context.extensionPath);
+  const javaProjectsTreeView = vscode.window.createTreeView('kbJavaProjects', {
+    treeDataProvider: javaProjectsProvider,
+    showCollapseAll: false,
+  });
+
+  const externalLibsTreeView = vscode.window.createTreeView('kbJavaExternalLibraries', {
+    treeDataProvider: externalLibrariesProvider,
+    showCollapseAll: false,
+  });
+
+  const syncExternalLibrariesState = (): void => {
+    const all = Array.from(pendingWorkspaces.values());
+    void vscode.commands.executeCommand('setContext', 'kb.java.hasProjects', all.length > 0);
+    void vscode.commands.executeCommand('setContext', 'kb.java.hasMultipleProjects', all.length > 1);
+    javaProjectsProvider.setWorkspaces(all);
+    externalLibrariesProvider.setWorkspaces(all);
+    if ('description' in javaProjectsTreeView) {
+      javaProjectsTreeView.description = javaProjectsProvider.getViewDescription();
+    }
+    if ('description' in externalLibsTreeView) {
+      externalLibsTreeView.description = externalLibrariesProvider.getViewDescription();
+    }
+  };
+
+  context.subscriptions.push(
+    javaProjectsProvider,
+    externalLibrariesProvider,
+    javaProjectsProvider.onDidChangeDescription((desc) => {
+      if ('description' in javaProjectsTreeView) {
+        javaProjectsTreeView.description = desc;
+      }
+    }),
+    externalLibrariesProvider.onDidChangeDescription((desc) => {
+      if ('description' in externalLibsTreeView) {
+        externalLibsTreeView.description = desc;
+      }
+    })
+  );
+
+  const pendingKey = (workspaceId: string, buildTool: string): string => `${buildTool}::${workspaceId}`;
   const workspaceBus = createWorkspaceBus(context, {
     onWorkspacePublished: (workspace) => {
-      pendingWorkspaces.set(workspace.workspaceId, workspace);
+      pendingWorkspaces.set(pendingKey(workspace.workspaceId, workspace.buildTool), workspace);
       updateStatusBar();
+      syncExternalLibrariesState();
       sendJavaServerNotification('kb/updateWorkspace', workspace);
     },
-    onWorkspaceCleared: (workspaceId) => {
-      pendingWorkspaces.delete(workspaceId);
+    onWorkspaceCleared: (workspaceId, source) => {
+      if (source) {
+        pendingWorkspaces.delete(pendingKey(workspaceId, source));
+      } else {
+        for (const [k, ws] of Array.from(pendingWorkspaces.entries())) {
+          if (ws.workspaceId === workspaceId) {
+            pendingWorkspaces.delete(k);
+          }
+        }
+      }
       updateStatusBar();
-      sendJavaServerNotification('kb/removeWorkspace', { workspaceId });
+      syncExternalLibrariesState();
+      const stillPresent = Array.from(pendingWorkspaces.values()).some(
+        (ws) => ws.workspaceId === workspaceId
+      );
+      if (!stillPresent) {
+        sendJavaServerNotification('kb/removeWorkspace', { workspaceId });
+      }
     },
     sendJvmRequest: <R>(method: string, params?: unknown) => sendJavaServerRequest<R>(method, params),
     sendJvmNotification: (method: string, params?: unknown) => sendJavaServerNotification(method, params),
   });
+  syncExternalLibrariesState();
 
-  // Virtual document provider for JAR sources, JDK sources, Kotlin stdlib/deps, and decompiled bytecode.
+  // Virtual document provider for JAR sources, JDK sources, Kotlin stdlib/deps, resources, and decompiled bytecode.
   const jarContentProvider: vscode.TextDocumentContentProvider = {
     async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+      if (uri.scheme === 'kb-jar') {
+        const parsed = parseVirtualJarUri(uri);
+        if (
+          parsed?.kind === 'jar' &&
+          parsed.jarPath &&
+          !parsed.entryPath.endsWith('.class') &&
+          !parsed.entryPath.endsWith('.java')
+        ) {
+          try {
+            return readArchiveEntryText(parsed.jarPath, parsed.entryPath);
+          } catch (err) {
+            return `// Failed to read ${uri.toString()}\n// ${String(err)}`;
+          }
+        }
+      }
       if (!isJavaBackendReady()) {
         return '// KB Java & Kotlin Language Server is not running.';
       }
@@ -823,14 +942,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
   statusBarItem.show();
 
   const ensureVirtualJvmLanguage = (doc: vscode.TextDocument): void => {
-    if (doc.uri.scheme === 'kb-jar' || doc.uri.scheme === 'kb-class') {
+    if (doc.uri.scheme === 'kb-class') {
       if (doc.languageId !== 'java') {
         void vscode.languages.setTextDocumentLanguage(doc, 'java');
       }
       return;
     }
+    if (doc.uri.scheme === 'kb-jar') {
+      if (
+        (doc.uri.path.endsWith('.class') || doc.uri.path.endsWith('.java')) &&
+        doc.languageId !== 'java'
+      ) {
+        void vscode.languages.setTextDocumentLanguage(doc, 'java');
+      }
+      return;
+    }
     if (doc.uri.scheme === 'kb-kt-jar') {
-      const targetLang = doc.uri.path.endsWith('.kt') ? 'kotlin' : 'java';
+      const sample = typeof doc.getText === 'function' ? doc.getText().slice(0, 800) : '';
+      const looksKotlin =
+        doc.uri.path.endsWith('.kt') ||
+        /(?:^|\n)\s*(?:(?:public|internal|private|protected|open|final|abstract|sealed|data|inline|value|enum|annotation|expect|actual|suspend|tailrec|operator|infix|external)\s+)*(?:fun|val|var|object|typealias)\b/.test(
+          sample
+        ) ||
+        sample.includes('// Kotlin metadata') ||
+        sample.includes('/* compiled code */');
+      const targetLang = looksKotlin ? 'kotlin' : 'java';
       if (doc.languageId !== targetLang) {
         void vscode.languages.setTextDocumentLanguage(doc, targetLang);
       }
@@ -1076,6 +1212,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
   };
 
   context.subscriptions.push(
+    javaProjectsTreeView,
+    externalLibsTreeView,
+    jvmWatcher.onDidCreate((uri) => javaProjectsProvider.refresh(uri.fsPath)),
+    jvmWatcher.onDidDelete((uri) => javaProjectsProvider.refresh(uri.fsPath)),
+    ...(typeof vscode.window.onDidChangeActiveTextEditor === 'function'
+      ? [
+          vscode.window.onDidChangeActiveTextEditor((editor) => {
+            javaProjectsProvider.handleActiveEditorChanged(editor?.document.uri);
+            externalLibrariesProvider.handleActiveEditorChanged(editor?.document.uri);
+          }),
+        ]
+      : []),
     vscode.workspace.registerTextDocumentContentProvider('kb-jar', jarContentProvider),
     vscode.workspace.registerTextDocumentContentProvider('kb-class', jarContentProvider),
     vscode.workspace.registerTextDocumentContentProvider('kb-kt-jar', jarContentProvider),
@@ -1085,12 +1233,122 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       void maybeAutoRenameFileForPublicClass(doc);
+      if (doc.uri.scheme === 'file' && (doc.uri.fsPath.endsWith('.java') || doc.uri.fsPath.endsWith('.kt'))) {
+        javaProjectsProvider.refresh(doc.uri.fsPath);
+      }
     }),
     outputChannel,
     statusBarItem,
     jvmWatcher,
     vscode.commands.registerCommand('kb.java.recheckWorkspace', () => {
       sendJavaServerNotification('kb/recheckWorkspace');
+    }),
+    vscode.commands.registerCommand('kb.java.openLibraryEntry', async (uri?: vscode.Uri) => {
+      if (!uri) {
+        return;
+      }
+      const doc = await vscode.workspace.openTextDocument(uri);
+      ensureVirtualJvmLanguage(doc);
+      await vscode.window.showTextDocument(doc, { preview: true });
+    }),
+    vscode.commands.registerCommand('kb.java.revealInJavaProjects', async (resource?: vscode.Uri) => {
+      const targetUri =
+        resource instanceof vscode.Uri
+          ? resource
+          : vscode.window.activeTextEditor?.document.uri;
+      if (!targetUri || targetUri.scheme !== 'file') {
+        return;
+      }
+      const node = javaProjectsProvider.resolveRevealTarget(targetUri);
+      if (!node) {
+        void vscode.window.showInformationMessage(
+          `KB Java: could not locate ${path.basename(targetUri.fsPath)} in Java Projects.`
+        );
+        return;
+      }
+      await javaProjectsTreeView.reveal(node, {
+        select: true,
+        focus: true,
+        expand: true,
+      });
+    }),
+    vscode.commands.registerCommand('kb.java.refreshJavaProjects', () => {
+      javaProjectsProvider.refresh();
+    }),
+    vscode.commands.registerCommand('kb.java.collapseJavaProjects', () => {
+      void vscode.commands.executeCommand(
+        'workbench.actions.treeView.kbJavaProjects.collapseAll'
+      );
+    }),
+    vscode.commands.registerCommand('kb.java.revealInExternalLibraries', async (resource?: vscode.Uri) => {
+      const targetUri =
+        resource instanceof vscode.Uri
+          ? resource
+          : vscode.window.activeTextEditor?.document.uri;
+      if (!targetUri) {
+        void vscode.window.showInformationMessage('KB Java: open a dependency or JDK class first.');
+        return;
+      }
+      const found = await externalLibrariesProvider.resolveRevealTarget(targetUri);
+      if (!found) {
+        void vscode.window.showInformationMessage(
+          `KB Java: could not locate ${targetUri.path} in External Libraries.`
+        );
+        return;
+      }
+      if (found.switchedWorkspace) {
+        void vscode.window.showInformationMessage(
+          `External Libraries switched to ${path.basename(found.switchedWorkspace.projectRoot)}.`
+        );
+      }
+      await externalLibsTreeView.reveal(found.node, {
+        select: true,
+        focus: true,
+        expand: true,
+      });
+    }),
+    vscode.commands.registerCommand('kb.java.switchDependencyProject', async () => {
+      const all = Array.from(pendingWorkspaces.values());
+      if (all.length === 0) {
+        return;
+      }
+      const currentMode = externalLibrariesProvider.getSelectionMode();
+      interface ProjectPickItem extends vscode.QuickPickItem {
+        mode: string;
+      }
+      const items: ProjectPickItem[] = [
+        {
+          label: `${currentMode === 'auto' ? '$(check) ' : ''}Auto (Follow Active Editor)`,
+          description: 'Switch automatically based on the currently focused file',
+          mode: 'auto',
+        },
+        {
+          label: `${currentMode === 'all' ? '$(check) ' : ''}All Projects (Merged)`,
+          description: `Merge dependencies across all ${all.length} projects`,
+          mode: 'all',
+        },
+        ...all.map((ws) => ({
+          label: `${currentMode === ws.workspaceId ? '$(check) ' : ''}${path.basename(ws.projectRoot)}`,
+          description: `${ws.buildTool} · ${ws.modules.length} module${ws.modules.length === 1 ? '' : 's'}`,
+          detail: ws.projectRoot,
+          mode: ws.workspaceId,
+        })),
+      ];
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: 'Select project for Java Projects & External Libraries',
+      });
+      if (picked) {
+        javaProjectsProvider.setSelectionMode(picked.mode);
+        externalLibrariesProvider.setSelectionMode(picked.mode);
+      }
+    }),
+    vscode.commands.registerCommand('kb.java.refreshExternalLibraries', () => {
+      externalLibrariesProvider.refresh();
+    }),
+    vscode.commands.registerCommand('kb.java.collapseExternalLibraries', () => {
+      void vscode.commands.executeCommand(
+        'workbench.actions.treeView.kbJavaExternalLibraries.collapseAll'
+      );
     }),
     vscode.commands.registerCommand('kb.java.openDecompiledClass', async (resource?: vscode.Uri) => {
       const target =
@@ -1101,7 +1359,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         void vscode.window.showErrorMessage('KB Java: select a .class file first.');
         return;
       }
-      const virtualUri = vscode.Uri.from({ scheme: 'kb-class', path: target.fsPath });
+      const virtualUri = vscode.Uri.from({ scheme: 'kb-class', path: target.path });
       const document = await vscode.workspace.openTextDocument(virtualUri);
       await vscode.window.showTextDocument(document, { preview: false });
     }),
@@ -1115,12 +1373,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         .get<string>('run.console', 'internalConsole');
 
       if (!ws) {
-        const term = vscode.window.createTerminal({
-          name: `KB Run: ${simpleName}`,
+        outputChannel.show(true);
+        outputChannel.appendLine(`\n[KB Java] Running standalone ${fsPath}...`);
+        const javaCmd = process.platform === 'win32' ? 'java.exe' : 'java';
+        const runner = cp.spawn(javaCmd, [fsPath], {
           cwd: path.dirname(fsPath),
+          env: process.env,
         });
-        term.show(true);
-        term.sendText(`java "${fsPath}"`);
+        runner.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+        runner.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+        runner.on('error', (err) => {
+          outputChannel.appendLine(`\n[KB Java] Failed to start ${javaCmd}: ${err.message}`);
+        });
+        runner.on('close', (code) => {
+          outputChannel.appendLine(`\n[KB Java] Process exited with code ${code ?? -1}`);
+        });
         return;
       }
 
@@ -1189,22 +1456,79 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         __fileUri: fileUri,
       });
     }),
-    vscode.commands.registerCommand('kb.kotlin.runMain', (fileUri: string) => {
-      const fsPath = vscode.Uri.parse(fileUri).fsPath;
-      outputChannel.show(true);
-      outputChannel.appendLine(`\n[KB Kotlin] Running ${fsPath}...`);
-      const child = cp.spawn(
-        'bash',
-        ['-lc', `kotlinc "${fsPath}" -include-runtime -d /tmp/kb_kt_run.jar && java -jar /tmp/kb_kt_run.jar`],
-        { cwd: path.dirname(fsPath), env: process.env }
-      );
-      child.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
-      child.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
-      child.on('error', (err) => outputChannel.appendLine(`\n[KB Kotlin] Failed to start: ${err.message}`));
-      child.on('close', (code, signal) => {
-        outputChannel.appendLine(
-          `\n[KB Kotlin] Finished${code !== null ? ` with code ${code}` : ''}${signal ? ` (signal ${signal})` : ''}`
+    vscode.commands.registerCommand('kb.kotlin.runMain', async (fileUri: string) => {
+      const targetUri = vscode.Uri.parse(fileUri);
+      const fsPath = targetUri.fsPath;
+      const sourceText = fs.existsSync(fsPath) ? fs.readFileSync(fsPath, 'utf8') : '';
+      const pkgMatch = /^\s*package\s+([A-Za-z0-9_.]+)/m.exec(sourceText);
+      const jvmNameMatch = /@file\s*:\s*JvmName\s*\(\s*"([^"]+)"\s*\)/.exec(sourceText);
+      const baseName = path.basename(fsPath, path.extname(fsPath));
+      const simpleClass = jvmNameMatch
+        ? jvmNameMatch[1]
+        : `${baseName.replace(/[^A-Za-z0-9_]/g, '_').replace(/^./, (c) => c.toUpperCase())}Kt`;
+      const mainClass = pkgMatch ? `${pkgMatch[1]}.${simpleClass}` : simpleClass;
+
+      // If this .kt file belongs to a synced workspace module, launch via the project launch pipeline
+      const owningWs = Array.from(pendingWorkspaces.values()).find((ws) => {
+        const normRoot = path.resolve(ws.projectRoot);
+        const normFile = path.resolve(fsPath);
+        return normFile === normRoot || normFile.startsWith(normRoot + path.sep);
+      });
+      if (owningWs) {
+        const folder = vscode.workspace.getWorkspaceFolder(targetUri);
+        const launched = await vscode.debug.startDebugging(
+          folder,
+          {
+            type: 'kb-java',
+            request: 'launch',
+            name: `Run ${simpleClass}`,
+            mainClass,
+            __fileUri: fileUri,
+          },
+          { noDebug: true }
         );
+        if (launched) {
+          return;
+        }
+      }
+
+      // Standalone .kt fallback: invoke kotlinc & java directly without a shell (cross-platform, no injection)
+      outputChannel.show(true);
+      outputChannel.appendLine(`\n[KB Kotlin] Compiling & running standalone ${fsPath}...`);
+      const tmpJar = path.join(os.tmpdir(), `kb_kt_run_${process.pid}_${Date.now()}.jar`);
+      const kotlincCmd = process.platform === 'win32' ? 'kotlinc.bat' : 'kotlinc';
+      const javaCmd = process.platform === 'win32' ? 'java.exe' : 'java';
+      const compiler = cp.spawn(kotlincCmd, [fsPath, '-include-runtime', '-d', tmpJar], {
+        cwd: path.dirname(fsPath),
+        env: process.env,
+      });
+      compiler.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+      compiler.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+      compiler.on('error', (err) => {
+        outputChannel.appendLine(`\n[KB Kotlin] Failed to start ${kotlincCmd}: ${err.message}`);
+      });
+      compiler.on('close', (compileCode) => {
+        if (compileCode !== 0) {
+          outputChannel.appendLine(`\n[KB Kotlin] Compilation failed with code ${compileCode}`);
+          return;
+        }
+        const runner = cp.spawn(javaCmd, ['-jar', tmpJar], {
+          cwd: path.dirname(fsPath),
+          env: process.env,
+        });
+        runner.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+        runner.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
+        runner.on('error', (err) => outputChannel.appendLine(`\n[KB Kotlin] Failed to start java: ${err.message}`));
+        runner.on('close', (code, signal) => {
+          try {
+            fs.unlinkSync(tmpJar);
+          } catch {
+            // ignore cleanup errors
+          }
+          outputChannel.appendLine(
+            `\n[KB Kotlin] Finished${code !== null ? ` with code ${code}` : ''}${signal ? ` (signal ${signal})` : ''}`
+          );
+        });
       });
     }),
     ...JAVA_DEBUG_TYPES.flatMap((debugType) => [
@@ -1224,6 +1548,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         kb: {
           java: {
             javaHome: javaCfg.get<string>('javaHome', '').trim(),
+            inlayHints: {
+              parameterNames: javaCfg.get<string>('inlayHints.parameterNames', 'literals'),
+            },
             format: {
               style: fmtCfg.get<string>('style', 'idea'),
               formatJavadoc: fmtCfg.get<boolean>('formatJavadoc', true),
@@ -1241,20 +1568,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('kb.java.format') || e.affectsConfiguration('kb.java.javaHome')) {
+      if (
+        e.affectsConfiguration('kb.java.format') ||
+        e.affectsConfiguration('kb.java.javaHome') ||
+        e.affectsConfiguration('kb.java.inlayHints.parameterNames')
+      ) {
         pushServerConfiguration();
       }
     })
   );
 
-  await client.start();
-  clientReady = true;
-  updateStatusBar();
-  pushServerConfiguration();
+  const syncServerState = (): void => {
+    clientReady = true;
+    updateStatusBar();
+    pushServerConfiguration();
+    for (const workspace of pendingWorkspaces.values()) {
+      sendJavaServerNotification('kb/updateWorkspace', workspace);
+    }
+  };
 
-  for (const workspace of pendingWorkspaces.values()) {
-    sendJavaServerNotification('kb/updateWorkspace', workspace);
+  let hasStartedOnce = false;
+  if (typeof client.onDidChangeState === 'function') {
+    context.subscriptions.push(
+      client.onDidChangeState((event) => {
+        if (event.newState === 2 /* State.Running */) {
+          if (hasStartedOnce) {
+            syncServerState();
+          }
+        } else if (event.newState === 1 /* State.Stopped */) {
+          clientReady = false;
+          updateStatusBar();
+        }
+      })
+    );
   }
+
+  await client.start();
+  hasStartedOnce = true;
+  syncServerState();
 
   return workspaceBus;
 }

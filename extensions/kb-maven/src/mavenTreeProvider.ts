@@ -191,6 +191,10 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
     this.onDidChangeTreeDataEmitter.fire(undefined);
   }
 
+  dispose(): void {
+    this.onDidChangeTreeDataEmitter.dispose();
+  }
+
   getWorkspaces(): WorkspaceContext[] {
     return this.workspaces;
   }
@@ -249,7 +253,11 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         );
         if (element.context.stale) {
           const hasModules = element.context.modules.length > 0;
-          item.description = hasModules ? 'sync failed (using last good)' : 'sync failed';
+          const firstErrLine = (element.context.syncError || '').split('\n')[0]?.trim() || '';
+          const shortErr = firstErrLine.length > 60 ? `${firstErrLine.slice(0, 57)}...` : firstErrLine;
+          item.description = hasModules
+            ? (shortErr ? `sync failed (last good) · ${shortErr}` : 'sync failed (using last good)')
+            : (shortErr ? `sync failed · ${shortErr}` : 'sync failed');
           const lastTime = element.context.lastSyncedAtEpochMs
             ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
             : '';
@@ -574,7 +582,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           element.context.modules.find((m) => path.resolve(m.rootDir) === rootNorm) ??
           element.context.modules[0];
         const children: MavenNode[] = [];
-        if (element.context.stale) {
+        if (element.context.stale && element.context.modules.length === 0) {
           children.push({ kind: 'syncWarning', context: element.context });
         }
         if ((element.context.availableProfiles?.length ?? 0) > 0) {

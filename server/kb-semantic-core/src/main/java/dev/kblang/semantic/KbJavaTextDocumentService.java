@@ -132,7 +132,8 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     }
 
     private static boolean isVirtualUri(String rawUri) {
-        return rawUri != null && rawUri.startsWith(JarSourceResolver.SCHEME + ":");
+        return rawUri != null && (rawUri.startsWith(JarSourceResolver.SCHEME + ":")
+                || rawUri.startsWith(JarSourceResolver.CLASS_SCHEME + ":"));
     }
 
     private static boolean isEditableUri(String rawUri) {
@@ -184,14 +185,37 @@ public class KbJavaTextDocumentService implements TextDocumentService {
     }
 
     private WorkspaceEdit remapWorkspaceEdit(WorkspaceEdit edit) {
-        if (edit == null || edit.getChanges() == null || edit.getChanges().isEmpty() || openRawUris.isEmpty()) {
+        if (edit == null || openRawUris.isEmpty()) {
             return edit;
         }
-        Map<String, List<TextEdit>> remapped = new java.util.LinkedHashMap<>();
-        for (Map.Entry<String, List<TextEdit>> entry : edit.getChanges().entrySet()) {
-            remapped.put(remapOutboundUri(entry.getKey()), entry.getValue());
+        if (edit.getChanges() != null && !edit.getChanges().isEmpty()) {
+            Map<String, List<TextEdit>> remapped = new java.util.LinkedHashMap<>();
+            for (Map.Entry<String, List<TextEdit>> entry : edit.getChanges().entrySet()) {
+                remapped.put(remapOutboundUri(entry.getKey()), entry.getValue());
+            }
+            edit.setChanges(remapped);
         }
-        edit.setChanges(remapped);
+        if (edit.getDocumentChanges() != null && !edit.getDocumentChanges().isEmpty()) {
+            for (Either<org.eclipse.lsp4j.TextDocumentEdit, org.eclipse.lsp4j.ResourceOperation> item : edit.getDocumentChanges()) {
+                if (item == null) {
+                    continue;
+                }
+                if (item.isLeft() && item.getLeft() != null && item.getLeft().getTextDocument() != null) {
+                    var td = item.getLeft().getTextDocument();
+                    td.setUri(remapOutboundUri(td.getUri()));
+                } else if (item.isRight() && item.getRight() != null) {
+                    org.eclipse.lsp4j.ResourceOperation op = item.getRight();
+                    if (op instanceof org.eclipse.lsp4j.RenameFile rf) {
+                        rf.setOldUri(remapOutboundUri(rf.getOldUri()));
+                        rf.setNewUri(remapOutboundUri(rf.getNewUri()));
+                    } else if (op instanceof org.eclipse.lsp4j.CreateFile cf) {
+                        cf.setUri(remapOutboundUri(cf.getUri()));
+                    } else if (op instanceof org.eclipse.lsp4j.DeleteFile df) {
+                        df.setUri(remapOutboundUri(df.getUri()));
+                    }
+                }
+            }
+        }
         return edit;
     }
 
@@ -214,8 +238,11 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public void didChange(DidChangeTextDocumentParams params) {
+        if (params == null || params.getTextDocument() == null) {
+            return;
+        }
         String rawUri = params.getTextDocument().getUri();
-        if (!isEditableUri(rawUri) || params.getContentChanges().isEmpty()) {
+        if (rawUri == null || !isEditableUri(rawUri) || params.getContentChanges() == null || params.getContentChanges().isEmpty()) {
             return;
         }
         URI normalized = resolveUri(rawUri);
@@ -227,7 +254,13 @@ public class KbJavaTextDocumentService implements TextDocumentService {
 
     @Override
     public void didClose(DidCloseTextDocumentParams params) {
+        if (params == null || params.getTextDocument() == null) {
+            return;
+        }
         String rawUri = params.getTextDocument().getUri();
+        if (rawUri == null) {
+            return;
+        }
         if (isVirtualUri(rawUri)) {
             compilerEngine.closeVirtualDocument(URI.create(rawUri));
             return;
@@ -597,27 +630,47 @@ public class KbJavaTextDocumentService implements TextDocumentService {
         }
     }
 
+    private final Map<URI, java.util.concurrent.atomic.AtomicLong> diagGenerations = new ConcurrentHashMap<>();
+
+    private long nextDiagGeneration(URI uri) {
+        return diagGenerations.computeIfAbsent(uri, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+    }
+
     private void scheduleDiagnostics(URI uri) {
+        long gen = nextDiagGeneration(uri);
         ScheduledFuture<?> prev = pendingDiagnostics.get(uri);
         if (prev != null) {
             prev.cancel(false);
         }
-        ScheduledFuture<?> next = diagScheduler.schedule(() -> publishDiagnosticsSync(uri),
+        ScheduledFuture<?> next = diagScheduler.schedule(
+                () -> CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri, gen), backgroundExecutor),
                 DIAGNOSTIC_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
         pendingDiagnostics.put(uri, next);
     }
 
     private void publishDiagnosticsNow(URI uri) {
-        CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri), backgroundExecutor);
+        long gen = nextDiagGeneration(uri);
+        ScheduledFuture<?> prev = pendingDiagnostics.remove(uri);
+        if (prev != null) {
+            prev.cancel(false);
+        }
+        CompletableFuture.runAsync(() -> publishDiagnosticsSync(uri, gen), backgroundExecutor);
     }
 
-    private void publishDiagnosticsSync(URI uri) {
+    private void publishDiagnosticsSync(URI uri, long expectedGen) {
         LanguageClient c = this.client;
         if (c == null || !openUris.contains(uri)) {
             return;
         }
+        java.util.concurrent.atomic.AtomicLong currentGen = diagGenerations.get(uri);
+        if (currentGen != null && currentGen.get() != expectedGen) {
+            return;
+        }
         Map<URI, List<Diagnostic>> diagMap = compilerEngine.diagnose(uri);
         if (!openUris.contains(uri)) {
+            return;
+        }
+        if (currentGen != null && currentGen.get() != expectedGen) {
             return;
         }
         for (Map.Entry<URI, List<Diagnostic>> entry : diagMap.entrySet()) {

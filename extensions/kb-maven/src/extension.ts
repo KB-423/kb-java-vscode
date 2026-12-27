@@ -5,7 +5,10 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import * as rpc from 'vscode-jsonrpc/node';
-import type { KbWorkspaceBusApi } from '@kb-lang/workspace-protocol';
+import {
+  spawnCrossPlatform,
+  type KbWorkspaceBusApi,
+} from '@kb-lang/workspace-protocol';
 import { MavenNode, MavenTreeProvider, WorkspaceContext } from './mavenTreeProvider';
 import { registerPomIntellisense } from './pomIntellisense';
 import {
@@ -31,9 +34,88 @@ let serverProcess: cp.ChildProcess | undefined;
 let rpcConnection: rpc.MessageConnection | undefined;
 let activeBuildProcess: cp.ChildProcess | undefined;
 let mavenDiagnostics: vscode.DiagnosticCollection | undefined;
+type SyncTriggerMode = 'manual' | 'all' | 'prompt' | 'never';
+
 let lastMavenCommandOutput = '';
 const lastGoodWorkspaces = new Map<string, WorkspaceContext>();
+const pendingSaveReasons = new Map<string, vscode.TextDocumentSaveReason>();
+const recentEditorSaves = new Map<string, number>();
+let syncDebounceTimer: NodeJS.Timeout | undefined;
+const pendingMavenSyncRoots = new Set<string>();
+const pendingMavenSyncLabels = new Set<string>();
+let pendingMavenSyncAction: 'sync' | 'prompt' = 'prompt';
+let syncPromptVisible = false;
 let staleToastVisible = false;
+
+function getSyncTriggerMode(): SyncTriggerMode {
+  const raw = getMavenConfig().get<string>('syncOnBuildFileChange', 'manual');
+  if (raw === 'manual' || raw === 'all' || raw === 'prompt' || raw === 'never') {
+    return raw;
+  }
+  return 'manual';
+}
+
+function getSyncDebounceMs(): number {
+  const raw = getMavenConfig().get<number>('syncDebounceMs', 1500);
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return 1500;
+  }
+  return Math.max(200, Math.min(10000, Math.floor(raw)));
+}
+
+function normalizeForCompare(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathInsideDir(targetPath: string, rootDir: string): boolean {
+  const target = normalizeForCompare(targetPath);
+  const root = normalizeForCompare(rootDir);
+  return target === root || target.startsWith(root + path.sep);
+}
+
+function isTrackedMavenBuildFile(fsPath: string): boolean {
+  return path.basename(fsPath) === 'pom.xml';
+}
+
+function resolveOwningMavenProjectDirs(
+  filePath: string,
+  treeProvider: MavenTreeProvider
+): string[] {
+  const configuredDirs = resolveConfiguredProjectDirs().map((dir) => path.resolve(dir));
+  if (configuredDirs.length === 0) {
+    return [];
+  }
+  const configuredByCmp = new Map<string, string>();
+  for (const dir of configuredDirs) {
+    configuredByCmp.set(normalizeForCompare(dir), dir);
+  }
+  const matched = new Set<string>();
+
+  // 1. Longest matching ancestor among configured Maven project roots.
+  let bestAncestor: string | undefined;
+  for (const dir of configuredDirs) {
+    if (isPathInsideDir(filePath, dir) && (!bestAncestor || dir.length > bestAncestor.length)) {
+      bestAncestor = dir;
+    }
+  }
+  if (bestAncestor) {
+    matched.add(bestAncestor);
+  }
+
+  // 2. Also match external relative <module>../...</module> directories owned by loaded workspaces.
+  for (const ws of treeProvider.getWorkspaces()) {
+    const owningRoot = configuredByCmp.get(normalizeForCompare(ws.projectRoot));
+    if (!owningRoot) {
+      continue;
+    }
+    if ((ws.modules ?? []).some((mod) => mod.rootDir && isPathInsideDir(filePath, mod.rootDir))) {
+      matched.add(owningRoot);
+    }
+  }
+
+  return Array.from(matched);
+}
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
 // Matches maven-compiler-plugin lines such as:
@@ -272,14 +354,37 @@ function resolveServerPath(context: vscode.ExtensionContext): BackendLaunchSpec 
   );
 }
 
+let connectionPromise: Promise<rpc.MessageConnection> | undefined;
+let activeSocketPort: number | undefined;
+
 async function getConnection(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel
 ): Promise<rpc.MessageConnection> {
-  if (rpcConnection) {
+  const configuredSocketPort = getMavenConfig().get<number>('socketPort', 0);
+  if (rpcConnection && activeSocketPort === configuredSocketPort) {
     return rpcConnection;
   }
+  if (rpcConnection && activeSocketPort !== configuredSocketPort) {
+    rpcConnection.dispose();
+    rpcConnection = undefined;
+    serverProcess?.kill();
+    serverProcess = undefined;
+    activeSocketPort = undefined;
+  }
+  if (connectionPromise) {
+    return connectionPromise;
+  }
+  connectionPromise = createConnection(context, output).finally(() => {
+    connectionPromise = undefined;
+  });
+  return connectionPromise;
+}
 
+async function createConnection(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel
+): Promise<rpc.MessageConnection> {
   const cfg = getMavenConfig();
   const socketPort = cfg.get<number>('socketPort', 0);
 
@@ -289,11 +394,21 @@ async function getConnection(
       const s = net.connect({ host: '127.0.0.1', port: socketPort }, () => resolve(s));
       s.on('error', reject);
     });
+    socket.on('close', () => {
+      rpcConnection = undefined;
+      activeSocketPort = undefined;
+    });
+    socket.on('error', (err) => {
+      output.appendLine(`kb-maven-server socket error: ${err.message}`);
+      rpcConnection = undefined;
+      activeSocketPort = undefined;
+    });
     rpcConnection = rpc.createMessageConnection(
       new rpc.StreamMessageReader(socket),
       new rpc.StreamMessageWriter(socket)
     );
     rpcConnection.listen();
+    activeSocketPort = socketPort;
     return rpcConnection;
   }
 
@@ -329,6 +444,7 @@ async function getConnection(
     new rpc.StreamMessageWriter(serverProcess.stdin)
   );
   rpcConnection.listen();
+  activeSocketPort = 0;
   return rpcConnection;
 }
 
@@ -434,24 +550,32 @@ function runMavenCommand(
   output.appendLine(`  skipTests=${treeProvider.isSkipTests() || cfg.get<boolean>('skipTests', false)}`);
   lastMavenCommandOutput = '';
   return new Promise<number | null>((resolve) => {
-    const child = cp.spawn(exe, args, {
+    const child = spawnCrossPlatform(exe, args, {
       cwd,
       env: mavenEnv,
-      shell: process.platform === 'win32',
+      detached: process.platform !== 'win32',
     });
     activeBuildProcess = child;
     void vscode.commands.executeCommand('setContext', 'kb.maven.buildRunning', true);
 
+    const MAX_CAPTURED_OUTPUT_CHARS = 2 * 1024 * 1024;
+    const appendCapped = (current: string, chunkText: string): string => {
+      const next = current + chunkText;
+      return next.length > MAX_CAPTURED_OUTPUT_CHARS
+        ? next.slice(next.length - MAX_CAPTURED_OUTPUT_CHARS)
+        : next;
+    };
+
     child.stdout?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
-      buildOutput += text;
-      lastMavenCommandOutput += text;
+      buildOutput = appendCapped(buildOutput, text);
+      lastMavenCommandOutput = appendCapped(lastMavenCommandOutput, text);
       output.append(text);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
-      buildOutput += text;
-      lastMavenCommandOutput += text;
+      buildOutput = appendCapped(buildOutput, text);
+      lastMavenCommandOutput = appendCapped(lastMavenCommandOutput, text);
       output.append(text);
     });
     child.on('error', (err) => {
@@ -603,7 +727,40 @@ function parseJsonc(text: string): Record<string, unknown> {
       inString = !inString;
     }
   }
-  return JSON.parse(result.replace(/,\s*([}\]])/g, '$1'));
+  // Strip trailing commas outside string literals without corrupting string content like ",}".
+  let stripped = '';
+  let str = false;
+  let esc = false;
+  for (let i = 0; i < result.length; i++) {
+    const ch = result[i];
+    if (str) {
+      stripped += ch;
+      if (esc) {
+        esc = false;
+      } else if (ch === '\\') {
+        esc = true;
+      } else if (ch === '"') {
+        str = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      str = true;
+      stripped += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < result.length && /\s/.test(result[j])) {
+        j++;
+      }
+      if (result[j] === '}' || result[j] === ']') {
+        continue;
+      }
+    }
+    stripped += ch;
+  }
+  return JSON.parse(stripped);
 }
 
 async function createMavenGoalTask(node: MavenNode | undefined): Promise<void> {
@@ -727,9 +884,14 @@ async function generateSourcesAndRefresh(
     treeProvider
   );
   if (code === 0) {
-    await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+    await importAllMavenFolders(context, output, treeProvider, {
+      forceRefresh: true,
+      targetDirs: [workspace.projectRoot],
+    });
   }
 }
+
+const effectivePomTempDirs = new Set<string>();
 
 async function showEffectivePom(
   output: vscode.OutputChannel,
@@ -740,6 +902,7 @@ async function showEffectivePom(
     return;
   }
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kb-maven-effective-pom-'));
+  effectivePomTempDirs.add(tempDir);
   const effectivePom = path.join(tempDir, 'effective-pom.xml');
   const code = await runMavenCommand(
     workspace.projectRoot,
@@ -752,6 +915,12 @@ async function showEffectivePom(
     const document = await vscode.workspace.openTextDocument(effectivePom);
     await vscode.window.showTextDocument(document, { preview: false });
   } else {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      effectivePomTempDirs.delete(tempDir);
+    } catch {
+      // ignore cleanup errors
+    }
     void vscode.window.showWarningMessage(
       'KB Maven: effective POM was not generated. See the KB Maven output for details.'
     );
@@ -1089,11 +1258,35 @@ function stopRunningBuild(output: vscode.OutputChannel): void {
   }
   const proc = activeBuildProcess;
   output.appendLine('\n[KB Maven] Stopping running build...');
-  proc.kill('SIGTERM');
+  if (process.platform === 'win32' && proc.pid) {
+    cp.spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+  } else {
+    try {
+      if (proc.pid) {
+        process.kill(-proc.pid, 'SIGTERM');
+      } else {
+        proc.kill('SIGTERM');
+      }
+    } catch {
+      proc.kill('SIGTERM');
+    }
+  }
   setTimeout(() => {
     if (activeBuildProcess === proc && proc.exitCode === null && proc.signalCode === null) {
       output.appendLine('[KB Maven] Process did not exit after SIGTERM; sending SIGKILL.');
-      proc.kill('SIGKILL');
+      if (process.platform === 'win32' && proc.pid) {
+        cp.spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else {
+        try {
+          if (proc.pid) {
+            process.kill(-proc.pid, 'SIGKILL');
+          } else {
+            proc.kill('SIGKILL');
+          }
+        } catch {
+          proc.kill('SIGKILL');
+        }
+      }
     }
   }, 2000);
 }
@@ -1145,7 +1338,10 @@ async function linkMavenProject(
     const updated = [...current, storedPath];
     await cfg.update('projectPaths', updated, vscode.ConfigurationTarget.Workspace);
   }
-  await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+  await importAllMavenFolders(context, output, treeProvider, {
+    forceRefresh: true,
+    targetDirs: [selectedDir],
+  });
 }
 
 async function ignoreMavenProject(
@@ -1179,7 +1375,20 @@ async function ignoreMavenProject(
     Array.from(ignored).sort(),
     vscode.ConfigurationTarget.Workspace
   );
-  await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+  const ignoredCmp = normalizeForCompare(directory);
+  const prevWorkspaces = treeProvider.getWorkspaces();
+  const remaining = prevWorkspaces.filter(
+    (ws) => normalizeForCompare(ws.projectRoot) !== ignoredCmp
+  );
+  treeProvider.setWorkspaces(remaining);
+  lastGoodWorkspaces.delete(path.resolve(directory));
+  const bus = await getWorkspaceBus();
+  bus?.clearWorkspace(directory, 'maven');
+  void vscode.commands.executeCommand(
+    'setContext',
+    'kb.maven.hasProjects',
+    resolveConfiguredProjectDirs().length > 0
+  );
 }
 
 async function unignoreMavenProject(
@@ -1205,7 +1414,14 @@ async function unignoreMavenProject(
     ignored.filter((value) => value !== picked.label),
     vscode.ConfigurationTarget.Workspace
   );
-  await importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  const restoredDir = path.isAbsolute(picked.label)
+    ? path.resolve(picked.label)
+    : path.resolve(folders[0]?.uri.fsPath ?? '', picked.label);
+  await importAllMavenFolders(context, output, treeProvider, {
+    forceRefresh: true,
+    targetDirs: [restoredDir],
+  });
 }
 
 function createFailedWorkspaceFallback(dir: string, errMsg: string): WorkspaceContext {
@@ -1254,7 +1470,10 @@ function notifyImportFailure(
     .then((choice) => {
       staleToastVisible = false;
       if (choice === 'Reload') {
-        void importAllMavenFolders(context, output, treeProvider, { forceRefresh: true });
+        void importAllMavenFolders(context, output, treeProvider, {
+          forceRefresh: true,
+          targetDirs: [path.resolve(dir)],
+        });
       } else if (choice === 'Show Output') {
         output.show(true);
       }
@@ -1299,30 +1518,100 @@ async function pruneStaleActiveProfiles(
   }
 }
 
+let mavenImportInFlight: Promise<void> | undefined;
+let pendingMavenImportOptions: {
+  forceRefresh?: boolean;
+  downloadSources?: boolean;
+  targetDirs: Set<string> | null;
+} | undefined;
+
 async function importAllMavenFolders(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   treeProvider: MavenTreeProvider,
-  options: { forceRefresh?: boolean; downloadSources?: boolean } = {}
+  options: { forceRefresh?: boolean; downloadSources?: boolean; targetDirs?: string[] } = {}
+): Promise<void> {
+  const incomingTargets =
+    options.targetDirs && options.targetDirs.length > 0
+      ? new Set(options.targetDirs.map((dir) => path.resolve(dir)))
+      : null;
+
+  if (mavenImportInFlight) {
+    const prevTargets = pendingMavenImportOptions?.targetDirs;
+    const mergedTargets =
+      pendingMavenImportOptions === undefined
+        ? incomingTargets
+        : prevTargets === null || prevTargets === undefined || incomingTargets === null
+          ? null
+          : new Set([...prevTargets, ...incomingTargets]);
+    pendingMavenImportOptions = {
+      forceRefresh: Boolean(pendingMavenImportOptions?.forceRefresh || options.forceRefresh),
+      downloadSources: Boolean(pendingMavenImportOptions?.downloadSources || options.downloadSources),
+      targetDirs: mergedTargets,
+    };
+    return mavenImportInFlight;
+  }
+  mavenImportInFlight = runMavenImportOnce(context, output, treeProvider, options).finally(async () => {
+    mavenImportInFlight = undefined;
+    if (pendingMavenImportOptions) {
+      const next = pendingMavenImportOptions;
+      pendingMavenImportOptions = undefined;
+      await importAllMavenFolders(context, output, treeProvider, {
+        forceRefresh: next.forceRefresh,
+        downloadSources: next.downloadSources,
+        targetDirs: next.targetDirs ? Array.from(next.targetDirs) : undefined,
+      });
+    }
+  });
+  return mavenImportInFlight;
+}
+
+async function runMavenImportOnce(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: MavenTreeProvider,
+  options: { forceRefresh?: boolean; downloadSources?: boolean; targetDirs?: string[] } = {}
 ): Promise<void> {
   if (options.forceRefresh === true || options.downloadSources === true) {
     output.show(true);
   }
-  output.appendLine('\n[KB Maven] Starting project import');
-  output.appendLine(
-    `  forceRefresh=${options.forceRefresh === true}, downloadSources=${options.downloadSources === true}`
-  );
-  logMavenConfiguration(output, 'Effective import configuration');
-  const mavenDirs = resolveConfiguredProjectDirs();
-  if (mavenDirs.length === 0) {
+  const allMavenDirs = resolveConfiguredProjectDirs().map((dir) => path.resolve(dir));
+  const prevWorkspaces = treeProvider.getWorkspaces();
+  if (allMavenDirs.length === 0) {
     output.appendLine('[KB Maven] No Maven projects discovered; clear the Maven tree.');
     treeProvider.setWorkspaces([]);
+    lastGoodWorkspaces.clear();
     void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', false);
+    const bus = await getWorkspaceBus();
+    if (bus) {
+      for (const prev of prevWorkspaces) {
+        bus.clearWorkspace(prev.projectRoot, 'maven');
+      }
+    }
     return;
   }
+
+  const allDirsCmp = new Set(allMavenDirs.map((dir) => normalizeForCompare(dir)));
+  const isScoped = Boolean(options.targetDirs && options.targetDirs.length > 0);
+  const targetCmp = isScoped
+    ? new Set(options.targetDirs!.map((dir) => normalizeForCompare(dir)))
+    : undefined;
+  const dirsToImport = isScoped
+    ? allMavenDirs.filter((dir) => targetCmp!.has(normalizeForCompare(dir)))
+    : allMavenDirs;
+
+  if (dirsToImport.length === 0) {
+    return;
+  }
+
+  output.appendLine('\n[KB Maven] Starting project import');
+  output.appendLine(
+    `  forceRefresh=${options.forceRefresh === true}, downloadSources=${options.downloadSources === true}, scoped=${isScoped}`
+  );
+  logMavenConfiguration(output, 'Effective import configuration');
   // Sidebar visibility is governed strictly by Maven project detection, never by import success.
   void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', true);
-  output.appendLine(`[KB Maven] Projects: ${mavenDirs.join(', ')}`);
+  output.appendLine(`[KB Maven] Projects: ${dirsToImport.join(', ')}`);
 
   const cfg = getMavenConfig();
   const offline = cfg.get<boolean>('offline', false);
@@ -1330,10 +1619,28 @@ async function importAllMavenFolders(
   treeProvider.setSkipTests(cfg.get<boolean>('skipTests', false));
 
   const workspaceBus = await getWorkspaceBus();
+  const workspaceByCmp = new Map<string, WorkspaceContext>();
+  for (const prev of prevWorkspaces) {
+    const key = normalizeForCompare(prev.projectRoot);
+    if (allDirsCmp.has(key)) {
+      workspaceByCmp.set(key, prev);
+    } else {
+      lastGoodWorkspaces.delete(path.resolve(prev.projectRoot));
+      workspaceBus?.clearWorkspace(prev.projectRoot, 'maven');
+    }
+  }
+  const buildOrderedWorkspaces = (): WorkspaceContext[] =>
+    allMavenDirs
+      .map((dir) => workspaceByCmp.get(normalizeForCompare(dir)))
+      .filter((ws): ws is WorkspaceContext => Boolean(ws));
+
   if (!workspaceBus) {
     const errMsg = 'kb423.kb-java extension not found; cannot publish WorkspaceContext.';
     output.appendLine(errMsg);
-    treeProvider.setWorkspaces(mavenDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
+    for (const dir of dirsToImport) {
+      workspaceByCmp.set(normalizeForCompare(dir), createFailedWorkspaceFallback(dir, errMsg));
+    }
+    treeProvider.setWorkspaces(buildOrderedWorkspaces());
     return;
   }
 
@@ -1343,13 +1650,16 @@ async function importAllMavenFolders(
   } catch (err) {
     const errMsg = String(err);
     output.appendLine(`[KB Maven] Failed to connect to kb-maven-server: ${errMsg}`);
-    treeProvider.setWorkspaces(mavenDirs.map((dir) => createFailedWorkspaceFallback(dir, errMsg)));
+    for (const dir of dirsToImport) {
+      workspaceByCmp.set(normalizeForCompare(dir), createFailedWorkspaceFallback(dir, errMsg));
+    }
+    treeProvider.setWorkspaces(buildOrderedWorkspaces());
     notifyImportFailure(
       context,
       output,
       treeProvider,
-      mavenDirs[0],
-      lastGoodWorkspaces.has(path.resolve(mavenDirs[0])),
+      dirsToImport[0],
+      lastGoodWorkspaces.has(path.resolve(dirsToImport[0])),
       errMsg
     );
     return;
@@ -1367,77 +1677,163 @@ async function importAllMavenFolders(
     );
   }
 
-  const imported: WorkspaceContext[] = [];
-  const runImportLoop = async (): Promise<void> => {
-      for (const dir of mavenDirs) {
-        const normalizedDir = path.resolve(dir);
-        try {
-          const params: MavenImportParams = {
-            rootDir: dir,
-            forceRefresh: options.forceRefresh ?? false,
-            downloadSources: options.downloadSources ?? false,
-            javaHome: javaHome || undefined,
-            mavenHome: mavenHome ? path.resolve(mavenHome) : undefined,
-            userSettingsFile: userSettingsFile || undefined,
-            localRepository: localRepository || undefined,
-            profiles,
-            offline,
-            mavenWorkerClasspath,
-          };
-          output.appendLine(`Importing Maven project: ${dir}`);
-          const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
-          const enriched: WorkspaceContext = {
-            ...wsCtx,
-            buildTool: 'maven',
-            modules: wsCtx.modules.map((module) => ({
-              ...module,
-              languages: module.languages?.length ? module.languages : ['java'],
-            })),
-          };
-          imported.push(enriched);
-          if (enriched.stale) {
-            if (!lastGoodWorkspaces.has(normalizedDir)) {
-              lastGoodWorkspaces.set(normalizedDir, enriched);
-            }
-            if (enriched.modules.length > 0) {
-              workspaceBus.publishWorkspace(enriched);
-            }
-            output.appendLine(
-              `[KB Maven] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)). Reason: ${enriched.syncError ?? 'unknown error'}`
-            );
-            notifyImportFailure(context, output, treeProvider, dir, true, enriched.syncError);
-          } else {
-            lastGoodWorkspaces.set(normalizedDir, enriched);
-            workspaceBus.publishWorkspace(enriched);
-            const cacheTag = enriched.fromCache ? ' [snapshot cache]' : '';
-            const durationTag = enriched.importDurationMs !== undefined ? ` in ${enriched.importDurationMs}ms` : '';
-            output.appendLine(
-              `Published Maven project (${enriched.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
-            );
-          }
-        } catch (err) {
-          const errMsg = String(err);
-          output.appendLine(`Failed to import ${dir}: ${errMsg}`);
-          const fallback = createFailedWorkspaceFallback(dir, errMsg);
-          imported.push(fallback);
-          const hasLastGood = fallback.modules.length > 0;
-          if (hasLastGood) {
-            output.appendLine(
-              `[KB Maven] Preserving in-memory last-known-good configuration for ${dir} (${fallback.modules.length} module(s)).`
-            );
-          }
-          notifyImportFailure(context, output, treeProvider, dir, hasLastGood, errMsg);
-        }
-      }
-  };
-  if (typeof vscode.window.withProgress === 'function') {
-    await vscode.window.withProgress({ location: { viewId: 'kbMavenProjects' } }, runImportLoop);
-  } else {
-    await runImportLoop();
+  const needsInitialSyncSuppression = dirsToImport.some(
+    (dir) => !lastGoodWorkspaces.has(path.resolve(dir))
+  );
+  if (needsInitialSyncSuppression) {
+    workspaceBus.sendJvmNotification?.('kb/syncStatus', { syncing: true });
   }
-  treeProvider.setWorkspaces(imported);
+  const runImportLoop = async (): Promise<void> => {
+    for (const dir of dirsToImport) {
+      const normalizedDir = path.resolve(dir);
+      try {
+        const params: MavenImportParams = {
+          rootDir: dir,
+          forceRefresh: options.forceRefresh ?? false,
+          downloadSources: options.downloadSources ?? false,
+          javaHome: javaHome || undefined,
+          mavenHome: mavenHome ? path.resolve(mavenHome) : undefined,
+          userSettingsFile: userSettingsFile || undefined,
+          localRepository: localRepository || undefined,
+          profiles,
+          offline,
+          mavenWorkerClasspath,
+        };
+        output.appendLine(`Importing Maven project: ${dir}`);
+        const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
+        const enriched: WorkspaceContext = {
+          ...wsCtx,
+          buildTool: 'maven',
+          modules: wsCtx.modules.map((module) => ({
+            ...module,
+            languages: module.languages?.length ? module.languages : ['java'],
+          })),
+        };
+        workspaceByCmp.set(normalizeForCompare(normalizedDir), enriched);
+        treeProvider.setWorkspaces(buildOrderedWorkspaces());
+        if (enriched.stale) {
+          if (!lastGoodWorkspaces.has(normalizedDir)) {
+            lastGoodWorkspaces.set(normalizedDir, enriched);
+          }
+          if (enriched.modules.length > 0) {
+            workspaceBus.publishWorkspace(enriched);
+          }
+          output.appendLine(
+            `[KB Maven] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)). Reason: ${enriched.syncError ?? 'unknown error'}`
+          );
+          notifyImportFailure(context, output, treeProvider, dir, true, enriched.syncError);
+        } else {
+          lastGoodWorkspaces.set(normalizedDir, enriched);
+          workspaceBus.publishWorkspace(enriched);
+          const cacheTag = enriched.fromCache ? ' [snapshot cache]' : '';
+          const durationTag = enriched.importDurationMs !== undefined ? ` in ${enriched.importDurationMs}ms` : '';
+          output.appendLine(
+            `Published Maven project (${enriched.modules.length} module(s))${cacheTag}${durationTag} to the workspace bus.`
+          );
+        }
+      } catch (err) {
+        const errMsg = String(err);
+        output.appendLine(`Failed to import ${dir}: ${errMsg}`);
+        const fallback = createFailedWorkspaceFallback(dir, errMsg);
+        workspaceByCmp.set(normalizeForCompare(normalizedDir), fallback);
+        treeProvider.setWorkspaces(buildOrderedWorkspaces());
+        const hasLastGood = fallback.modules.length > 0;
+        if (hasLastGood) {
+          output.appendLine(
+            `[KB Maven] Preserving in-memory last-known-good configuration for ${dir} (${fallback.modules.length} module(s)).`
+          );
+        }
+        notifyImportFailure(context, output, treeProvider, dir, hasLastGood, errMsg);
+      }
+    }
+  };
+  try {
+    if (typeof vscode.window.withProgress === 'function') {
+      await vscode.window.withProgress({ location: { viewId: 'kbMavenProjects' } }, runImportLoop);
+    } else {
+      await runImportLoop();
+    }
+  } finally {
+    if (needsInitialSyncSuppression) {
+      workspaceBus.sendJvmNotification?.('kb/syncStatus', { syncing: false });
+    }
+  }
+  const ordered = buildOrderedWorkspaces();
+  treeProvider.setWorkspaces(ordered);
   void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', true);
-  await pruneStaleActiveProfiles(imported, output);
+  // Only prune activeProfiles when all configured Maven projects are loaded so a partial sync
+  // never discards profiles belonging to an untouched project.
+  if (ordered.length === allMavenDirs.length) {
+    await pruneStaleActiveProfiles(ordered, output);
+  }
+}
+
+function scheduleMavenSyncOrPrompt(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: MavenTreeProvider,
+  targetRoots: string[],
+  reasonLabel: string,
+  action: 'sync' | 'prompt'
+): void {
+  if (targetRoots.length === 0) {
+    return;
+  }
+  for (const root of targetRoots) {
+    pendingMavenSyncRoots.add(path.resolve(root));
+  }
+  pendingMavenSyncLabels.add(reasonLabel);
+  if (action === 'sync') {
+    pendingMavenSyncAction = 'sync';
+  }
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+  }
+  const debounceMs = getSyncDebounceMs();
+  syncDebounceTimer = setTimeout(() => {
+    syncDebounceTimer = undefined;
+    const targetDirs = Array.from(pendingMavenSyncRoots);
+    const labelSummary = Array.from(pendingMavenSyncLabels).join(', ');
+    const actionToRun = pendingMavenSyncAction;
+    pendingMavenSyncRoots.clear();
+    pendingMavenSyncLabels.clear();
+    pendingMavenSyncAction = 'prompt';
+    if (targetDirs.length === 0) {
+      return;
+    }
+    if (actionToRun === 'sync') {
+      output.appendLine(
+        `[KB Maven] Triggering debounced sync for ${targetDirs.map((d) => path.basename(d)).join(', ')} (${labelSummary})`
+      );
+      void importAllMavenFolders(context, output, treeProvider, { targetDirs });
+      return;
+    }
+    if (syncPromptVisible) {
+      return;
+    }
+    syncPromptVisible = true;
+    const projectNames = targetDirs.map((d) => path.basename(d)).join(', ');
+    void vscode.window
+      .showInformationMessage(
+        `Maven configuration changed in ${projectNames} (${labelSummary}). Reload Maven project?`,
+        'Reload Maven',
+        'Always on Manual Save',
+        'Ignore'
+      )
+      .then(async (choice) => {
+        syncPromptVisible = false;
+        if (choice === 'Reload Maven') {
+          void importAllMavenFolders(context, output, treeProvider, { targetDirs });
+        } else if (choice === 'Always on Manual Save') {
+          await getMavenConfig().update(
+            'syncOnBuildFileChange',
+            'manual',
+            vscode.ConfigurationTarget.Workspace
+          );
+          void importAllMavenFolders(context, output, treeProvider, { targetDirs });
+        }
+      });
+  }, debounceMs);
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -1450,6 +1846,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     output,
+    treeProvider,
     treeView,
     vscode.commands.registerCommand('kb.maven.linkProject', () =>
       linkMavenProject(context, output, treeProvider)
@@ -1643,19 +2040,127 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
+  context.subscriptions.push(
+    vscode.workspace.onWillSaveTextDocument((e) => {
+      if (e.document.uri.scheme === 'file' && isTrackedMavenBuildFile(e.document.uri.fsPath)) {
+        pendingSaveReasons.set(path.resolve(e.document.uri.fsPath), e.reason);
+      }
+    }),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (doc.uri.scheme !== 'file' || !isTrackedMavenBuildFile(doc.uri.fsPath)) {
+        return;
+      }
+      const normPath = path.resolve(doc.uri.fsPath);
+      const reason = pendingSaveReasons.get(normPath) ?? vscode.TextDocumentSaveReason.Manual;
+      pendingSaveReasons.delete(normPath);
+      recentEditorSaves.set(normPath, Date.now());
+
+      const mode = getSyncTriggerMode();
+      const baseName = path.basename(normPath);
+      if (mode === 'never') {
+        return;
+      }
+      const owningRoots = resolveOwningMavenProjectDirs(normPath, treeProvider);
+      if (owningRoots.length === 0) {
+        output.appendLine(
+          `[KB Maven] Ignoring pom.xml save outside configured Maven projects: ${normPath}`
+        );
+        return;
+      }
+      if (mode === 'prompt') {
+        scheduleMavenSyncOrPrompt(context, output, treeProvider, owningRoots, baseName, 'prompt');
+        return;
+      }
+      if (mode === 'all') {
+        scheduleMavenSyncOrPrompt(context, output, treeProvider, owningRoots, baseName, 'sync');
+        return;
+      }
+      // mode === 'manual': sync only on explicit manual save (Ctrl+S), ignore auto-save (AfterDelay / FocusOut)
+      if (reason === vscode.TextDocumentSaveReason.Manual) {
+        scheduleMavenSyncOrPrompt(context, output, treeProvider, owningRoots, `${baseName} saved`, 'sync');
+      } else {
+        output.appendLine(
+          `[KB Maven] Skipped auto-sync for ${baseName} (auto-save; syncOnBuildFileChange=manual)`
+        );
+      }
+    })
+  );
+
+  const handleExternalPomEvent = (uri: vscode.Uri, kind: 'changed' | 'created' | 'deleted'): void => {
+    const normPath = path.resolve(uri.fsPath);
+    const lastEditorSave = recentEditorSaves.get(normPath);
+    if (kind === 'changed' && lastEditorSave !== undefined && Date.now() - lastEditorSave < 1500) {
+      return; // Already handled by onDidSaveTextDocument
+    }
+    output.appendLine(`\n[KB Maven] pom.xml ${kind} externally: ${uri.fsPath}`);
+
+    if (kind === 'created') {
+      const discovered = resolveConfiguredProjectDirs().map((dir) => path.resolve(dir));
+      const existingCmp = new Set(
+        treeProvider.getWorkspaces().map((ws) => normalizeForCompare(ws.projectRoot))
+      );
+      const untrackedDirs = discovered.filter(
+        (dir) => !existingCmp.has(normalizeForCompare(dir)) && !lastGoodWorkspaces.has(dir)
+      );
+      if (untrackedDirs.length > 0) {
+        void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', true);
+        void importAllMavenFolders(context, output, treeProvider, { targetDirs: untrackedDirs });
+        return;
+      }
+    } else if (kind === 'deleted') {
+      const discovered = resolveConfiguredProjectDirs().map((dir) => path.resolve(dir));
+      if (discovered.length === 0) {
+        const prevWorkspaces = treeProvider.getWorkspaces();
+        treeProvider.setWorkspaces([]);
+        lastGoodWorkspaces.clear();
+        void getWorkspaceBus().then((bus) => {
+          for (const prev of prevWorkspaces) {
+            bus?.clearWorkspace(prev.projectRoot, 'maven');
+          }
+        });
+        void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', false);
+        return;
+      }
+      const survivingCmp = new Set(discovered.map((dir) => normalizeForCompare(dir)));
+      const prevWorkspaces = treeProvider.getWorkspaces();
+      const removedWorkspaces = prevWorkspaces.filter(
+        (ws) => !survivingCmp.has(normalizeForCompare(ws.projectRoot))
+      );
+      if (removedWorkspaces.length > 0) {
+        treeProvider.setWorkspaces(
+          prevWorkspaces.filter((ws) => survivingCmp.has(normalizeForCompare(ws.projectRoot)))
+        );
+        void getWorkspaceBus().then((bus) => {
+          for (const removed of removedWorkspaces) {
+            lastGoodWorkspaces.delete(path.resolve(removed.projectRoot));
+            bus?.clearWorkspace(removed.projectRoot, 'maven');
+          }
+        });
+      }
+    }
+
+    const mode = getSyncTriggerMode();
+    if (mode === 'never') {
+      return;
+    }
+    const owningRoots = resolveOwningMavenProjectDirs(normPath, treeProvider);
+    if (owningRoots.length === 0) {
+      output.appendLine(
+        `[KB Maven] Ignoring external pom.xml event outside configured Maven projects: ${normPath}`
+      );
+      return;
+    }
+    const label = `pom.xml ${kind}`;
+    if (mode === 'all') {
+      scheduleMavenSyncOrPrompt(context, output, treeProvider, owningRoots, label, 'sync');
+    } else {
+      scheduleMavenSyncOrPrompt(context, output, treeProvider, owningRoots, label, 'prompt');
+    }
+  };
   const watcher = vscode.workspace.createFileSystemWatcher('**/pom.xml');
-  watcher.onDidChange((uri) => {
-    output.appendLine(`\n[KB Maven] pom.xml changed: ${uri.fsPath}`);
-    void importAllMavenFolders(context, output, treeProvider);
-  });
-  watcher.onDidCreate((uri) => {
-    output.appendLine(`\n[KB Maven] pom.xml created: ${uri.fsPath}`);
-    void importAllMavenFolders(context, output, treeProvider);
-  });
-  watcher.onDidDelete((uri) => {
-    output.appendLine(`\n[KB Maven] pom.xml deleted: ${uri.fsPath}`);
-    void importAllMavenFolders(context, output, treeProvider);
-  });
+  watcher.onDidChange((uri) => handleExternalPomEvent(uri, 'changed'));
+  watcher.onDidCreate((uri) => handleExternalPomEvent(uri, 'created'));
+  watcher.onDidDelete((uri) => handleExternalPomEvent(uri, 'deleted'));
   context.subscriptions.push(watcher);
   registerPomIntellisense(context);
 
@@ -1669,10 +2174,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 }
 
 export function deactivate(): void {
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = undefined;
+  }
+  pendingMavenSyncRoots.clear();
+  pendingMavenSyncLabels.clear();
+  pendingMavenSyncAction = 'prompt';
+  pendingMavenImportOptions = undefined;
+  mavenImportInFlight = undefined;
+  pendingSaveReasons.clear();
+  recentEditorSaves.clear();
+  lastGoodWorkspaces.clear();
   activeBuildProcess?.kill('SIGTERM');
   activeBuildProcess = undefined;
+  mavenDiagnostics?.dispose();
+  mavenDiagnostics = undefined;
+  for (const dir of effectivePomTempDirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  effectivePomTempDirs.clear();
   rpcConnection?.dispose();
   rpcConnection = undefined;
+  activeSocketPort = undefined;
   serverProcess?.kill();
   serverProcess = undefined;
 }

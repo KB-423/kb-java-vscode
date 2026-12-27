@@ -69,13 +69,46 @@ final class GroovyScriptAnalyzer {
         result.getDiagnostics().addAll(primary.diagnostics);
 
         ModuleNode ast = primary.moduleNode;
-        if (ast == null && params.getLine() != null) {
-            // Best-effort single-pass recovery for mid-typing completion inside blocks:
-            // blank out the incomplete cursor line and re-parse with the same Groovy parser.
-            String recovered = blankLine(content, params.getLine());
-            if (recovered != null) {
-                ParseOutcome retry = parseToAst(scriptName, recovered);
-                ast = retry.moduleNode;
+        if (ast == null) {
+            // Best-effort recovery for mid-typing completion and syntax errors on other lines:
+            // 1) try blanking the cursor line alone,
+            // 2) try blanking lines with unbalanced '(' / ')' or '[' / ']' (Groovy 4 often blames the enclosing '{'),
+            // 3) try blanking reported error lines directly (capped at 8).
+            if (params.getLine() != null) {
+                String recovered = blankLine(content, params.getLine());
+                if (recovered != null) {
+                    ast = parseToAst(scriptName, recovered).moduleNode;
+                }
+            }
+            if (ast == null) {
+                Set<Integer> unbalanced = findUnbalancedBracketLines(content, 8);
+                if (!unbalanced.isEmpty()) {
+                    if (params.getLine() != null && unbalanced.size() < 8) {
+                        unbalanced.add(params.getLine());
+                    }
+                    String recovered = blankLines(content, unbalanced);
+                    if (recovered != null) {
+                        ast = parseToAst(scriptName, recovered).moduleNode;
+                    }
+                }
+            }
+            if (ast == null && !primary.diagnostics.isEmpty()) {
+                Set<Integer> linesToBlank = new LinkedHashSet<>();
+                if (params.getLine() != null) {
+                    linesToBlank.add(params.getLine());
+                }
+                for (ScriptDiagnostic diag : primary.diagnostics) {
+                    if (linesToBlank.size() >= 8) {
+                        break;
+                    }
+                    if (diag != null && diag.getStartLine() >= 0) {
+                        linesToBlank.add(diag.getStartLine());
+                    }
+                }
+                String recovered = blankLines(content, linesToBlank);
+                if (recovered != null) {
+                    ast = parseToAst(scriptName, recovered).moduleNode;
+                }
             }
         }
         if (ast == null) {
@@ -144,24 +177,86 @@ final class GroovyScriptAnalyzer {
                     text = cause.getMessage();
                 }
                 out.add(new ScriptDiagnostic(sl, sc, el, ec, "error", text));
+            } else if (msg instanceof org.codehaus.groovy.control.messages.SimpleMessage sm) {
+                String text = sm.getMessage();
+                if (text != null && !text.isBlank()) {
+                    out.add(new ScriptDiagnostic(0, 0, 0, 1, "error", text));
+                }
+            } else if (msg instanceof org.codehaus.groovy.control.messages.ExceptionMessage em) {
+                Throwable cause = em.getCause();
+                String text = cause != null && cause.getMessage() != null ? cause.getMessage() : String.valueOf(cause);
+                out.add(new ScriptDiagnostic(0, 0, 0, 1, "error", text));
             }
         }
     }
 
-    private static String blankLine(String content, int zeroBasedLine) {
+    private static Set<Integer> findUnbalancedBracketLines(String content, int limit) {
+        Set<Integer> result = new LinkedHashSet<>();
         String[] lines = content.split("\n", -1);
-        if (zeroBasedLine < 0 || zeroBasedLine >= lines.length) {
+        for (int lineIdx = 0; lineIdx < lines.length && result.size() < limit; lineIdx++) {
+            String line = lines[lineIdx];
+            int parens = 0;
+            int brackets = 0;
+            boolean inSingle = false;
+            boolean inDouble = false;
+            for (int i = 0; i < line.length(); i++) {
+                char c = line.charAt(i);
+                char next = i + 1 < line.length() ? line.charAt(i + 1) : '\0';
+                if (!inSingle && !inDouble && c == '/' && next == '/') {
+                    break;
+                }
+                if (c == '\\' && (inSingle || inDouble)) {
+                    i++;
+                    continue;
+                }
+                if (!inDouble && c == '\'') {
+                    inSingle = !inSingle;
+                    continue;
+                }
+                if (!inSingle && c == '"') {
+                    inDouble = !inDouble;
+                    continue;
+                }
+                if (inSingle || inDouble) {
+                    continue;
+                }
+                if (c == '(') parens++;
+                else if (c == ')') parens--;
+                else if (c == '[') brackets++;
+                else if (c == ']') brackets--;
+            }
+            if (parens != 0 || brackets != 0) {
+                result.add(lineIdx);
+            }
+        }
+        return result;
+    }
+
+    private static String blankLine(String content, int zeroBasedLine) {
+        return blankLines(content, Set.of(zeroBasedLine));
+    }
+
+    private static String blankLines(String content, Set<Integer> zeroBasedLines) {
+        if (zeroBasedLines == null || zeroBasedLines.isEmpty()) {
             return null;
         }
-        String orig = lines[zeroBasedLine];
-        // Preserve opening/closing braces on the line if any, otherwise replace with spaces
-        StringBuilder replacement = new StringBuilder(orig.length());
-        for (int i = 0; i < orig.length(); i++) {
-            char c = orig.charAt(i);
-            replacement.append((c == '{' || c == '}') ? c : ' ');
+        String[] lines = content.split("\n", -1);
+        boolean modified = false;
+        for (Integer zeroBasedLine : zeroBasedLines) {
+            if (zeroBasedLine == null || zeroBasedLine < 0 || zeroBasedLine >= lines.length) {
+                continue;
+            }
+            String orig = lines[zeroBasedLine];
+            // Preserve opening/closing braces on the line if any, otherwise replace with spaces
+            StringBuilder replacement = new StringBuilder(orig.length());
+            for (int i = 0; i < orig.length(); i++) {
+                char c = orig.charAt(i);
+                replacement.append((c == '{' || c == '}') ? c : ' ');
+            }
+            lines[zeroBasedLine] = replacement.toString();
+            modified = true;
         }
-        lines[zeroBasedLine] = replacement.toString();
-        return String.join("\n", lines);
+        return modified ? String.join("\n", lines) : null;
     }
 
     private static void extractSymbols(ModuleNode ast, List<ScriptSymbol> out) {
@@ -415,6 +510,13 @@ final class GroovyScriptAnalyzer {
         if (ast.getStatementBlock() != null) {
             ast.getStatementBlock().visit(visitor);
         }
+        if (ast.getMethods() != null) {
+            for (var method : ast.getMethods()) {
+                if (method != null && method.getCode() != null) {
+                    method.getCode().visit(visitor);
+                }
+            }
+        }
         return bestPath;
     }
 
@@ -506,20 +608,33 @@ final class GroovyScriptAnalyzer {
     }
 
     private static String findEntryInJars(Set<java.nio.file.Path> jars, String internalPath) {
+        if (RESOLVED_API_CACHE.size() > 4096) {
+            RESOLVED_API_CACHE.clear();
+        }
         for (java.nio.file.Path jarPath : jars) {
             String cacheKey = jarPath + "!" + internalPath;
             String cached = RESOLVED_API_CACHE.get(cacheKey);
             if (cached != null) {
-                return cached.isEmpty() ? null : cached;
+                if (!cached.isEmpty()) {
+                    return cached;
+                }
+                continue;
             }
+            boolean found = false;
+            boolean readFailed = false;
             try (java.util.jar.JarFile jar = new java.util.jar.JarFile(jarPath.toFile())) {
                 if (jar.getJarEntry(internalPath) != null) {
-                    String norm = jarPath.toString().replace('\\', '/');
-                    String uri = (norm.startsWith("/") ? "kb-jar://" : "kb-jar:///") + norm + "!/" + internalPath;
+                    String rawPath = jarPath.toUri().getRawPath();
+                    String uri = (rawPath.startsWith("/") ? "kb-jar://" : "kb-jar:///") + rawPath + "!/" + internalPath;
                     RESOLVED_API_CACHE.put(cacheKey, uri);
+                    found = true;
                     return uri;
                 }
             } catch (Exception ignored) {
+                readFailed = true;
+            }
+            if (!found && !readFailed) {
+                RESOLVED_API_CACHE.put(cacheKey, "");
             }
         }
         return null;

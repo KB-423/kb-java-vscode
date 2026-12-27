@@ -1,6 +1,7 @@
 package dev.kblang.maven;
 
 import org.eclipse.aether.repository.RemoteRepository;
+import org.eclipse.aether.util.repository.AuthenticationBuilder;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -21,10 +22,35 @@ import java.util.Properties;
  */
 final class MavenSettingsParser {
 
+    static final class ServerConfig {
+        final String id;
+        final String username;
+        final String password;
+
+        ServerConfig(String id, String username, String password) {
+            this.id = id;
+            this.username = username;
+            this.password = password;
+        }
+    }
+
+    static final class RepoConfig {
+        final String id;
+        final String url;
+        final String layout;
+
+        RepoConfig(String id, String url, String layout) {
+            this.id = id;
+            this.url = url;
+            this.layout = layout;
+        }
+    }
+
     static final class ProfileConfig {
         final String id;
         final boolean activeByDefault;
         final Map<String, String> properties = new LinkedHashMap<>();
+        final List<RepoConfig> repositories = new ArrayList<>();
 
         ProfileConfig(String id, boolean activeByDefault) {
             this.id = id;
@@ -47,13 +73,21 @@ final class MavenSettingsParser {
             if (mirrorOf == null || mirrorOf.isBlank()) {
                 return false;
             }
+            boolean matched = false;
             for (String token : mirrorOf.split(",")) {
                 String t = token.trim();
-                if ("*".equals(t) || "external:*".equals(t) || t.equals(repoId)) {
-                    return true;
+                if (t.isEmpty()) {
+                    continue;
+                }
+                if (t.startsWith("!")) {
+                    if (t.substring(1).equals(repoId)) {
+                        return false;
+                    }
+                } else if ("*".equals(t) || "external:*".equals(t) || "external:http:*".equals(t) || t.equals(repoId)) {
+                    matched = true;
                 }
             }
-            return false;
+            return matched;
         }
     }
 
@@ -61,8 +95,30 @@ final class MavenSettingsParser {
         String localRepository;
         boolean offline;
         final List<MirrorConfig> mirrors = new ArrayList<>();
+        final Map<String, ServerConfig> servers = new LinkedHashMap<>();
         final List<String> activeProfiles = new ArrayList<>();
         final List<ProfileConfig> profiles = new ArrayList<>();
+
+        List<RemoteRepository> activeRepositories(List<String> requestedActiveProfiles) {
+            List<RemoteRepository> repos = new ArrayList<>();
+            List<String> effectiveActive = (requestedActiveProfiles != null && !requestedActiveProfiles.isEmpty())
+                    ? requestedActiveProfiles
+                    : activeProfiles;
+            for (ProfileConfig profile : profiles) {
+                boolean enabled = profile.activeByDefault
+                        || (profile.id != null && effectiveActive.contains(profile.id));
+                if (enabled) {
+                    for (RepoConfig r : profile.repositories) {
+                        repos.add(new RemoteRepository.Builder(
+                                r.id,
+                                r.layout != null && !r.layout.isBlank() ? r.layout : "default",
+                                r.url
+                        ).build());
+                    }
+                }
+            }
+            return repos;
+        }
 
         Properties activeProperties(List<String> requestedActiveProfiles) {
             Properties props = new Properties();
@@ -127,6 +183,26 @@ final class MavenSettingsParser {
                 }
             }
 
+            Element serversEl = firstChildElement(root, "servers");
+            if (serversEl != null) {
+                NodeList children = serversEl.getChildNodes();
+                for (int i = 0; i < children.getLength(); i++) {
+                    if (children.item(i) instanceof Element serverEl && "server".equals(serverEl.getTagName())) {
+                        String id = childText(serverEl, "id");
+                        String username = childText(serverEl, "username");
+                        String password = childText(serverEl, "password");
+                        if (id != null && !id.isBlank()) {
+                            String trimmedId = id.trim();
+                            result.servers.put(trimmedId, new ServerConfig(
+                                    trimmedId,
+                                    username != null ? username.trim() : null,
+                                    password != null ? password.trim() : null
+                            ));
+                        }
+                    }
+                }
+            }
+
             Element activeProfilesEl = firstChildElement(root, "activeProfiles");
             if (activeProfilesEl != null) {
                 NodeList children = activeProfilesEl.getChildNodes();
@@ -166,6 +242,24 @@ final class MavenSettingsParser {
                                 }
                             }
                         }
+                        Element reposEl = firstChildElement(profileEl, "repositories");
+                        if (reposEl != null) {
+                            NodeList repoNodes = reposEl.getChildNodes();
+                            for (int j = 0; j < repoNodes.getLength(); j++) {
+                                if (repoNodes.item(j) instanceof Element repoEl && "repository".equals(repoEl.getTagName())) {
+                                    String repoId = childText(repoEl, "id");
+                                    String repoUrl = childText(repoEl, "url");
+                                    String layout = childText(repoEl, "layout");
+                                    if (repoUrl != null && !repoUrl.isBlank()) {
+                                        profile.repositories.add(new RepoConfig(
+                                                repoId != null && !repoId.isBlank() ? repoId.trim() : "settings-repo",
+                                                repoUrl.trim(),
+                                                layout != null && !layout.isBlank() ? layout.trim() : "default"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         result.profiles.add(profile);
                     }
                 }
@@ -178,7 +272,7 @@ final class MavenSettingsParser {
     }
 
     static List<RemoteRepository> applyMirrors(List<RemoteRepository> repos, ParsedSettings settings) {
-        if (settings == null || settings.mirrors.isEmpty()) {
+        if (settings == null || (settings.mirrors.isEmpty() && settings.servers.isEmpty())) {
             return repos;
         }
         List<RemoteRepository> result = new ArrayList<>(repos.size());
@@ -191,6 +285,19 @@ final class MavenSettingsParser {
                             .build();
                     break;
                 }
+            }
+            ServerConfig server = settings.servers.get(effective.getId());
+            if (server != null && (server.username != null || server.password != null)) {
+                AuthenticationBuilder auth = new AuthenticationBuilder();
+                if (server.username != null) {
+                    auth.addUsername(server.username);
+                }
+                if (server.password != null) {
+                    auth.addPassword(server.password);
+                }
+                effective = new RemoteRepository.Builder(effective)
+                        .setAuthentication(auth.build())
+                        .build();
             }
             result.add(effective);
         }

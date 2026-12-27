@@ -53,6 +53,7 @@ public class JarSourceResolver {
 
     private final WorkspaceIndex workspaceIndex;
     private volatile SharedDecompiler sharedDecompiler = VineflowerSharedDecompiler.defaultInstance();
+    private static final int MAX_CACHE_ENTRIES = 2048;
     private final Set<String> sourceMissCache = ConcurrentHashMap.newKeySet();
     private final Map<String, Map<String, Range>> symbolRangeCache = new ConcurrentHashMap<>();
     private final Map<String, ParsedSymbolIndex> parsedIndexCache = new ConcurrentHashMap<>();
@@ -246,9 +247,15 @@ public class JarSourceResolver {
                 sharedDecompiler.putCachedEntry(uri, found.get());
                 return found;
             }
+            if (sourceMissCache.size() > MAX_CACHE_ENTRIES) {
+                sourceMissCache.clear();
+            }
             sourceMissCache.add(uri);
             return Optional.empty();
         } catch (Exception e) {
+            if (sourceMissCache.size() > MAX_CACHE_ENTRIES) {
+                sourceMissCache.clear();
+            }
             sourceMissCache.add(uri);
             return Optional.empty();
         }
@@ -281,6 +288,9 @@ public class JarSourceResolver {
         String content = resolveFastContent(uri);
         if (content == null) {
             return new Range(new Position(0, 0), new Position(0, 0));
+        }
+        if (parsedIndexCache.size() > MAX_CACHE_ENTRIES) {
+            parsedIndexCache.clear();
         }
         ParsedSymbolIndex parsed = parsedIndexCache.computeIfAbsent(uri, k -> buildParsedSymbolIndex(content));
         Range matched = parsed.locate(element);
@@ -531,6 +541,9 @@ public class JarSourceResolver {
     private Range lookupCachedSymbolRange(String normalizedUri, String sourceContent, String symbolName) {
         if (symbolName == null || symbolName.isBlank()) {
             return new Range(new Position(0, 0), new Position(0, 0));
+        }
+        if (symbolRangeCache.size() > MAX_CACHE_ENTRIES) {
+            symbolRangeCache.clear();
         }
         Map<String, Range> index = symbolRangeCache.computeIfAbsent(normalizedUri, k -> indexSymbolRanges(sourceContent));
         return index.getOrDefault(symbolName, new Range(new Position(0, 0), new Position(0, 0)));

@@ -42,23 +42,20 @@ public final class InMemoryDocumentStore implements SharedDocumentStore {
             return;
         }
         URI uri = normalize(rawUri);
-        openDocuments.compute(uri, (key, existing) -> {
-            String text = existing != null ? existing : readDisk(uri);
-            if (text == null) {
-                text = "";
-            }
+        openDocuments.computeIfPresent(uri, (key, existing) -> {
+            String text = existing;
             for (TextDocumentContentChangeEvent change : changes) {
                 Range range = change.getRange();
                 if (range == null) {
-                    text = change.getText();
+                    text = change.getText() != null ? change.getText() : "";
                 } else {
                     int start = positionToOffset(text, range.getStart());
                     int end = positionToOffset(text, range.getEnd());
                     if (start >= 0 && end >= start && end <= text.length()) {
-                        text = text.substring(0, start) + change.getText() + text.substring(end);
-                    } else {
-                        text = change.getText();
+                        String replacement = change.getText() != null ? change.getText() : "";
+                        text = text.substring(0, start) + replacement + text.substring(end);
                     }
+                    // Ignore out-of-bounds incremental edits rather than clobbering the whole document.
                 }
             }
             return text;

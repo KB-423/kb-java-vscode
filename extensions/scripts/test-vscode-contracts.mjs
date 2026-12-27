@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -102,17 +103,26 @@ async function runExtensionContracts() {
   const hoverProviders = [];
   const definitionProviders = [];
   const treeProviders = new Map();
+  const willSaveListeners = [];
+  const didSaveListeners = [];
+  const watchers = [];
   let javaApiRef = null;
   const emptyDir = path.join(tempDir, 'empty-workspace');
   fs.mkdirSync(emptyDir, { recursive: true });
   let mockWorkspaceFolders = [{ uri: { fsPath: emptyDir } }];
   let mockConfigOverrides = {};
 
+  const syncStatusEvents = [];
+
   class MockLanguageClient {
     async start() {}
     async stop() {}
     async sendRequest() { return true; }
-    async sendNotification() {}
+    async sendNotification(method, params) {
+      if (method === 'kb/syncStatus') {
+        syncStatusEvents.push(params);
+      }
+    }
   }
 
   try {
@@ -225,12 +235,24 @@ async function runExtensionContracts() {
           workspace: {
             get workspaceFolders() { return mockWorkspaceFolders; },
             textDocuments: [],
-            createFileSystemWatcher: () => ({
-              onDidChange: () => ({ dispose() {} }),
-              onDidCreate: () => ({ dispose() {} }),
-              onDidDelete: () => ({ dispose() {} }),
-              dispose() {},
-            }),
+            createFileSystemWatcher: (glob) => {
+              const changeListeners = [];
+              const createListeners = [];
+              const deleteListeners = [];
+              const watcher = {
+                glob,
+                fireChange: (uri) => { for (const l of changeListeners) l(uri); },
+                fireCreate: (uri) => { for (const l of createListeners) l(uri); },
+                fireDelete: (uri) => { for (const l of deleteListeners) l(uri); },
+              };
+              watchers.push(watcher);
+              return {
+                onDidChange: (l) => { changeListeners.push(l); return { dispose() {} }; },
+                onDidCreate: (l) => { createListeners.push(l); return { dispose() {} }; },
+                onDidDelete: (l) => { deleteListeners.push(l); return { dispose() {} }; },
+                dispose() {},
+              };
+            },
             getConfiguration: (section) => ({
               get: (key, fallback) => {
                 const fullKey = section ? `${section}.${key}` : key;
@@ -244,8 +266,8 @@ async function runExtensionContracts() {
             registerTextDocumentContentProvider: () => ({ dispose() {} }),
             onDidOpenTextDocument: () => ({ dispose() {} }),
             onDidChangeTextDocument: () => ({ dispose() {} }),
-            onWillSaveTextDocument: () => ({ dispose() {} }),
-            onDidSaveTextDocument: () => ({ dispose() {} }),
+            onWillSaveTextDocument: (l) => { willSaveListeners.push(l); return { dispose() {} }; },
+            onDidSaveTextDocument: (l) => { didSaveListeners.push(l); return { dispose() {} }; },
             onDidCloseTextDocument: () => ({ dispose() {} }),
             onDidChangeConfiguration: () => ({ dispose() {} }),
             onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
@@ -439,6 +461,263 @@ async function runExtensionContracts() {
     assert.ok(Array.isArray(groovyItems) && groovyItems.some((i) => String(i.label).includes('implementation')),
       'Groovy DSL dependencies{} completion must suggest implementation');
     console.log('[PASS] Extension Contract 3: build.gradle Groovy DSL completion contract verified');
+
+    // =========================================================================
+    // Helper: In-process JSON-RPC mock server for Gradle & Maven scoped sync
+    // =========================================================================
+    const startMockImportServer = async (buildTool) => {
+      const importedRoots = [];
+      let nextResultOverride = null;
+      const sockets = new Set();
+      const server = net.createServer((socket) => {
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+        let buf = Buffer.alloc(0);
+        socket.on('data', (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          while (true) {
+            const sep = buf.indexOf('\r\n\r\n');
+            if (sep === -1) return;
+            const header = buf.slice(0, sep).toString('ascii');
+            const m = /content-length:\s*(\d+)/i.exec(header);
+            if (!m) return;
+            const len = Number(m[1]);
+            if (buf.length < sep + 4 + len) return;
+            const body = buf.slice(sep + 4, sep + 4 + len).toString('utf8');
+            buf = buf.slice(sep + 4 + len);
+            const req = JSON.parse(body);
+            if (req.method === 'kb/importProject') {
+              const rootDir = path.resolve(req.params.rootDir);
+              importedRoots.push(rootDir);
+              const baseResult = {
+                workspaceId: rootDir,
+                projectRoot: rootDir,
+                buildTool,
+                modules: [{
+                  name: path.basename(rootDir),
+                  rootDir,
+                  sourceRoots: [],
+                  testSourceRoots: [],
+                  resourceRoots: [],
+                  classpath: [],
+                  languages: ['java'],
+                  tasks: [],
+                  dependencies: [],
+                }],
+                fromCache: false,
+                stale: false,
+              };
+              const result = nextResultOverride ? nextResultOverride(baseResult) : baseResult;
+              nextResultOverride = null;
+              const respBody = Buffer.from(JSON.stringify({
+                jsonrpc: '2.0',
+                id: req.id,
+                result,
+              }), 'utf8');
+              socket.write(`Content-Length: ${respBody.length}\r\n\r\n`);
+              socket.write(respBody);
+            }
+          }
+        });
+      });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = server.address().port;
+      return {
+        port,
+        importedRoots,
+        setNextResultOverride: (fn) => { nextResultOverride = fn; },
+        close: async () => {
+          for (const s of sockets) s.destroy();
+          await new Promise((resolve) => server.close(resolve));
+        },
+      };
+    };
+
+    const fireEditorSave = (filePath, reason) => {
+      const doc = { uri: { fsPath: filePath, path: filePath, scheme: 'file', toString: () => `file://${filePath}` } };
+      for (const l of willSaveListeners) l({ document: doc, reason });
+      for (const l of didSaveListeners) l(doc);
+    };
+
+    const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    // =========================================================================
+    // Extension Contract 4: Gradle Single-Project Scoped Save
+    // =========================================================================
+    const gradleServer = await startMockImportServer('gradle');
+    try {
+      const gProjA = path.join(tempDir, 'gradle-proj-a');
+      const gSubA = path.join(gProjA, 'sub-a');
+      const gProjB = path.join(tempDir, 'gradle-proj-b');
+      const gOther = path.join(tempDir, 'other-gradle');
+      fs.mkdirSync(gSubA, { recursive: true });
+      fs.mkdirSync(gProjB, { recursive: true });
+      fs.mkdirSync(gOther, { recursive: true });
+      fs.writeFileSync(path.join(gProjA, 'settings.gradle.kts'), 'include("sub-a")');
+      const gSubABuild = path.join(gSubA, 'build.gradle.kts');
+      fs.writeFileSync(gSubABuild, 'plugins { java }');
+      const gProjBBuild = path.join(gProjB, 'build.gradle.kts');
+      fs.writeFileSync(gProjBBuild, 'plugins { java }');
+      const gOtherBuild = path.join(gOther, 'build.gradle.kts');
+      fs.writeFileSync(gOtherBuild, 'plugins { java }');
+
+      mockWorkspaceFolders = [{ uri: { fsPath: tempDir } }];
+      mockConfigOverrides = {
+        'kb.gradle.projectPaths': [gProjA, gProjB],
+        'kb.gradle.socketPort': gradleServer.port,
+        'kb.gradle.syncOnBuildFileChange': 'manual',
+        'kb.gradle.syncDebounceMs': 200,
+      };
+      syncStatusEvents.length = 0;
+      await commandHandlers.get('kb.gradle.refreshWorkspace')();
+      assert.deepEqual(gradleServer.importedRoots, [gProjA, gProjB], 'Initial Gradle refresh must import both projects');
+      assert.equal(treeProviders.get('kbGradleProjects').getChildren().length, 2);
+      assert.deepEqual(syncStatusEvents, [{ syncing: true }, { syncing: false }], 'Initial Gradle load must send kb/syncStatus true->false');
+
+      // Manual save (Ctrl+S) in sub-a + duplicate FS watcher event -> ONLY gradle-proj-a re-imports, ZERO kb/syncStatus flash
+      gradleServer.importedRoots.length = 0;
+      syncStatusEvents.length = 0;
+      fireEditorSave(gSubABuild, 1 /* Manual */);
+      const gradleWatcher = watchers.find((w) => String(w.glob).includes('build.gradle'));
+      gradleWatcher?.fireChange({ fsPath: gSubABuild, path: gSubABuild, scheme: 'file' });
+      await waitMs(400);
+      assert.deepEqual(gradleServer.importedRoots, [gProjA], 'Saving gradle-proj-a/sub-a must ONLY refresh gradle-proj-a');
+      assert.equal(syncStatusEvents.length, 0, 'Incremental Gradle re-sync must NOT send kb/syncStatus to flash LSP diagnostics');
+      assert.deepEqual(
+        treeProviders.get('kbGradleProjects').getChildren().map((n) => n.context.projectRoot),
+        [gProjA, gProjB],
+        'Scoped Gradle refresh must preserve sibling project order in tree'
+      );
+
+      // Failed re-sync with last-known-good modules -> ZERO syncWarning child row, root node shows concise error
+      gradleServer.importedRoots.length = 0;
+      gradleServer.setNextResultOverride((base) => ({
+        ...base,
+        fromCache: true,
+        stale: true,
+        syncError: 'Syntax error at line 3',
+      }));
+      fireEditorSave(gSubABuild, 1 /* Manual */);
+      await waitMs(400);
+      assert.deepEqual(gradleServer.importedRoots, [gProjA]);
+      const gTree = treeProviders.get('kbGradleProjects');
+      const gProjANode = gTree.getChildren().find((n) => n.context.projectRoot === gProjA);
+      assert.ok(gProjANode, 'gradle-proj-a root node must remain in tree');
+      assert.equal(
+        gTree.getChildren(gProjANode).some((c) => c.kind === 'syncWarning'),
+        false,
+        'Stale Gradle workspace with last-known-good modules must NOT insert syncWarning child row'
+      );
+      const gProjAItem = gTree.getTreeItem(gProjANode);
+      assert.ok(
+        String(gProjAItem.description).includes('sync failed') && String(gProjAItem.description).includes('Syntax error at line 3'),
+        `Expected concise error summary on root description, got: ${gProjAItem.description}`
+      );
+
+      // Auto-save (AfterDelay) in manual mode -> ZERO imports
+      gradleServer.importedRoots.length = 0;
+      fireEditorSave(gSubABuild, 2 /* AfterDelay */);
+      await waitMs(350);
+      assert.equal(gradleServer.importedRoots.length, 0, 'Gradle auto-save must be ignored in manual mode');
+
+      // Manual save in unrelated Gradle dir -> ZERO imports
+      gradleServer.importedRoots.length = 0;
+      fireEditorSave(gOtherBuild, 1 /* Manual */);
+      await waitMs(350);
+      assert.equal(gradleServer.importedRoots.length, 0, 'Saving unrelated Gradle project must NOT refresh configured projects');
+      console.log('[PASS] Extension Contract 4: Gradle single-project scoped save verified');
+    } finally {
+      await gradleServer.close();
+    }
+
+    // =========================================================================
+    // Extension Contract 5: Maven Single-Project Scoped Save
+    // =========================================================================
+    const mavenServer = await startMockImportServer('maven');
+    try {
+      const mProjA = path.join(tempDir, 'maven-proj-a');
+      const mModA = path.join(mProjA, 'mod-a');
+      const mProjB = path.join(tempDir, 'maven-proj-b');
+      const mOther = path.join(tempDir, 'other-maven');
+      fs.mkdirSync(mModA, { recursive: true });
+      fs.mkdirSync(mProjB, { recursive: true });
+      fs.mkdirSync(mOther, { recursive: true });
+      fs.writeFileSync(path.join(mProjA, 'pom.xml'), '<project/>');
+      const mModAPom = path.join(mModA, 'pom.xml');
+      fs.writeFileSync(mModAPom, '<project/>');
+      const mProjBPom = path.join(mProjB, 'pom.xml');
+      fs.writeFileSync(mProjBPom, '<project/>');
+      const mOtherPom = path.join(mOther, 'pom.xml');
+      fs.writeFileSync(mOtherPom, '<project/>');
+
+      mockWorkspaceFolders = [{ uri: { fsPath: tempDir } }];
+      mockConfigOverrides = {
+        'kb.maven.projectPaths': [mProjA, mProjB],
+        'kb.maven.socketPort': mavenServer.port,
+        'kb.maven.syncOnBuildFileChange': 'manual',
+        'kb.maven.syncDebounceMs': 200,
+      };
+      syncStatusEvents.length = 0;
+      await commandHandlers.get('kb.maven.refreshWorkspace')();
+      assert.deepEqual(mavenServer.importedRoots, [mProjA, mProjB], 'Initial Maven refresh must import both projects');
+      assert.equal(treeProviders.get('kbMavenProjects').getChildren().length, 2);
+      assert.deepEqual(syncStatusEvents, [{ syncing: true }, { syncing: false }], 'Initial Maven load must send kb/syncStatus true->false');
+
+      // Manual save (Ctrl+S) in mod-a + duplicate FS watcher event -> ONLY maven-proj-a re-imports, ZERO kb/syncStatus flash
+      mavenServer.importedRoots.length = 0;
+      syncStatusEvents.length = 0;
+      fireEditorSave(mModAPom, 1 /* Manual */);
+      const mavenWatcher = watchers.find((w) => String(w.glob) === '**/pom.xml');
+      mavenWatcher?.fireChange({ fsPath: mModAPom, path: mModAPom, scheme: 'file' });
+      await waitMs(400);
+      assert.deepEqual(mavenServer.importedRoots, [mProjA], 'Saving maven-proj-a/mod-a must ONLY refresh maven-proj-a');
+      assert.equal(syncStatusEvents.length, 0, 'Incremental Maven re-sync must NOT send kb/syncStatus to flash LSP diagnostics');
+      assert.deepEqual(
+        treeProviders.get('kbMavenProjects').getChildren().map((n) => n.context.projectRoot),
+        [mProjA, mProjB],
+        'Scoped Maven refresh must preserve sibling project order in tree'
+      );
+
+      // Failed re-sync with last-known-good modules -> ZERO syncWarning child row, root node shows concise error
+      mavenServer.importedRoots.length = 0;
+      mavenServer.setNextResultOverride((base) => ({
+        ...base,
+        fromCache: true,
+        stale: true,
+        syncError: 'Syntax error at line 3',
+      }));
+      fireEditorSave(mModAPom, 1 /* Manual */);
+      await waitMs(400);
+      assert.deepEqual(mavenServer.importedRoots, [mProjA]);
+      const mTree = treeProviders.get('kbMavenProjects');
+      const mProjANode = mTree.getChildren().find((n) => n.context.projectRoot === mProjA);
+      assert.ok(mProjANode, 'maven-proj-a root node must remain in tree');
+      assert.equal(
+        mTree.getChildren(mProjANode).some((c) => c.kind === 'syncWarning'),
+        false,
+        'Stale Maven workspace with last-known-good modules must NOT insert syncWarning child row'
+      );
+      const mProjAItem = mTree.getTreeItem(mProjANode);
+      assert.ok(
+        String(mProjAItem.description).includes('sync failed') && String(mProjAItem.description).includes('Syntax error at line 3'),
+        `Expected concise error summary on root description, got: ${mProjAItem.description}`
+      );
+
+      // Auto-save (AfterDelay) in manual mode -> ZERO imports
+      mavenServer.importedRoots.length = 0;
+      fireEditorSave(mModAPom, 2 /* AfterDelay */);
+      await waitMs(350);
+      assert.equal(mavenServer.importedRoots.length, 0, 'Maven auto-save must be ignored in manual mode');
+
+      // Manual save in unrelated Maven dir -> ZERO imports
+      mavenServer.importedRoots.length = 0;
+      fireEditorSave(mOtherPom, 1 /* Manual */);
+      await waitMs(350);
+      assert.equal(mavenServer.importedRoots.length, 0, 'Saving unrelated Maven project must NOT refresh configured projects');
+      console.log('[PASS] Extension Contract 5: Maven single-project scoped save verified');
+    } finally {
+      await mavenServer.close();
+    }
 
     for (const d of [...javaCtx.subscriptions, ...gradleCtx.subscriptions, ...mavenCtx.subscriptions]) d.dispose?.();
     await gradleMod.deactivate();

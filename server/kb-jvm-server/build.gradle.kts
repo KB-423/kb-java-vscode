@@ -233,13 +233,19 @@ val shrinkRuntime = tasks.register<JavaExec>("shrinkRuntime") {
 }
 
 tasks.register<Test>("testShrunkRuntime") {
-    description = "Runs all kb-jvm-server JUnit tests directly against the R8-shrunk runtime JARs."
+    description = "Runs kb-jvm-server and kb-kotlin-k2 JUnit tests directly against the R8-shrunk runtime JARs."
     group = "verification"
-    dependsOn(shrinkRuntime, tasks.named("testClasses"))
-    testClassesDirs = sourceSets.test.get().output.classesDirs
+    dependsOn(shrinkRuntime, tasks.named("testClasses"), project(":kb-kotlin-k2").tasks.named("testClasses"))
+    testClassesDirs = files(
+        sourceSets.test.get().output.classesDirs,
+        project(":kb-kotlin-k2").extensions.getByType<SourceSetContainer>().getByName("test").output.classesDirs
+    )
     classpath = files(
         sourceSets.test.get().output,
+        project(":kb-kotlin-k2").extensions.getByType<SourceSetContainer>().getByName("test").output,
         fileTree(shrunkLibDir) { include("*.jar") },
-        configurations.testRuntimeClasspath.get().minus(configurations.runtimeClasspath.get())
+        configurations.testRuntimeClasspath.get().minus(configurations.runtimeClasspath.get()),
+        project(":kb-kotlin-k2").configurations.getByName("testRuntimeClasspath")
+            .minus(project(":kb-kotlin-k2").configurations.getByName("runtimeClasspath"))
     )
 }

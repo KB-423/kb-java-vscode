@@ -58,15 +58,47 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         Set<String> scriptClasspath = new LinkedHashSet<>();
         List<String> configurationErrors = new ArrayList<>();
 
-        // GradleProject is a root-scoped hierarchical model: controller.findModel(subproject, GradleProject.class)
-        // always returns the root project (:). Fetch it once and index every child project by path.
+        Set<String> visitedBuildDirs = new LinkedHashSet<>();
+        collectBuild(
+                controller, build, "", visitedBuildDirs,
+                projects, jvmJsonByPath, androidByPath, scriptClasspath, configurationErrors
+        );
+
+        // The IDEA model also carries the Java language level for pure Android builds.
+        IdeaSnapshot idea = readIdea(controller);
+        return new Result(projects, jvmJsonByPath, androidByPath, idea, scriptClasspath, configurationErrors);
+    }
+
+    private void collectBuild(
+            BuildController controller,
+            GradleBuild build,
+            String buildPrefix,
+            Set<String> visitedBuildDirs,
+            Map<String, ProjectRaw> projects,
+            Map<String, String> jvmJsonByPath,
+            Map<String, AndroidRaw> androidByPath,
+            Set<String> scriptClasspath,
+            List<String> configurationErrors
+    ) {
+        if (build == null || build.getBuildIdentifier() == null
+                || build.getBuildIdentifier().getRootDir() == null) {
+            return;
+        }
+        String rootDirKey = absolute(build.getBuildIdentifier().getRootDir());
+        if (!visitedBuildDirs.add(rootDirKey)) {
+            return;
+        }
+
+        // GradleProject is a root-scoped hierarchical model per build.
         Map<String, GradleProject> gradleProjectsByPath = new LinkedHashMap<>();
         try {
-            GradleProject rootGradleProject = controller.findModel(GradleProject.class);
+            GradleProject rootGradleProject = buildPrefix.isEmpty()
+                    ? controller.findModel(GradleProject.class)
+                    : controller.findModel(build.getRootProject(), GradleProject.class);
             indexGradleProjects(rootGradleProject, gradleProjectsByPath);
         } catch (Exception error) {
-            System.err.println("[kb-gradle-server] Root GradleProject model lookup failed: " + error.getMessage());
-            error.printStackTrace(System.err);
+            System.err.println("[kb-gradle-server] Root GradleProject model lookup failed ("
+                    + (buildPrefix.isEmpty() ? ":" : buildPrefix) + "): " + error.getMessage());
             String summary = extractErrorSummary(error);
             if (summary != null && !summary.isBlank() && !configurationErrors.contains(summary)) {
                 configurationErrors.add(summary);
@@ -74,22 +106,27 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         }
 
         for (BasicGradleProject project : build.getProjects()) {
+            String key = buildPrefix.isEmpty()
+                    ? project.getPath()
+                    : (":".equals(project.getPath()) ? buildPrefix : buildPrefix + project.getPath());
             ProjectRaw projectRaw = new ProjectRaw();
-            projectRaw.path = project.getPath();
-            projectRaw.name = project.getName();
+            projectRaw.path = key;
+            projectRaw.name = buildPrefix.isEmpty()
+                    ? project.getName()
+                    : (buildPrefix.substring(1) + ":" + project.getName());
             projectRaw.projectDir = absolute(project.getProjectDirectory());
             GradleProject gradleProject = gradleProjectsByPath.get(project.getPath());
             if (gradleProject != null) {
                 for (GradleTask task : gradleProject.getTasks()) {
                     TaskRaw taskRaw = new TaskRaw();
                     taskRaw.name = task.getName();
-                    taskRaw.path = task.getPath();
+                    taskRaw.path = buildPrefix.isEmpty() ? task.getPath() : buildPrefix + task.getPath();
                     taskRaw.group = task.getGroup();
                     taskRaw.description = task.getDescription();
                     projectRaw.tasks.add(taskRaw);
                 }
             }
-            projects.put(project.getPath(), projectRaw);
+            projects.put(key, projectRaw);
 
             KbScriptClasspathModel classpathModel = find(
                     controller, project, KbScriptClasspathModel.class, null
@@ -97,23 +134,44 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             if (classpathModel != null && classpathModel.getScriptClasspath() != null) {
                 scriptClasspath.addAll(classpathModel.getScriptClasspath());
             }
-            AndroidRaw android = readAndroid(controller, project);
+            AndroidRaw android = readAndroid(controller, project, configurationErrors);
             if (android != null) {
-                androidByPath.put(project.getPath(), android);
-                continue;
+                android.projectPath = key;
+                androidByPath.put(key, android);
             }
-            KbProjectJsonModel jsonModel = find(controller, project, KbProjectJsonModel.class, configurationErrors);
+            KbProjectJsonModel jsonModel = find(
+                    controller, project, KbProjectJsonModel.class,
+                    android != null ? null : configurationErrors
+            );
             if (jsonModel != null && jsonModel.getJson() != null) {
-                jvmJsonByPath.put(project.getPath(), jsonModel.getJson());
+                jvmJsonByPath.put(key, jsonModel.getJson());
             }
         }
 
-        // The IDEA model also carries the Java language level for pure Android builds.
-        IdeaSnapshot idea = readIdea(controller);
-        return new Result(projects, jvmJsonByPath, androidByPath, idea, scriptClasspath, configurationErrors);
+        // Recursively collect composite included builds (`includeBuild(...)`)
+        Collection<? extends GradleBuild> includedBuilds = safeCall(build::getIncludedBuilds, List.of());
+        if (includedBuilds != null) {
+            for (GradleBuild included : includedBuilds) {
+                if (included == null || included.getRootProject() == null) {
+                    continue;
+                }
+                String includedName = included.getRootProject().getName();
+                String nextPrefix = (includedName != null && !includedName.isBlank())
+                        ? (buildPrefix + ":" + includedName)
+                        : buildPrefix;
+                collectBuild(
+                        controller, included, nextPrefix, visitedBuildDirs,
+                        projects, jvmJsonByPath, androidByPath, scriptClasspath, configurationErrors
+                );
+            }
+        }
     }
 
-    private AndroidRaw readAndroid(BuildController controller, BasicGradleProject project) {
+    private AndroidRaw readAndroid(
+            BuildController controller,
+            BasicGradleProject project,
+            List<String> configurationErrors
+    ) {
         BasicAndroidProject basic;
         try {
             basic = controller.findModel(project, BasicAndroidProject.class);
@@ -126,7 +184,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         if (basic == null) {
             return null;
         }
-        AndroidProject android = find(controller, project, AndroidProject.class);
+        AndroidProject android = find(controller, project, AndroidProject.class, configurationErrors);
         AndroidRaw raw = new AndroidRaw();
         raw.projectPath = project.getPath();
         raw.projectDir = absolute(project.getProjectDirectory());
@@ -145,18 +203,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         if (android != null) {
             android.getVariants().forEach(candidate -> raw.availableVariants.add(candidate.getName()));
         }
-        addSourceProvider(raw.mainSourceDirs, raw.mainResourceDirs,
-                basic.getMainSourceSet() != null ? basic.getMainSourceSet().getSourceProvider() : null);
-        if (basic.getMainSourceSet() != null) {
-            addSourceProvider(raw.testSourceDirs, raw.testResourceDirs,
-                    basic.getMainSourceSet().getUnitTestSourceProvider());
-            addSourceProvider(raw.testSourceDirs, raw.testResourceDirs,
-                    basic.getMainSourceSet().getAndroidTestSourceProvider());
-            basic.getMainSourceSet().getHostTestSourceProviders().values().forEach(provider ->
-                    addSourceProvider(raw.testSourceDirs, raw.testResourceDirs, provider));
-            basic.getMainSourceSet().getDeviceTestSourceProviders().values().forEach(provider ->
-                    addSourceProvider(raw.testSourceDirs, raw.testResourceDirs, provider));
-        }
+        addSourceSetContainer(raw, basic.getMainSourceSet());
         if (basicVariant != null) {
             addMatchingSourceSets(raw, basic, basicVariant);
         }
@@ -169,29 +216,46 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
                     raw.resourceDirs,
                     variant.getMainArtifact()
             );
-            addJavaArtifact(
-                    raw.testClassesDirs,
-                    raw.testGeneratedSourceDirs,
-                    raw.testGeneratedClasspath,
-                    raw.testOutputResourceDirs,
-                    variant.getUnitTestArtifact()
-            );
-            variant.getHostTestArtifacts().forEach((name, artifact) ->
-                    addJavaArtifact(
-                            raw.testClassesDirs,
-                            raw.testGeneratedSourceDirs,
-                            raw.testGeneratedClasspath,
-                            raw.testOutputResourceDirs,
-                            artifact
-                    ));
-            variant.getDeviceTestArtifacts().forEach((name, artifact) ->
-                    addAndroidArtifact(
-                            raw.testClassesDirs,
-                            raw.testGeneratedSourceDirs,
-                            raw.testGeneratedClasspath,
-                            raw.testOutputResourceDirs,
-                            artifact
-                    ));
+            Map<String, JavaArtifact> hostTestArtifacts = safeCall(variant::getHostTestArtifacts, Map.of());
+            if (hostTestArtifacts != null && !hostTestArtifacts.isEmpty()) {
+                hostTestArtifacts.forEach((name, artifact) ->
+                        addJavaArtifact(
+                                raw.testClassesDirs,
+                                raw.testGeneratedSourceDirs,
+                                raw.testGeneratedClasspath,
+                                raw.testOutputResourceDirs,
+                                artifact
+                        ));
+            } else {
+                JavaArtifact unitTestArtifact = safeCall(variant::getUnitTestArtifact, null);
+                addJavaArtifact(
+                        raw.testClassesDirs,
+                        raw.testGeneratedSourceDirs,
+                        raw.testGeneratedClasspath,
+                        raw.testOutputResourceDirs,
+                        unitTestArtifact
+                );
+            }
+            Map<String, AndroidArtifact> deviceTestArtifacts = safeCall(variant::getDeviceTestArtifacts, Map.of());
+            if (deviceTestArtifacts != null && !deviceTestArtifacts.isEmpty()) {
+                deviceTestArtifacts.forEach((name, artifact) ->
+                        addAndroidArtifact(
+                                raw.testClassesDirs,
+                                raw.testGeneratedSourceDirs,
+                                raw.testGeneratedClasspath,
+                                raw.testOutputResourceDirs,
+                                artifact
+                        ));
+            } else {
+                AndroidArtifact androidTestArtifact = safeCall(variant::getAndroidTestArtifact, null);
+                addAndroidArtifact(
+                        raw.testClassesDirs,
+                        raw.testGeneratedSourceDirs,
+                        raw.testGeneratedClasspath,
+                        raw.testOutputResourceDirs,
+                        androidTestArtifact
+                );
+            }
         }
 
         if (variant != null) {
@@ -205,23 +269,45 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         return raw;
     }
 
+    private static void addSourceSetContainer(AndroidRaw raw, SourceSetContainer container) {
+        if (container == null) {
+            return;
+        }
+        addSourceProvider(raw.mainSourceDirs, raw.mainResourceDirs, container.getSourceProvider());
+        addSourceProvider(raw.testSourceDirs, raw.testResourceDirs,
+                safeCall(container::getUnitTestSourceProvider, null));
+        addSourceProvider(raw.testSourceDirs, raw.testResourceDirs,
+                safeCall(container::getAndroidTestSourceProvider, null));
+        Map<String, SourceProvider> hostProviders = safeCall(container::getHostTestSourceProviders, Map.of());
+        if (hostProviders != null) {
+            hostProviders.values().forEach(provider ->
+                    addSourceProvider(raw.testSourceDirs, raw.testResourceDirs, provider));
+        }
+        Map<String, SourceProvider> deviceProviders = safeCall(container::getDeviceTestSourceProviders, Map.of());
+        if (deviceProviders != null) {
+            deviceProviders.values().forEach(provider ->
+                    addSourceProvider(raw.testSourceDirs, raw.testResourceDirs, provider));
+        }
+    }
+
     private static void addMatchingSourceSets(
             AndroidRaw raw,
             BasicAndroidProject basic,
             BasicVariant variant
     ) {
-        for (SourceSetContainer sourceSets : basic.getBuildTypeSourceSets()) {
-            if (sourceSets.getSourceProvider() != null
-                    && variant.getBuildType().equals(sourceSets.getSourceProvider().getName())) {
-                addSourceProvider(raw.mainSourceDirs, raw.mainResourceDirs,
-                        sourceSets.getSourceProvider());
+        String buildType = variant.getBuildType();
+        if (buildType != null) {
+            for (SourceSetContainer sourceSets : basic.getBuildTypeSourceSets()) {
+                if (sourceSets.getSourceProvider() != null
+                        && buildType.equals(sourceSets.getSourceProvider().getName())) {
+                    addSourceSetContainer(raw, sourceSets);
+                }
             }
         }
         for (SourceSetContainer sourceSets : basic.getProductFlavorSourceSets()) {
             if (sourceSets.getSourceProvider() != null
                     && variant.getProductFlavors().contains(sourceSets.getSourceProvider().getName())) {
-                addSourceProvider(raw.mainSourceDirs, raw.mainResourceDirs,
-                        sourceSets.getSourceProvider());
+                addSourceSetContainer(raw, sourceSets);
             }
         }
     }
@@ -305,13 +391,13 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
                     ModelBuilderParameter.class,
                     parameter -> {
                         parameter.setVariantName(variant);
-                        parameter.setDontBuildRuntimeClasspath(false);
-                        parameter.setDontBuildUnitTestRuntimeClasspath(false);
-                        parameter.setDontBuildAndroidTestRuntimeClasspath(false);
-                        parameter.setDontBuildScreenshotTestRuntimeClasspath(false);
-                        parameter.setDontBuildTestFixtureRuntimeClasspath(false);
-                        parameter.setDontBuildHostTestRuntimeClasspath(Map.of());
-                        parameter.setAdditionalArtifactsInModel(false);
+                        safeRun(() -> parameter.setDontBuildRuntimeClasspath(false));
+                        safeRun(() -> parameter.setDontBuildUnitTestRuntimeClasspath(false));
+                        safeRun(() -> parameter.setDontBuildAndroidTestRuntimeClasspath(false));
+                        safeRun(() -> parameter.setDontBuildScreenshotTestRuntimeClasspath(false));
+                        safeRun(() -> parameter.setDontBuildTestFixtureRuntimeClasspath(false));
+                        safeRun(() -> parameter.setDontBuildHostTestRuntimeClasspath(Map.of()));
+                        safeRun(() -> parameter.setAdditionalArtifactsInModel(false));
                     }
             );
         } catch (Exception error) {
@@ -330,18 +416,28 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         collectArtifactDependencies(
                 dependencies.getMainArtifact(), libraries, result, "compile", "runtime"
         );
-        dependencies.getHostTestArtifacts().forEach((name, artifact) ->
-                collectArtifactDependencies(
-                        artifact, libraries, result, "testCompile:" + name, "testRuntime:" + name
-                ));
-        dependencies.getDeviceTestArtifacts().forEach((name, artifact) ->
-                collectArtifactDependencies(
-                        artifact, libraries, result, "androidTestCompile:" + name,
-                        "androidTestRuntime:" + name
-                ));
+        Map<String, ArtifactDependencies> hostTests = safeCall(dependencies::getHostTestArtifacts, Map.of());
+        if (hostTests != null) {
+            hostTests.forEach((name, artifact) ->
+                    collectArtifactDependencies(
+                            artifact, libraries, result, "testCompile:" + name, "testRuntime:" + name
+                    ));
+        }
+        Map<String, ArtifactDependencies> deviceTests = safeCall(dependencies::getDeviceTestArtifacts, Map.of());
+        if (deviceTests != null) {
+            deviceTests.forEach((name, artifact) ->
+                    collectArtifactDependencies(
+                            artifact, libraries, result, "androidTestCompile:" + name,
+                            "androidTestRuntime:" + name
+                    ));
+        }
         collectArtifactDependencies(
-                dependencies.getUnitTestArtifact(), libraries, result,
+                safeCall(dependencies::getUnitTestArtifact, null), libraries, result,
                 "unitTestCompile", "unitTestRuntime"
+        );
+        collectArtifactDependencies(
+                safeCall(dependencies::getAndroidTestArtifact, null), libraries, result,
+                "androidTestCompile", "androidTestRuntime"
         );
         return new ArrayList<>(result.values());
     }
@@ -426,12 +522,16 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             raw.artifactId = library.getLibraryInfo().getName();
             raw.version = library.getLibraryInfo().getVersion();
         }
-        if (library.getSrcJar() != null) {
-            raw.sourceJar = absolute(library.getSrcJar());
+        File singleSrcJar = safeCall(library::getSrcJar, null);
+        if (singleSrcJar != null) {
+            raw.sourceJar = absolute(singleSrcJar);
             raw.sourceJars.add(raw.sourceJar);
         }
-        for (File sourceJar : library.getSrcJars()) {
-            raw.sourceJars.add(absolute(sourceJar));
+        Collection<File> multiSrcJars = safeCall(library::getSrcJars, List.of());
+        if (multiSrcJars != null) {
+            for (File sourceJar : multiSrcJars) {
+                raw.sourceJars.add(absolute(sourceJar));
+            }
         }
         if (library.getProjectInfo() != null) {
             raw.kind = "PROJECT";
@@ -704,6 +804,21 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         public List<String> generatedSourceDirs = new ArrayList<>();
         public List<String> testGeneratedSourceDirs = new ArrayList<>();
         public List<AndroidDependencyRaw> dependencies = new ArrayList<>();
+    }
+
+    private static <T> T safeCall(java.util.function.Supplier<T> call, T fallback) {
+        try {
+            return call.get();
+        } catch (UnsupportedOperationException ignored) {
+            return fallback;
+        }
+    }
+
+    private static void safeRun(Runnable call) {
+        try {
+            call.run();
+        } catch (UnsupportedOperationException ignored) {
+        }
     }
 
     public static final class AndroidDependencyRaw implements Serializable {

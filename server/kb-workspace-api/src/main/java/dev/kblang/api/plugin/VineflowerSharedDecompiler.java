@@ -342,7 +342,9 @@ public final class VineflowerSharedDecompiler implements SharedDecompiler {
             md.update((byte) 0);
             md.update(classBytes);
             if (innerClasses != null && !innerClasses.isEmpty()) {
-                for (Map.Entry<String, byte[]> e : innerClasses.entrySet()) {
+                List<Map.Entry<String, byte[]>> sortedEntries = new ArrayList<>(innerClasses.entrySet());
+                sortedEntries.sort(java.util.Comparator.comparing(e -> normalizeClassPath(e.getKey())));
+                for (Map.Entry<String, byte[]> e : sortedEntries) {
                     md.update((byte) 0);
                     md.update(normalizeClassPath(e.getKey()).getBytes(StandardCharsets.UTF_8));
                     md.update(e.getValue());

@@ -51,14 +51,15 @@ public class KotlinGlobalIndex {
     ) {
     }
 
-    private final Map<String, ClassEntry> workspaceClasses = new ConcurrentHashMap<>();
-    private final Map<String, ClassEntry> jarClasses = new ConcurrentHashMap<>();
+    private volatile Map<String, ClassEntry> workspaceClasses = Map.of();
+    private volatile Map<String, ClassEntry> jarClasses = Map.of();
     private final Map<String, ClassEntry> jdkClasses = new ConcurrentHashMap<>();
-    private final Map<String, ClassEntry> workspaceTopLevelSymbols = new ConcurrentHashMap<>();
-    private final Map<String, ClassEntry> jarTopLevelSymbols = new ConcurrentHashMap<>();
+    private volatile Map<String, ClassEntry> workspaceTopLevelSymbols = Map.of();
+    private volatile Map<String, ClassEntry> jarTopLevelSymbols = Map.of();
     private final Map<String, ClassEntry> stdlibTopLevelSymbols = new ConcurrentHashMap<>();
-    private final Map<String, List<ExtensionEntry>> workspaceExtensionsByReceiver = new ConcurrentHashMap<>();
-    private final Map<String, List<ExtensionEntry>> jarExtensionsByReceiver = new ConcurrentHashMap<>();
+    private volatile Map<String, List<ExtensionEntry>> workspaceExtensionsByReceiver = Map.of();
+    private volatile Map<String, List<ExtensionEntry>> jarExtensionsByReceiver = Map.of();
+    private final Object reindexLock = new Object();
     private volatile SharedJarIndex sharedJarIndex = DiskBackedSharedJarIndex.defaultInstance();
     private volatile boolean jdkIndexed = false;
 
@@ -110,14 +111,23 @@ public class KotlinGlobalIndex {
                 for (String rootStr : mod.getSourceRoots()) {
                     scanSourceRoot(Path.of(rootStr), newWs, newTopLevel, newWsExt);
                 }
+                if (mod.getGeneratedSourceRoots() != null) {
+                    for (String rootStr : mod.getGeneratedSourceRoots()) {
+                        scanSourceRoot(Path.of(rootStr), newWs, newTopLevel, newWsExt);
+                    }
+                }
+                if (mod.getTestSourceRoots() != null) {
+                    for (String rootStr : mod.getTestSourceRoots()) {
+                        scanSourceRoot(Path.of(rootStr), newWs, newTopLevel, newWsExt);
+                    }
+                }
             }
         }
-        workspaceClasses.clear();
-        workspaceClasses.putAll(newWs);
-        workspaceTopLevelSymbols.clear();
-        workspaceTopLevelSymbols.putAll(newTopLevel);
-        workspaceExtensionsByReceiver.clear();
-        workspaceExtensionsByReceiver.putAll(newWsExt);
+        synchronized (reindexLock) {
+            this.workspaceClasses = java.util.Collections.unmodifiableMap(newWs);
+            this.workspaceTopLevelSymbols = java.util.Collections.unmodifiableMap(newTopLevel);
+            this.workspaceExtensionsByReceiver = java.util.Collections.unmodifiableMap(newWsExt);
+        }
     }
 
     public List<ClassEntry> findTopLevelExact(String simpleName) {
@@ -228,15 +238,22 @@ public class KotlinGlobalIndex {
                         scanJar(p, newJars, newJarTopLevel, newJarExt);
                     }
                 }
+                if (mod.getTestClasspath() != null) {
+                    for (String cp : mod.getTestClasspath()) {
+                        Path p = Path.of(cp);
+                        if (Files.isRegularFile(p) && cp.endsWith(".jar")) {
+                            scanJar(p, newJars, newJarTopLevel, newJarExt);
+                        }
+                    }
+                }
             }
         }
 
-        jarClasses.clear();
-        jarClasses.putAll(newJars);
-        jarTopLevelSymbols.clear();
-        jarTopLevelSymbols.putAll(newJarTopLevel);
-        jarExtensionsByReceiver.clear();
-        jarExtensionsByReceiver.putAll(newJarExt);
+        synchronized (reindexLock) {
+            this.jarClasses = java.util.Collections.unmodifiableMap(newJars);
+            this.jarTopLevelSymbols = java.util.Collections.unmodifiableMap(newJarTopLevel);
+            this.jarExtensionsByReceiver = java.util.Collections.unmodifiableMap(newJarExt);
+        }
     }
 
     public List<ClassEntry> searchByPrefix(String prefix, String currentPkg, int limit) {

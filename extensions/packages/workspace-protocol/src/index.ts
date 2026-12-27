@@ -164,6 +164,16 @@ export interface WorkspaceContext {
   targetJavaVersion?: string;
   modules: ModuleInfo[];
   scriptClasspath?: string[];
+  kotlinDslScripts?: Record<
+    string,
+    {
+      scriptPath?: string;
+      classPath?: string[];
+      sourcePath?: string[];
+      implicitImports?: string[];
+      exceptions?: string[];
+    }
+  >;
   availableProfiles?: string[];
   activeProfiles?: string[];
   effectiveLocalRepository?: string;
@@ -211,3 +221,6 @@ export interface KbWorkspaceBusApi {
   sendJvmRequest?<R>(method: string, params?: unknown): Promise<R | undefined>;
   sendJvmNotification?(method: string, params?: unknown): void;
 }
+
+export * from './backendRuntime';
+export * from './processUtil';

@@ -130,6 +130,7 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
     public CompletableFuture<Object> shutdown() {
         this.exitCode = 0;
         textDocumentService.shutdown();
+        compilerEngine.invalidateWorkspaceCache();
         jarResolverExecutor.shutdownNow();
         return CompletableFuture.completedFuture(null);
     }

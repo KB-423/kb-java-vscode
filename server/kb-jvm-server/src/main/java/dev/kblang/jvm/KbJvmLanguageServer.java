@@ -36,10 +36,22 @@ import org.eclipse.lsp4j.services.LanguageServer;
 import org.eclipse.lsp4j.services.TextDocumentService;
 import org.eclipse.lsp4j.services.WorkspaceService;
 
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
 
 /**
  * Unified single-JVM language server ({@code kb-jvm-server}) powering the full Java &amp; Kotlin
@@ -73,7 +85,10 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
     private final PluginRegistry registry;
     private final UnifiedTextDocumentService textDocumentService;
     private final UnifiedWorkspaceService workspaceService;
-    private int exitCode = 0;
+    private volatile List<String> cachedJdkModules;
+    private final Map<String, List<String>> cachedJdkModuleEntries = new ConcurrentHashMap<>();
+    private final Map<String, String> cachedJdkClassKinds = new ConcurrentHashMap<>();
+    private volatile int exitCode = 1;
 
     public KbJvmLanguageServer() {
         this(true);
@@ -262,5 +277,184 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
                 throw new CompletionException(e);
             }
         });
+    }
+
+    @JsonRequest("kb/listJdkEntries")
+    public CompletableFuture<Map<String, Object>> listJdkEntries(Map<String, Object> params) {
+        return CompletableFuture.supplyAsync(() -> {
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("jdkVersion", System.getProperty("java.specification.version", Runtime.version().toString()));
+            result.put("javaHome", System.getProperty("java.home", ""));
+            String moduleName = null;
+            if (params != null && params.get("module") instanceof String s && !s.isBlank()) {
+                moduleName = s.trim();
+            }
+            FileSystem jrtFs = FileSystems.getFileSystem(URI.create("jrt:/"));
+            if (moduleName == null) {
+                List<String> modules = cachedJdkModules;
+                if (modules == null) {
+                    try (Stream<Path> stream = Files.list(jrtFs.getPath("modules"))) {
+                        modules = stream
+                                .filter(Files::isDirectory)
+                                .map(p -> p.getFileName().toString())
+                                .sorted()
+                                .toList();
+                    } catch (IOException e) {
+                        throw new CompletionException(e);
+                    }
+                    cachedJdkModules = modules;
+                }
+                result.put("modules", modules);
+            } else {
+                String finalModule = moduleName;
+                if (finalModule.contains("/") || finalModule.contains("\\") || finalModule.contains("..")) {
+                    result.put("module", finalModule);
+                    result.put("entries", Collections.emptyList());
+                    return result;
+                }
+                Path moduleRoot = jrtFs.getPath("modules", finalModule);
+                if (!Files.isDirectory(moduleRoot)) {
+                    result.put("module", finalModule);
+                    result.put("entries", Collections.emptyList());
+                    return result;
+                }
+                if (params != null && params.get("classify") instanceof List<?> rawClassify) {
+                    Map<String, String> kinds = new LinkedHashMap<>();
+                    for (Object item : rawClassify) {
+                        if (!(item instanceof String entryPath) || entryPath.isBlank()) {
+                            continue;
+                        }
+                        String normalized = entryPath.replace('\\', '/');
+                        String clean = normalized.startsWith("/") ? normalized.substring(1) : normalized;
+                        if (clean.contains("..") || clean.startsWith("/")) {
+                            kinds.put(clean, "unknown");
+                            continue;
+                        }
+                        String base = clean.contains("/") ? clean.substring(clean.lastIndexOf('/') + 1) : clean;
+                        if (!base.endsWith(".class") || "module-info.class".equals(base) || "package-info.class".equals(base)) {
+                            kinds.put(clean, "unknown");
+                            continue;
+                        }
+                        String cacheKey = finalModule + "/" + clean;
+                        String cachedKind = cachedJdkClassKinds.get(cacheKey);
+                        if (cachedKind != null) {
+                            kinds.put(clean, cachedKind);
+                            continue;
+                        }
+                        Path file = moduleRoot.resolve(clean).normalize();
+                        if (!file.startsWith(moduleRoot) || !Files.isRegularFile(file)) {
+                            kinds.put(clean, "unknown");
+                            continue;
+                        }
+                        try {
+                            String kind = classifyClassBytes(Files.readAllBytes(file));
+                            if (!"unknown".equals(kind)) {
+                                cachedJdkClassKinds.put(cacheKey, kind);
+                            }
+                            kinds.put(clean, kind);
+                        } catch (IOException e) {
+                            kinds.put(clean, "unknown");
+                        }
+                    }
+                    result.put("module", finalModule);
+                    result.put("classKinds", kinds);
+                    return result;
+                }
+                List<String> entries = cachedJdkModuleEntries.computeIfAbsent(finalModule, mod -> {
+                    List<String> list = new ArrayList<>();
+                    try (Stream<Path> walk = Files.walk(moduleRoot)) {
+                        walk.filter(Files::isRegularFile).forEach(file -> {
+                            String rel = moduleRoot.relativize(file).toString().replace('\\', '/');
+                            if (!rel.isEmpty()) {
+                                list.add(rel);
+                            }
+                        });
+                    } catch (IOException e) {
+                        throw new CompletionException(e);
+                    }
+                    Collections.sort(list);
+                    return Collections.unmodifiableList(list);
+                });
+                result.put("module", finalModule);
+                result.put("entries", entries);
+            }
+            return result;
+        });
+    }
+
+    static String classifyClassBytes(byte[] bytes) {
+        if (bytes == null || bytes.length < 16) {
+            return "unknown";
+        }
+        int magic = ((bytes[0] & 0xFF) << 24)
+                | ((bytes[1] & 0xFF) << 16)
+                | ((bytes[2] & 0xFF) << 8)
+                | (bytes[3] & 0xFF);
+        if (magic != 0xCAFEBABE) {
+            return "unknown";
+        }
+        int cpCount = readU2(bytes, 8);
+        int pos = 10;
+        String[] utf8 = new String[cpCount];
+        int[] classNameIndex = new int[cpCount];
+        for (int i = 1; i < cpCount; i++) {
+            if (pos >= bytes.length) {
+                return "unknown";
+            }
+            int tag = bytes[pos++] & 0xFF;
+            switch (tag) {
+                case 1 -> { // CONSTANT_Utf8
+                    if (pos + 2 > bytes.length) return "unknown";
+                    int len = readU2(bytes, pos);
+                    pos += 2;
+                    if (pos + len > bytes.length) return "unknown";
+                    utf8[i] = new String(bytes, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos += len;
+                }
+                case 3, 4, 9, 10, 11, 12, 17, 18 -> pos += 4;
+                case 5, 6 -> {
+                    pos += 8;
+                    i++; // Long & Double take two constant pool slots
+                }
+                case 7 -> { // CONSTANT_Class
+                    if (pos + 2 > bytes.length) return "unknown";
+                    classNameIndex[i] = readU2(bytes, pos);
+                    pos += 2;
+                }
+                case 8, 16, 19, 20 -> pos += 2;
+                case 15 -> pos += 3;
+                default -> {
+                    return "unknown";
+                }
+            }
+        }
+        if (pos + 6 > bytes.length) {
+            return "unknown";
+        }
+        int accessFlags = readU2(bytes, pos);
+        int superClass = readU2(bytes, pos + 4);
+        if ((accessFlags & 0x2000) != 0) {
+            return "annotation";
+        }
+        if ((accessFlags & 0x0200) != 0) {
+            return "interface";
+        }
+        if ((accessFlags & 0x4000) != 0) {
+            return "enum";
+        }
+        if (superClass > 0 && superClass < cpCount) {
+            int nameIdx = classNameIndex[superClass];
+            if (nameIdx > 0 && nameIdx < cpCount && "java/lang/Record".equals(utf8[nameIdx])) {
+                return "record";
+            }
+        }
+        if ((accessFlags & 0x0400) != 0) {
+            return "abstractClass";
+        }
+        return "class";
+    }
+
+    private static int readU2(byte[] bytes, int offset) {
+        return ((bytes[offset] & 0xFF) << 8) | (bytes[offset + 1] & 0xFF);
     }
 }

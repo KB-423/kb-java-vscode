@@ -313,6 +313,21 @@ final class KotlinMetadataStubRenderer {
             }
         }
 
+        for (String nestedName : kmClass.getNestedClasses()) {
+            if (nestedName == null || nestedName.isBlank() || nestedName.equals(companionName)) {
+                continue;
+            }
+            String nestedPath = kmClass.getName().replace('.', '$') + "$" + nestedName + ".class";
+            Optional<byte[]> nestedBytes = classEntryLoader.apply(nestedPath);
+            if (nestedBytes.isPresent()) {
+                Optional<KotlinClassMetadata> nestedMeta = readMetadata(nestedBytes.get());
+                if (nestedMeta.isPresent() && nestedMeta.get() instanceof KotlinClassMetadata.Class nestedCls) {
+                    sb.append("\n");
+                    renderClassBody(sb, nestedCls.getKmClass(), memberIndent, classEntryLoader);
+                }
+            }
+        }
+
         sb.append(indent).append("}\n");
     }
 

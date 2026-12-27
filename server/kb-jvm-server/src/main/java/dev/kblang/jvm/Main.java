@@ -10,11 +10,11 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
-        RpcServerRunner.run(args, "kb-jvm-server", (in, out) -> {
+        RpcServerRunner.runWithCleanup(args, "kb-jvm-server", (in, out) -> {
             KbJvmLanguageServer server = new KbJvmLanguageServer();
             Launcher<LanguageClient> launcher = LSPLauncher.createServerLauncher(server, in, out);
             server.connect(launcher.getRemoteProxy());
-            return launcher;
+            return new RpcServerRunner.Session<>(launcher, server::shutdown);
         });
     }
 }

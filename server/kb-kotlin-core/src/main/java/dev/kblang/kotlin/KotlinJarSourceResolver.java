@@ -102,26 +102,41 @@ final class KotlinJarSourceResolver {
         return resolved;
     }
 
+    public void clearCache() {
+        sourcesJarIndexCache.clear();
+    }
+
     Range locateSymbol(String rawUri, String symbolName, boolean constructor) {
         if (symbolName == null || symbolName.isBlank()) {
             return origin();
         }
         try {
             String content = resolve(rawUri).getContent();
-            if (symbolName == null || symbolName.isBlank() || "<init>".equals(symbolName)) {
+            if ("<init>".equals(symbolName)) {
                 return origin();
             }
             String[] lines = content.split("\n", -1);
-            Pattern methodPattern = Pattern.compile(
-                    "\\b" + Pattern.quote(symbolName) + "(?=\\s*\\()"
-            );
-            Pattern symbolPattern = Pattern.compile(
-                    "\\b" + Pattern.quote(symbolName) + "\\b"
-            );
-            Pattern preferred = methodPattern;
             Range found = null;
-            found = findRange(lines, preferred);
-            if (found == null && preferred != symbolPattern) {
+            if (constructor) {
+                Pattern ctorDecl = Pattern.compile("\\b(?:class|constructor)\\s+(?:" + Pattern.quote(symbolName) + "\\b|\\()");
+                found = findRange(lines, ctorDecl);
+            }
+            if (found == null) {
+                Pattern declPattern = Pattern.compile(
+                        "\\b(?:fun|val|var|class|interface|object)\\s+(" + Pattern.quote(symbolName) + ")\\b"
+                );
+                found = findRange(lines, declPattern);
+            }
+            if (found == null) {
+                Pattern methodPattern = Pattern.compile(
+                        "\\b" + Pattern.quote(symbolName) + "(?=\\s*\\()"
+                );
+                found = findRange(lines, methodPattern);
+            }
+            if (found == null) {
+                Pattern symbolPattern = Pattern.compile(
+                        "\\b" + Pattern.quote(symbolName) + "\\b"
+                );
                 found = findRange(lines, symbolPattern);
             }
             return found != null ? found : origin();

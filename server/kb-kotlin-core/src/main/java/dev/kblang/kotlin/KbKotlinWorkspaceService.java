@@ -45,6 +45,7 @@ public class KbKotlinWorkspaceService implements WorkspaceService {
                     textDocumentService.handleFileDeleted(change.getUri());
                 }
             }
+            engine.handleWatchedFilesChanged(params.getChanges());
         }
         textDocumentService.recheckOpenDocuments();
     }

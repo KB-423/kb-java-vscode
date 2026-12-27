@@ -11,6 +11,8 @@ import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.cache.WorkspaceSnapshotCache;
 import dev.kblang.api.rpc.ImportProjectParams;
 import org.gradle.tooling.BuildActionExecuter;
+import org.gradle.tooling.CancellationToken;
+import org.gradle.tooling.ConfigurableLauncher;
 import org.gradle.tooling.GradleConnector;
 import org.gradle.tooling.ModelBuilder;
 import org.gradle.tooling.ProjectConnection;
@@ -18,6 +20,7 @@ import org.gradle.tooling.model.GradleTask;
 import org.gradle.tooling.model.idea.IdeaContentRoot;
 import org.gradle.tooling.model.idea.IdeaDependency;
 import org.gradle.tooling.model.idea.IdeaModule;
+import org.gradle.tooling.model.idea.IdeaModuleDependency;
 import org.gradle.tooling.model.idea.IdeaProject;
 import org.gradle.tooling.model.idea.IdeaSingleEntryLibraryDependency;
 import org.gradle.tooling.model.idea.IdeaSourceDirectory;
@@ -70,6 +73,10 @@ public class GradleProjectImporter implements ProjectImporter {
 
     @Override
     public WorkspaceContext importProject(Path rootDir, ImportProjectParams params) {
+        return importProject(rootDir, params, null);
+    }
+
+    public WorkspaceContext importProject(Path rootDir, ImportProjectParams params, CancellationToken cancellationToken) {
         long startMs = System.currentTimeMillis();
         Path normalizedRoot = rootDir.toAbsolutePath().normalize();
         logImportConfiguration(normalizedRoot, params);
@@ -108,7 +115,7 @@ public class GradleProjectImporter implements ProjectImporter {
         try (ProjectConnection connection = connector.connect()) {
             try {
                 KbImportBuildAction.Result result = runBuildAction(
-                        connection, normalizedRoot, params
+                        connection, normalizedRoot, params, cancellationToken
                 );
                 if (result.configurationErrors != null && !result.configurationErrors.isEmpty()) {
                     throw new RuntimeException(result.configurationErrors.get(0));
@@ -119,7 +126,7 @@ public class GradleProjectImporter implements ProjectImporter {
                 System.err.println("[kb-gradle-server] Authoritative BuildAction failed: "
                         + actionError.getMessage());
                 try {
-                    importIdeaFallback(connection, context, params);
+                    importIdeaFallback(connection, context, params, cancellationToken);
                 } catch (Exception fallbackError) {
                     System.err.println("[kb-gradle-server] Idea fallback failed: "
                             + fallbackError.getMessage());
@@ -127,7 +134,8 @@ public class GradleProjectImporter implements ProjectImporter {
                     throw actionError;
                 }
             }
-            fetchKotlinDslScripts(connection, normalizedRoot, params, context);
+            fetchKotlinDslScripts(connection, normalizedRoot, params, context, cancellationToken);
+            preservePreviousKotlinDslScriptsIfMissing(normalizedRoot, context);
         } catch (Exception importError) {
             String summary = extractRootCauseSummary(importError);
             Optional<WorkspaceContext> lastKnownGood = WorkspaceSnapshotCache.tryLoadLastKnownGood(
@@ -174,13 +182,18 @@ public class GradleProjectImporter implements ProjectImporter {
             String msg = cur.getMessage();
             if (msg != null && !msg.isBlank()) {
                 String cleaned = msg.replace('\r', '\n').trim();
-                if (cleaned.contains(".gradle") || cleaned.contains("ScriptCompilation") || cleaned.contains("line ")) {
+                if (cleaned.contains(".gradle")
+                        || cleaned.contains("ScriptCompilation")
+                        || cleaned.contains("Script compilation error")
+                        || cleaned.contains("e: file:")
+                        || cleaned.contains("Unresolved reference")
+                        || cleaned.contains("line ")) {
                     best = firstRelevantLines(cleaned);
                 } else if (best == null) {
                     best = firstRelevantLines(cleaned);
                 } else {
                     // Prefer deeper non-wrapper cause messages when no script-specific error was found yet
-                    if (!best.contains(".gradle")) {
+                    if (!best.contains(".gradle") && !best.contains("e: file:")) {
                         best = firstRelevantLines(cleaned);
                     }
                 }
@@ -210,20 +223,23 @@ public class GradleProjectImporter implements ProjectImporter {
 
     private static boolean isCachedContextUsable(WorkspaceContext context) {
         for (ModuleInfo module : context.getModules()) {
-            for (String sourceRoot : module.getSourceRoots()) {
-                if (!Files.isDirectory(Path.of(sourceRoot))) {
-                    return false;
+            boolean isAndroid = "android".equals(module.getPackaging());
+            if (!isAndroid) {
+                for (String sourceRoot : module.getSourceRoots()) {
+                    if (!Files.isDirectory(Path.of(sourceRoot))) {
+                        return false;
+                    }
                 }
-            }
-            if (!module.getSourceRoots().isEmpty()
-                    && !module.getClassesDirs().isEmpty()
-                    && module.getClassesDirs().stream()
-                    .map(Path::of)
-                    .noneMatch(Files::exists)) {
+            } else if (!module.getSourceRoots().isEmpty()
+                    && module.getSourceRoots().stream().map(Path::of).noneMatch(Files::isDirectory)) {
                 return false;
             }
             for (String entry : module.getClasspath()) {
                 if (entry.endsWith(".jar") && !Files.isRegularFile(Path.of(entry))) {
+                    // Android unbuilt modules may reference generated R.jar under build/ before first build
+                    if (isAndroid && entry.replace('\\', '/').contains("/build/")) {
+                        continue;
+                    }
                     return false;
                 }
             }
@@ -234,22 +250,25 @@ public class GradleProjectImporter implements ProjectImporter {
     private static KbImportBuildAction.Result runBuildAction(
             ProjectConnection connection,
             Path rootDir,
-            ImportProjectParams params
+            ImportProjectParams params,
+            CancellationToken cancellationToken
     ) throws Exception {
         Path initScript = materializeInitScript();
         BuildActionExecuter<KbImportBuildAction.Result> executer =
                 connection.action(new KbImportBuildAction(Map.of()));
+        if (cancellationToken != null) {
+            executer.withCancellationToken(cancellationToken);
+        }
         List<String> arguments = new ArrayList<>(List.of(
                 "--init-script", initScript.toString(),
                 "--no-configuration-cache",
                 "--console=plain"
         ));
-        boolean offline = params != null
-                ? params.isOffline() || !params.isForceRefresh()
-                : true;
+        boolean offline = params != null && params.isOffline();
         if (offline) {
             arguments.add("--offline");
         }
+        appendGradleProperties(arguments, params);
         executer.withArguments(arguments);
         executer.setStandardOutput(System.err);
         executer.setStandardError(System.err);
@@ -277,6 +296,7 @@ public class GradleProjectImporter implements ProjectImporter {
                 executer.setJvmArguments(jvmArgs);
             }
         }
+        applyAndroidSdkEnvIfNeeded(executer, rootDir);
         System.err.println("[kb-gradle-server] Querying authoritative Gradle model"
                 + (offline ? " (offline)" : "") + " under " + rootDir);
         return executer.run();
@@ -286,22 +306,27 @@ public class GradleProjectImporter implements ProjectImporter {
             ProjectConnection connection,
             Path rootDir,
             ImportProjectParams params,
-            WorkspaceContext context
+            WorkspaceContext context,
+            CancellationToken cancellationToken
     ) {
         if (!hasKotlinDslScripts(rootDir)) {
             return;
         }
         try {
             ModelBuilder<KotlinDslScriptsModel> builder = connection.model(KotlinDslScriptsModel.class);
+            if (cancellationToken != null) {
+                builder.withCancellationToken(cancellationToken);
+            }
             builder.forTasks("prepareKotlinBuildScriptModel");
             List<String> args = new ArrayList<>(List.of(
                     "--no-configuration-cache",
                     "--console=plain"
             ));
-            boolean offline = params != null && (params.isOffline() || !params.isForceRefresh());
+            boolean offline = params != null && params.isOffline();
             if (offline) {
                 args.add("--offline");
             }
+            appendGradleProperties(args, params);
             builder.withArguments(args);
             builder.setStandardOutput(System.err);
             builder.setStandardError(System.err);
@@ -323,6 +348,7 @@ public class GradleProjectImporter implements ProjectImporter {
                 }
             }
             builder.setJvmArguments(jvmArgs);
+            applyAndroidSdkEnvIfNeeded(builder, rootDir);
 
             KotlinDslScriptsModel model = builder.get();
             if (model == null || model.getScriptModels() == null) {
@@ -370,12 +396,36 @@ public class GradleProjectImporter implements ProjectImporter {
     }
 
     private static boolean hasKotlinDslScripts(Path rootDir) {
-        try (var stream = Files.walk(rootDir, 4)) {
-            return stream.filter(Files::isRegularFile)
-                    .anyMatch(p -> p.getFileName().toString().endsWith(".gradle.kts"));
-        } catch (Exception e) {
+        Set<String> ignored = Set.of(".git", "build", ".gradle", "node_modules", "target", "out");
+        boolean[] found = {false};
+        try {
+            Files.walkFileTree(rootDir, java.util.Collections.emptySet(), 4, new java.nio.file.SimpleFileVisitor<>() {
+                @Override
+                public java.nio.file.FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    if (!dir.equals(rootDir) && dir.getFileName() != null && ignored.contains(dir.getFileName().toString())) {
+                        return java.nio.file.FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    if (file.getFileName() != null && file.getFileName().toString().endsWith(".gradle.kts")) {
+                        found[0] = true;
+                        return java.nio.file.FileVisitResult.TERMINATE;
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFileFailed(Path file, java.io.IOException exc) {
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (Exception ignoredEx) {
             return false;
         }
+        return found[0];
     }
 
     private static Path materializeInitScript() throws Exception {
@@ -391,12 +441,24 @@ public class GradleProjectImporter implements ProjectImporter {
             for (byte value : digest) {
                 hash.append(String.format("%02x", value));
             }
-            Path output = Path.of(
-                    System.getProperty("java.io.tmpdir"),
-                    "kb-gradle-init-" + hash.substring(0, 20) + ".gradle"
-            );
+            Path initDir = Path.of(System.getProperty("user.home", "."), ".cache", "kb-lang", "init");
+            Files.createDirectories(initDir);
+            Path output = initDir.resolve("kb-gradle-init-" + hash.substring(0, 20) + ".gradle");
             if (!Files.isRegularFile(output)) {
-                Files.write(output, bytes);
+                Path tmp = Files.createTempFile(initDir, "kb-gradle-init-", ".tmp");
+                try {
+                    Files.write(tmp, bytes);
+                    try {
+                        Files.move(tmp, output, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                        Files.move(tmp, output, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } finally {
+                    try {
+                        Files.deleteIfExists(tmp);
+                    } catch (Exception ignored) {
+                    }
+                }
             }
             return output;
         }
@@ -437,19 +499,19 @@ public class GradleProjectImporter implements ProjectImporter {
         for (KbImportBuildAction.ProjectRaw project : result.projects.values()) {
             ModuleInfo module;
             KbImportBuildAction.AndroidRaw android = result.androidByPath.get(project.path);
+            String json = result.jvmJsonByPath.get(project.path);
+            KbProjectJsonData jsonData = json != null
+                    ? new Gson().fromJson(json, KbProjectJsonData.class)
+                    : null;
             if (android != null) {
                 module = buildAndroidModule(
-                        project, android, result.projects, sourcesLocator
+                        project, android, jsonData, result.projects, sourcesLocator
                 );
+            } else if (jsonData != null) {
+                jvmDataByPath.put(project.path, jsonData);
+                module = buildJvmModule(project, jsonData, result.idea, sourcesLocator);
             } else {
-                String json = result.jvmJsonByPath.get(project.path);
-                if (json != null) {
-                    KbProjectJsonData data = new Gson().fromJson(json, KbProjectJsonData.class);
-                    jvmDataByPath.put(project.path, data);
-                    module = buildJvmModule(project, data, result.idea, sourcesLocator);
-                } else {
-                    module = buildEmptyModule(project);
-                }
+                module = buildEmptyModule(project);
             }
             modulesByProjectPath.put(project.path, module);
             context.getModules().add(module);
@@ -554,9 +616,9 @@ public class GradleProjectImporter implements ProjectImporter {
             if (source == null && "MODULE".equals(entry.kind)) {
                 source = sourcesLocator.find(entry.group, entry.name, entry.version)
                         .orElse(null);
-                if (source != null) {
-                    module.getSourceJars().add(source);
-                }
+            }
+            if (source != null) {
+                module.getSourceJars().add(source);
             }
             DependencyInfo dependency = new DependencyInfo(
                     "PROJECT".equals(entry.kind) ? "project" : entry.group,
@@ -596,6 +658,7 @@ public class GradleProjectImporter implements ProjectImporter {
     private static ModuleInfo buildAndroidModule(
             KbImportBuildAction.ProjectRaw project,
             KbImportBuildAction.AndroidRaw android,
+            KbProjectJsonData supplementalJvmData,
             Map<String, KbImportBuildAction.ProjectRaw> projectsByPath,
             LocalSourcesLocator sourcesLocator
     ) {
@@ -613,7 +676,12 @@ public class GradleProjectImporter implements ProjectImporter {
         addAllUnique(module.getGeneratedSourceRoots(), android.generatedSourceDirs);
         addAllUnique(module.getTestGeneratedSourceRoots(), android.testGeneratedSourceDirs);
         Set<String> androidLanguages = new LinkedHashSet<>();
-        for (String source : android.mainSourceDirs) {
+        List<String> allDeclaredSources = new ArrayList<>(android.mainSourceDirs);
+        allDeclaredSources.addAll(android.testSourceDirs);
+        for (String source : allDeclaredSources) {
+            if (!Files.isDirectory(Path.of(source))) {
+                continue;
+            }
             String normalized = source.replace('\\', '/').toLowerCase(Locale.ROOT);
             if (containsSourceDir(normalized, "kotlin")) {
                 androidLanguages.add("kotlin");
@@ -629,6 +697,28 @@ public class GradleProjectImporter implements ProjectImporter {
         }
         addAllUnique(module.getClasspath(), android.bootClasspath);
         addAllUnique(module.getClasspath(), android.generatedClasspath);
+        addAllUnique(module.getTestClasspath(), android.bootClasspath);
+        addAllUnique(module.getTestClasspath(), android.generatedClasspath);
+        addAllUnique(module.getTestClasspath(), android.testGeneratedClasspath);
+        addAllUnique(module.getRuntimeClasspath(), android.bootClasspath);
+        addAllUnique(module.getRuntimeClasspath(), android.generatedClasspath);
+        if (supplementalJvmData != null) {
+            if (supplementalJvmData.groovyDsl != null) {
+                module.setGroovyDsl(supplementalJvmData.groovyDsl);
+            }
+            if (supplementalJvmData.configurations != null) {
+                for (ConfigurationData cfg : supplementalJvmData.configurations) {
+                    if ((cfg.role != null && "ANNOTATION_PROCESSOR".equals(cfg.role))
+                            || (cfg.name != null && isAnnotationProcessorConfiguration(cfg.name))) {
+                        for (ConfigurationEntry entry : cfg.entries) {
+                            if (entry.file != null && !entry.file.isBlank()) {
+                                addAllUnique(module.getAnnotationProcessorPath(), List.of(entry.file));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         addTasks(module, project);
 
         for (KbImportBuildAction.AndroidDependencyRaw raw : android.dependencies) {
@@ -748,6 +838,11 @@ public class GradleProjectImporter implements ProjectImporter {
         return null;
     }
 
+    private static boolean isAnnotationProcessorConfiguration(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.contains("annotationprocessor") || lower.equals("kapt") || lower.startsWith("kapt");
+    }
+
     private static void linkProjectDependencies(
             Map<String, ModuleInfo> modulesByPath,
             Map<String, KbProjectJsonData> jvmDataByPath,
@@ -769,11 +864,11 @@ public class GradleProjectImporter implements ProjectImporter {
                     if (!"PROJECT".equals(dependency.kind)) {
                         continue;
                     }
-                    ModuleInfo dependencyModule = modulesByPath.get(dependency.projectPath);
+                    ModuleInfo dependencyModule = resolveProjectDependencyModule(modulesByPath, dependency.buildPath, dependency.projectPath);
                     if (dependencyModule != null) {
-                        target.addAll(dependencyModule.getClassesDirs());
+                        addAllUnique(target, dependencyModule.getClassesDirs());
                         if (dependencyModule.getResourcesDir() != null) {
-                            target.add(dependencyModule.getResourcesDir());
+                            addAllUnique(target, List.of(dependencyModule.getResourcesDir()));
                         }
                     }
                 }
@@ -793,32 +888,37 @@ public class GradleProjectImporter implements ProjectImporter {
                     continue;
                 }
                 if (!dependency.compileConfigurations.isEmpty()) {
+                    KbImportBuildAction.AndroidRaw depAndroid = androidByPath.get(dependency.projectPath);
                     if (hasMainConfiguration(dependency.compileConfigurations)) {
-                        module.getClasspath().addAll(dependencyModule.getClassesDirs());
+                        addAllUnique(module.getClasspath(), dependencyModule.getClassesDirs());
+                        if (depAndroid != null) {
+                            addAllUnique(module.getClasspath(), depAndroid.generatedClasspath);
+                        }
                         if (dependencyModule.getResourcesDir() != null) {
-                            module.getClasspath().add(dependencyModule.getResourcesDir());
+                            addAllUnique(module.getClasspath(), List.of(dependencyModule.getResourcesDir()));
                         }
                     }
                     if (hasTestConfiguration(dependency.compileConfigurations)) {
-                        module.getTestClasspath().addAll(dependencyModule.getClassesDirs());
-                        module.getTestClasspath().addAll(dependencyModule.getTestClassesDirs());
+                        addAllUnique(module.getTestClasspath(), dependencyModule.getClassesDirs());
+                        if (depAndroid != null) {
+                            addAllUnique(module.getTestClasspath(), depAndroid.generatedClasspath);
+                        }
                         if (dependencyModule.getResourcesDir() != null) {
-                            module.getTestClasspath().add(dependencyModule.getResourcesDir());
+                            addAllUnique(module.getTestClasspath(), List.of(dependencyModule.getResourcesDir()));
                         }
                     }
                 }
                 if (!dependency.runtimeConfigurations.isEmpty()) {
                     if (hasMainConfiguration(dependency.runtimeConfigurations)) {
-                        module.getRuntimeClasspath().addAll(dependencyModule.getClassesDirs());
+                        addAllUnique(module.getRuntimeClasspath(), dependencyModule.getClassesDirs());
                         if (dependencyModule.getResourcesDir() != null) {
-                            module.getRuntimeClasspath().add(dependencyModule.getResourcesDir());
+                            addAllUnique(module.getRuntimeClasspath(), List.of(dependencyModule.getResourcesDir()));
                         }
                     }
                     if (hasTestConfiguration(dependency.runtimeConfigurations)) {
-                        module.getTestRuntimeClasspath().addAll(dependencyModule.getClassesDirs());
-                        module.getTestRuntimeClasspath().addAll(dependencyModule.getTestClassesDirs());
+                        addAllUnique(module.getTestRuntimeClasspath(), dependencyModule.getClassesDirs());
                         if (dependencyModule.getResourcesDir() != null) {
-                            module.getTestRuntimeClasspath().add(dependencyModule.getResourcesDir());
+                            addAllUnique(module.getTestRuntimeClasspath(), List.of(dependencyModule.getResourcesDir()));
                         }
                     }
                 }
@@ -893,20 +993,48 @@ public class GradleProjectImporter implements ProjectImporter {
         target.addAll(existing);
     }
 
+    private static ModuleInfo resolveProjectDependencyModule(
+            Map<String, ModuleInfo> modulesByPath,
+            String buildPath,
+            String projectPath
+    ) {
+        if (projectPath == null) {
+            return null;
+        }
+        if (buildPath != null && !buildPath.isBlank() && !":".equals(buildPath)) {
+            String compositeKey = ":".equals(projectPath) ? buildPath : buildPath + projectPath;
+            ModuleInfo composite = modulesByPath.get(compositeKey);
+            if (composite != null) {
+                return composite;
+            }
+        }
+        return modulesByPath.get(projectPath);
+    }
+
     private static void importIdeaFallback(
             ProjectConnection connection,
             WorkspaceContext context,
-            ImportProjectParams params
+            ImportProjectParams params,
+            CancellationToken cancellationToken
     ) throws Exception {
         ModelBuilder<IdeaProject> builder = connection.model(IdeaProject.class);
+        if (cancellationToken != null) {
+            builder.withCancellationToken(cancellationToken);
+        }
         builder.setStandardOutput(System.err);
         builder.setStandardError(System.err);
         if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
             builder.setJavaHome(Path.of(params.getJavaHome().trim()).toFile());
         }
+        List<String> fallbackArgs = new ArrayList<>();
         if (params != null && params.isOffline()) {
-            builder.withArguments("--offline");
+            fallbackArgs.add("--offline");
         }
+        appendGradleProperties(fallbackArgs, params);
+        if (!fallbackArgs.isEmpty()) {
+            builder.withArguments(fallbackArgs);
+        }
+        applyAndroidSdkEnvIfNeeded(builder, Path.of(context.getProjectRoot()));
         IdeaProject project = builder.get();
         if (project.getJavaLanguageSettings() != null
                 && project.getJavaLanguageSettings().getTargetBytecodeVersion() != null) {
@@ -916,6 +1044,48 @@ public class GradleProjectImporter implements ProjectImporter {
         }
         for (IdeaModule module : project.getModules()) {
             context.getModules().add(convertIdeaModule(module, Path.of(context.getProjectRoot())));
+        }
+        Map<String, ModuleInfo> byName = new LinkedHashMap<>();
+        for (ModuleInfo m : context.getModules()) {
+            byName.put(m.getName(), m);
+        }
+        for (ModuleInfo m : context.getModules()) {
+            for (DependencyInfo dep : m.getDependencies()) {
+                if ("project".equals(dep.getGroupId())) {
+                    ModuleInfo target = byName.get(dep.getArtifactId());
+                    if (target != null) {
+                        String scope = dep.getScope() != null ? dep.getScope() : "COMPILE";
+                        if ("COMPILE".equals(scope) || "PROVIDED".equals(scope)) {
+                            addAllUnique(m.getClasspath(), target.getClassesDirs());
+                            addAllUnique(m.getTestClasspath(), target.getClassesDirs());
+                            addAllUnique(m.getTestRuntimeClasspath(), target.getClassesDirs());
+                        }
+                        if ("COMPILE".equals(scope) || "RUNTIME".equals(scope)) {
+                            addAllUnique(m.getRuntimeClasspath(), target.getClassesDirs());
+                            addAllUnique(m.getTestRuntimeClasspath(), target.getClassesDirs());
+                        }
+                        if ("TEST".equals(scope)) {
+                            addAllUnique(m.getTestClasspath(), target.getClassesDirs());
+                            addAllUnique(m.getTestRuntimeClasspath(), target.getClassesDirs());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void appendGradleProperties(List<String> args, ImportProjectParams params) {
+        if (params == null || params.getProperties() == null || params.getProperties().isEmpty()) {
+            return;
+        }
+        List<String> keys = new ArrayList<>(params.getProperties().keySet());
+        keys.sort(String::compareTo);
+        for (String key : keys) {
+            if (key == null || key.isBlank()) {
+                continue;
+            }
+            String value = params.getProperties().get(key);
+            args.add("-P" + key.trim() + "=" + (value != null ? value : ""));
         }
     }
 
@@ -961,6 +1131,18 @@ public class GradleProjectImporter implements ProjectImporter {
                     .toPath().toAbsolutePath().normalize().toString());
         }
         for (IdeaDependency dependency : ideaModule.getDependencies()) {
+            if (dependency instanceof IdeaModuleDependency moduleDep) {
+                String scope = moduleDep.getScope() != null && moduleDep.getScope().getScope() != null
+                        ? moduleDep.getScope().getScope().toUpperCase(Locale.ROOT)
+                        : "COMPILE";
+                String targetName = moduleDep.getTargetModuleName();
+                if (targetName != null && !targetName.isBlank()) {
+                    DependencyInfo depInfo = new DependencyInfo("project", targetName, "", scope, null, null);
+                    depInfo.setConfigurationName(scope);
+                    module.getDependencies().add(depInfo);
+                }
+                continue;
+            }
             if (!(dependency instanceof IdeaSingleEntryLibraryDependency library)) {
                 continue;
             }
@@ -986,12 +1168,18 @@ public class GradleProjectImporter implements ProjectImporter {
             info.setConfigurationName(scope);
             module.getDependencies().add(info);
             if (binary != null && scope != null) {
-                if ("COMPILE".equals(scope) || "PROVIDED".equals(scope)
-                        || "TEST".equals(scope)) {
+                if ("COMPILE".equals(scope) || "PROVIDED".equals(scope)) {
                     module.getClasspath().add(binary);
+                    module.getTestClasspath().add(binary);
+                    module.getTestRuntimeClasspath().add(binary);
                 }
                 if ("COMPILE".equals(scope) || "RUNTIME".equals(scope)) {
                     module.getRuntimeClasspath().add(binary);
+                    module.getTestRuntimeClasspath().add(binary);
+                }
+                if ("TEST".equals(scope)) {
+                    module.getTestClasspath().add(binary);
+                    module.getTestRuntimeClasspath().add(binary);
                 }
             }
             if (source != null) {
@@ -1059,6 +1247,202 @@ public class GradleProjectImporter implements ProjectImporter {
         return jars;
     }
 
+    static boolean hasConfiguredAndroidSdk(Path projectRoot) {
+        if (readLocalPropertiesSdkDir(projectRoot) != null) {
+            return true;
+        }
+        for (String var : List.of("ANDROID_HOME", "ANDROID_SDK_ROOT")) {
+            String value = System.getenv(var);
+            if (value != null && !value.isBlank() && Files.isDirectory(Path.of(value.trim()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static Path detectAndroidSdkHome(Path projectRoot) {
+        if (hasConfiguredAndroidSdk(projectRoot)) {
+            return null;
+        }
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            for (String entry : pathEnv.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                if (entry == null || entry.isBlank()) {
+                    continue;
+                }
+                try {
+                    Path dir = Path.of(entry.trim()).toAbsolutePath().normalize();
+                    Path fileName = dir.getFileName();
+                    if (fileName != null && "platform-tools".equalsIgnoreCase(fileName.toString())) {
+                        Path parent = dir.getParent();
+                        if (isAndroidSdkDirectory(parent)) {
+                            return parent;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        String userHome = System.getProperty("user.home", "");
+        List<Path> candidates = new ArrayList<>();
+        if (!userHome.isBlank()) {
+            candidates.add(Path.of(userHome, "Android", "Sdk"));
+            candidates.add(Path.of(userHome, "Android"));
+            candidates.add(Path.of(userHome, "Library", "Android", "sdk"));
+        }
+        String localAppData = System.getenv("LOCALAPPDATA");
+        if (localAppData != null && !localAppData.isBlank()) {
+            candidates.add(Path.of(localAppData.trim(), "Android", "Sdk"));
+        }
+        for (Path candidate : candidates) {
+            if (isAndroidSdkDirectory(candidate)) {
+                return candidate.toAbsolutePath().normalize();
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAndroidSdkDirectory(Path dir) {
+        return dir != null
+                && Files.isDirectory(dir)
+                && (Files.isDirectory(dir.resolve("platforms"))
+                || Files.isDirectory(dir.resolve("platform-tools")));
+    }
+
+    private static Path readLocalPropertiesSdkDir(Path projectRoot) {
+        if (projectRoot == null) {
+            return null;
+        }
+        Path localProps = projectRoot.resolve("local.properties");
+        if (!Files.isRegularFile(localProps)) {
+            return null;
+        }
+        try (InputStream in = Files.newInputStream(localProps)) {
+            java.util.Properties props = new java.util.Properties();
+            props.load(in);
+            String sdkDir = props.getProperty("sdk.dir");
+            if (sdkDir != null && !sdkDir.isBlank()) {
+                Path candidate = Path.of(sdkDir.trim()).toAbsolutePath().normalize();
+                if (Files.isDirectory(candidate)) {
+                    return candidate;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static void preservePreviousKotlinDslScriptsIfMissing(Path normalizedRoot, WorkspaceContext context) {
+        if (!hasKotlinDslScripts(normalizedRoot)) {
+            return;
+        }
+        Optional<WorkspaceContext> prevGood = WorkspaceSnapshotCache.tryLoadLastKnownGood("gradle", normalizedRoot);
+        if (prevGood.isEmpty() || prevGood.get().getKotlinDslScripts().isEmpty()) {
+            return;
+        }
+        Map<String, KotlinDslScriptInfo> prevScripts = prevGood.get().getKotlinDslScripts();
+        Map<String, KotlinDslScriptInfo> currentScripts = context.getKotlinDslScripts();
+        if (currentScripts.isEmpty()) {
+            currentScripts.putAll(prevScripts);
+            addAllUnique(context.getScriptClasspath(), prevGood.get().getScriptClasspath());
+            System.err.println("[kb-gradle-server] Preserved " + prevScripts.size()
+                    + " last-known-good KotlinDslScriptModel entry(s) after script model refresh failed");
+            return;
+        }
+        int preserved = 0;
+        for (Map.Entry<String, KotlinDslScriptInfo> entry : prevScripts.entrySet()) {
+            KotlinDslScriptInfo prevInfo = entry.getValue();
+            if (prevInfo == null || prevInfo.getClassPath().isEmpty()) {
+                continue;
+            }
+            KotlinDslScriptInfo curInfo = currentScripts.get(entry.getKey());
+            if (curInfo == null || curInfo.getClassPath().isEmpty()) {
+                currentScripts.put(entry.getKey(), prevInfo);
+                addAllUnique(context.getScriptClasspath(), prevInfo.getClassPath());
+                preserved++;
+            }
+        }
+        if (preserved > 0) {
+            System.err.println("[kb-gradle-server] Preserved " + preserved
+                    + " last-known-good KotlinDslScriptModel entry(s) with usable classpath");
+        }
+    }
+
+    static boolean isLikelyAndroidProject(Path projectRoot) {
+        if (projectRoot == null || !Files.isDirectory(projectRoot)) {
+            return false;
+        }
+        Set<String> ignored = Set.of(".git", ".gradle", "build", "node_modules", "out", "target");
+        Set<String> scriptNames = Set.of(
+                "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+                "libs.versions.toml"
+        );
+        boolean[] found = {false};
+        try {
+            Files.walkFileTree(projectRoot, java.util.Collections.emptySet(), 3, new java.nio.file.SimpleFileVisitor<>() {
+                @Override
+                public java.nio.file.FileVisitResult preVisitDirectory(
+                        Path dir, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    if (!dir.equals(projectRoot) && dir.getFileName() != null
+                            && ignored.contains(dir.getFileName().toString())) {
+                        return java.nio.file.FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFile(
+                        Path file, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    Path namePath = file.getFileName();
+                    if (namePath == null) {
+                        return java.nio.file.FileVisitResult.CONTINUE;
+                    }
+                    String name = namePath.toString();
+                    if ("AndroidManifest.xml".equals(name)) {
+                        found[0] = true;
+                        return java.nio.file.FileVisitResult.TERMINATE;
+                    }
+                    if (scriptNames.contains(name)) {
+                        try {
+                            String content = Files.readString(file);
+                            if (content.contains("com.android.")
+                                    || content.contains("id(\"android\")")
+                                    || content.contains("com.google.gms")) {
+                                found[0] = true;
+                                return java.nio.file.FileVisitResult.TERMINATE;
+                            }
+                        } catch (Exception ignoredEx) {
+                        }
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFileFailed(Path file, java.io.IOException exc) {
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (Exception ignoredEx) {
+            return false;
+        }
+        return found[0];
+    }
+
+    private static void applyAndroidSdkEnvIfNeeded(ConfigurableLauncher<?> launcher, Path projectRoot) {
+        if (!isLikelyAndroidProject(projectRoot)) {
+            return;
+        }
+        Path detected = detectAndroidSdkHome(projectRoot);
+        if (detected == null) {
+            return;
+        }
+        Map<String, String> env = new LinkedHashMap<>(System.getenv());
+        env.put("ANDROID_HOME", detected.toString());
+        env.put("ANDROID_SDK_ROOT", detected.toString());
+        System.err.println("[kb-gradle-server] Auto-detected Android SDK: " + detected);
+        launcher.setEnvironmentVariables(env);
+    }
+
     private static Path resolveGradleUserHome(ImportProjectParams params) {
         if (params != null && params.getGradleUserHome() != null
                 && !params.getGradleUserHome().isBlank()) {
@@ -1071,6 +1455,9 @@ public class GradleProjectImporter implements ProjectImporter {
         return Path.of(System.getProperty("user.home"), ".gradle");
     }
 
+    private static final java.util.regex.Pattern WRAPPER_VERSION_PATTERN =
+            java.util.regex.Pattern.compile("gradle-([0-9]+(?:\\.[0-9]+)+(?:-[A-Za-z0-9.]+)?)-(?:bin|all)\\.zip");
+
     private static String readWrapperGradleVersion(Path rootDir) {
         Path properties = rootDir.resolve("gradle/wrapper/gradle-wrapper.properties");
         if (!Files.isRegularFile(properties)) {
@@ -1079,11 +1466,9 @@ public class GradleProjectImporter implements ProjectImporter {
         try {
             for (String line : Files.readString(properties).split("\\R")) {
                 if (line.trim().startsWith("distributionUrl=")) {
-                    int index = line.indexOf("gradle-");
-                    if (index >= 0) {
-                        String rest = line.substring(index + "gradle-".length());
-                        int dash = rest.indexOf('-');
-                        return dash > 0 ? rest.substring(0, dash) : null;
+                    java.util.regex.Matcher matcher = WRAPPER_VERSION_PATTERN.matcher(line);
+                    if (matcher.find()) {
+                        return matcher.group(1);
                     }
                 }
             }

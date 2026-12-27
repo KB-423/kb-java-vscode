@@ -84,6 +84,63 @@ class KbJvmLanguageServerTest {
         server.shutdown().get(5, TimeUnit.SECONDS);
     }
 
+    @Test
+    @DisplayName("kb-jvm-server: kb/listJdkEntries lists JRT modules and java.base entries")
+    @SuppressWarnings("unchecked")
+    void listJdkEntriesReturnsModulesAndJavaBaseClasses() throws Exception {
+        KbJvmLanguageServer server = new KbJvmLanguageServer(false);
+        Map<String, Object> modulesRes = server.listJdkEntries(Map.of()).get(10, TimeUnit.SECONDS);
+        assertNotNull(modulesRes.get("jdkVersion"));
+        assertNotNull(modulesRes.get("javaHome"));
+        List<String> modules = (List<String>) modulesRes.get("modules");
+        assertNotNull(modules);
+        assertTrue(modules.contains("java.base"), "Expected java.base in JDK modules, got: " + modules);
+
+        Map<String, Object> baseRes = server.listJdkEntries(Map.of("module", "java.base")).get(15, TimeUnit.SECONDS);
+        assertEquals("java.base", baseRes.get("module"));
+        List<String> entries = (List<String>) baseRes.get("entries");
+        assertNotNull(entries);
+        assertTrue(entries.contains("java/lang/String.class"), "Expected java/lang/String.class in java.base entries");
+
+        Map<String, Object> classifiedRes = server.listJdkEntries(Map.of(
+                "module", "java.base",
+                "classify", List.of(
+                        "java/lang/String.class",
+                        "java/lang/Runnable.class",
+                        "java/lang/Override.class",
+                        "java/time/Month.class",
+                        "java/lang/Number.class",
+                        "module-info.class"
+                )
+        )).get(15, TimeUnit.SECONDS);
+        Map<String, String> kinds = (Map<String, String>) classifiedRes.get("classKinds");
+        assertNotNull(kinds);
+        assertEquals("class", kinds.get("java/lang/String.class"));
+        assertEquals("interface", kinds.get("java/lang/Runnable.class"));
+        assertEquals("annotation", kinds.get("java/lang/Override.class"));
+        assertEquals("enum", kinds.get("java/time/Month.class"));
+        assertEquals("abstractClass", kinds.get("java/lang/Number.class"));
+        assertEquals("unknown", kinds.get("module-info.class"));
+    }
+
+    @Test
+    @DisplayName("kb-jvm-server: KDocElementTypes and reflective ASTNode constructors survive R8 shrinking")
+    void kdocElementTypesSurviveShrinking() throws Exception {
+        Class<?> astNodeClass = Class.forName("com.intellij.lang.ASTNode");
+        Class<?> kdocTypes = Class.forName("org.jetbrains.kotlin.kdoc.parser.KDocElementTypes");
+        assertNotNull(kdocTypes.getField("KDOC_SECTION").get(null));
+        assertNotNull(kdocTypes.getField("KDOC_TAG").get(null));
+        assertNotNull(kdocTypes.getField("KDOC_NAME").get(null));
+        for (String psiName : List.of(
+                "org.jetbrains.kotlin.kdoc.psi.impl.KDocSection",
+                "org.jetbrains.kotlin.kdoc.psi.impl.KDocTag",
+                "org.jetbrains.kotlin.kdoc.psi.impl.KDocLink",
+                "org.jetbrains.kotlin.kdoc.psi.impl.KDocName"
+        )) {
+            assertNotNull(Class.forName(psiName).getConstructor(astNodeClass), "Missing ASTNode ctor on " + psiName);
+        }
+    }
+
     private static final class DummyPlugin implements LanguagePlugin {
         private final String id;
         private final Set<String> langs;
@@ -200,5 +257,51 @@ class KbJvmLanguageServerTest {
         public List<VirtualJavaStub> provideJavaStubs(String workspaceId, String moduleName) {
             return stubs;
         }
+    }
+
+    @Test
+    void inMemoryDocumentStoreIgnoresOutOfBoundsIncrementalEditAndDoesNotResurrectClosedDoc() {
+        InMemoryDocumentStore store = new InMemoryDocumentStore();
+        java.net.URI uri = java.net.URI.create("file:///tmp/Demo.java");
+        String original = "class Demo {\n    int x = 1;\n}\n";
+        store.open(uri, "java", original);
+
+        org.eclipse.lsp4j.TextDocumentContentChangeEvent outOfBounds = new org.eclipse.lsp4j.TextDocumentContentChangeEvent(
+                new org.eclipse.lsp4j.Range(new org.eclipse.lsp4j.Position(99, 0), new org.eclipse.lsp4j.Position(99, 5)),
+                "corrupt"
+        );
+        store.applyChanges(uri, List.of(outOfBounds));
+        assertEquals(original, store.getOpenContent(uri).orElseThrow(),
+                "Out-of-bounds incremental edit must not overwrite entire document");
+
+        store.close(uri);
+        store.applyChanges(uri, List.of(new org.eclipse.lsp4j.TextDocumentContentChangeEvent("resurrected")));
+        assertTrue(store.getOpenContent(uri).isEmpty(),
+                "didChange after didClose must not resurrect closed document");
+    }
+
+    @Test
+    void listJdkEntriesRejectsPathTraversal() throws Exception {
+        KbJvmLanguageServer server = new KbJvmLanguageServer(false);
+        var traversalMod = server.listJdkEntries(java.util.Map.of("module", "../java.base")).get();
+        assertEquals(List.of(), traversalMod.get("entries"));
+
+        var traversalClassify = server.listJdkEntries(java.util.Map.of(
+                "module", "java.base",
+                "classify", List.of("../java.logging/java/util/logging/Logger.class")
+        )).get();
+        @SuppressWarnings("unchecked")
+        var kinds = (java.util.Map<String, String>) traversalClassify.get("classKinds");
+        assertEquals("unknown", kinds.get("../java.logging/java/util/logging/Logger.class"));
+    }
+
+    @Test
+    void unifiedServicesHandleNullParamsAndDocumentChanges() throws Exception {
+        KbJvmLanguageServer server = new KbJvmLanguageServer(false);
+        var tds = server.getTextDocumentService();
+        assertTrue(tds.completion(null).get().isLeft());
+        assertTrue(tds.references(null).get().isEmpty());
+        assertTrue(tds.implementation(null).get().isLeft());
+        assertNotNull(tds.rename(null).get());
     }
 }

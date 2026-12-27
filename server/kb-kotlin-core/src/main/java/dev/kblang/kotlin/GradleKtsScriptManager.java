@@ -120,15 +120,7 @@ final class GradleKtsScriptManager {
             return new ResolvedScriptDef(cached.definition(), cached.gradleBacked());
         }
 
-        // Evict stale entries for the same template family when classpath changes on re-sync
-        cache.entrySet().removeIf(entry -> {
-            if (entry.getKey().startsWith(candidates[0] + "|")) {
-                entry.getValue().closeQuietly();
-                return true;
-            }
-            return false;
-        });
-
+        URLClassLoader classLoader = null;
         try {
             List<URL> urls = new ArrayList<>(safeClasspath.size());
             for (File f : safeClasspath) {
@@ -137,11 +129,12 @@ final class GradleKtsScriptManager {
                 }
             }
 
-            URLClassLoader classLoader = new URLClassLoader(
+            classLoader = new URLClassLoader(
                     urls.toArray(URL[]::new),
                     ScriptDefinition.class.getClassLoader()
             );
-            Class<?> templateClass = urls.isEmpty() ? null : loadFirstAvailable(classLoader, candidates);
+            final URLClassLoader activeClassLoader = classLoader;
+            Class<?> templateClass = urls.isEmpty() ? null : loadFirstAvailable(activeClassLoader, candidates);
             boolean gradleBacked = templateClass != null;
             if (templateClass == null) {
                 templateClass = kotlin.script.templates.standard.ScriptTemplateWithArgs.class;
@@ -157,7 +150,7 @@ final class GradleKtsScriptManager {
                     return type.getFromClass();
                 }
                 try {
-                    Class<?> loaded = classLoader.loadClass(type.getTypeName());
+                    Class<?> loaded = activeClassLoader.loadClass(type.getTypeName());
                     return JvmClassMappingKt.getKotlinClass(loaded);
                 } catch (ClassNotFoundException e) {
                     if (fallbackGetter != null) {
@@ -170,7 +163,7 @@ final class GradleKtsScriptManager {
                     new ScriptingHostConfiguration[]{baseHost},
                     builder -> {
                         var jvm = JvmScriptingHostConfigurationKt.getJvm(builder);
-                        jvm.put(JvmScriptingHostConfigurationKt.getBaseClassLoader(jvm), classLoader);
+                        jvm.put(JvmScriptingHostConfigurationKt.getBaseClassLoader(jvm), activeClassLoader);
                         builder.put(HostConfigurationKt.getGetScriptingClass(builder), customGetter);
                         return Unit.INSTANCE;
                     }
@@ -234,6 +227,8 @@ final class GradleKtsScriptManager {
                     }
             );
 
+            final boolean isSettingsDef = candidates == SETTINGS_TEMPLATES;
+            final boolean isInitDef = candidates == INIT_TEMPLATES;
             ScriptDefinition def = new ScriptDefinition.FromConfigurations(
                     hostConfig,
                     refinedConfig,
@@ -242,12 +237,25 @@ final class GradleKtsScriptManager {
                 @Override
                 public boolean isScript(SourceCode file) {
                     String name = file != null ? file.getName() : null;
-                    return name != null && name.endsWith(".gradle.kts");
+                    if (name == null || !name.endsWith(".gradle.kts")) {
+                        return false;
+                    }
+                    String fileName = name.contains("/") ? name.substring(name.lastIndexOf('/') + 1) : name;
+                    if (isSettingsDef) {
+                        return "settings.gradle.kts".equals(fileName) || fileName.endsWith(".settings.gradle.kts");
+                    }
+                    if (isInitDef) {
+                        return "init.gradle.kts".equals(fileName) || fileName.endsWith(".init.gradle.kts");
+                    }
+                    return !"settings.gradle.kts".equals(fileName)
+                            && !fileName.endsWith(".settings.gradle.kts")
+                            && !"init.gradle.kts".equals(fileName)
+                            && !fileName.endsWith(".init.gradle.kts");
                 }
 
                 @Override
                 public ClassLoader getContextClassLoader() {
-                    return classLoader;
+                    return activeClassLoader;
                 }
 
                 @Override
@@ -281,9 +289,18 @@ final class GradleKtsScriptManager {
                 }
             };
 
-            cache.put(cacheKey, new CachedScriptDef(cacheKey, classLoader, def, gradleBacked));
+            cache.put(cacheKey, new CachedScriptDef(cacheKey, activeClassLoader, def, gradleBacked));
             return new ResolvedScriptDef(def, gradleBacked);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (e instanceof Error && !(e instanceof LinkageError)) {
+                throw (Error) e;
+            }
+            if (classLoader != null) {
+                try {
+                    classLoader.close();
+                } catch (IOException ignored) {
+                }
+            }
             System.err.println("[kb-kotlin-server] Failed to build Gradle ScriptDefinition for "
                     + targetUri + ": " + e.getMessage());
             return null;
@@ -313,7 +330,7 @@ final class GradleKtsScriptManager {
         for (String name : names) {
             try {
                 return loader.loadClass(name);
-            } catch (ClassNotFoundException ignored) {
+            } catch (ClassNotFoundException | LinkageError ignored) {
             }
         }
         return null;
@@ -328,6 +345,10 @@ final class GradleKtsScriptManager {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             for (File f : classpath) {
                 md.update(f.getAbsolutePath().getBytes(StandardCharsets.UTF_8));
+                md.update((byte) ':');
+                md.update(Long.toString(f.length()).getBytes(StandardCharsets.UTF_8));
+                md.update((byte) ':');
+                md.update(Long.toString(f.lastModified()).getBytes(StandardCharsets.UTF_8));
                 md.update((byte) '|');
             }
             if (implicitImports != null) {

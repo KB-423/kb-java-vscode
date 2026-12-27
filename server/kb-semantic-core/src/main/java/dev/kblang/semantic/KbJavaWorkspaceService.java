@@ -49,9 +49,37 @@ public class KbJavaWorkspaceService implements WorkspaceService {
             JavaCodeFormatter.updateFromConfigurationMap(formatMap);
         }
         String javaHome = extractJavaHomeConfig(params.getSettings());
-        if (javaHome != null && compilerEngine.setConfiguredJavaHome(javaHome)) {
+        boolean shouldRecheck = javaHome != null && compilerEngine.setConfiguredJavaHome(javaHome);
+        String paramNamesMode = extractInlayHintsParameterNames(params.getSettings());
+        if (paramNamesMode != null && compilerEngine.setInlayHintsParameterNames(paramNamesMode)) {
+            shouldRecheck = true;
+        }
+        if (shouldRecheck) {
             textDocumentService.recheckOpenDocuments();
         }
+    }
+
+    private static String extractInlayHintsParameterNames(Object settings) {
+        if (settings instanceof JsonObject root) {
+            JsonObject cur = root;
+            if (cur.has("kb") && cur.get("kb").isJsonObject()) cur = cur.getAsJsonObject("kb");
+            if (cur.has("java") && cur.get("java").isJsonObject()) cur = cur.getAsJsonObject("java");
+            if (cur.has("inlayHints") && cur.get("inlayHints").isJsonObject()) {
+                JsonObject hints = cur.getAsJsonObject("inlayHints");
+                if (hints.has("parameterNames") && hints.get("parameterNames").isJsonPrimitive()) {
+                    return hints.get("parameterNames").getAsString();
+                }
+            }
+        } else if (settings instanceof Map<?, ?> map) {
+            Object cur = map;
+            if (cur instanceof Map<?, ?> m && m.get("kb") instanceof Map<?, ?> kb) cur = kb;
+            if (cur instanceof Map<?, ?> m && m.get("java") instanceof Map<?, ?> java) cur = java;
+            if (cur instanceof Map<?, ?> m && m.get("inlayHints") instanceof Map<?, ?> hints
+                    && hints.get("parameterNames") instanceof String s) {
+                return s;
+            }
+        }
+        return null;
     }
 
     private static String extractJavaHomeConfig(Object settings) {

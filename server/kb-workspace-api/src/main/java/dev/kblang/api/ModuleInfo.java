@@ -292,12 +292,16 @@ public class ModuleInfo {
                 && Objects.equals(classesDirs, that.classesDirs)
                 && Objects.equals(testClassesDirs, that.testClassesDirs)
                 && Objects.equals(resourcesDir, that.resourcesDir)
+                && Objects.equals(annotationProcessorPath, that.annotationProcessorPath)
+                && Objects.equals(tasks, that.tasks)
+                && Objects.equals(dependencies, that.dependencies)
                 && Objects.equals(plugins, that.plugins)
                 && Objects.equals(diagnostics, that.diagnostics)
                 && Objects.equals(activeVariant, that.activeVariant)
                 && Objects.equals(availableVariants, that.availableVariants)
                 && Objects.equals(languages, that.languages)
-                && Objects.equals(outputDir, that.outputDir);
+                && Objects.equals(outputDir, that.outputDir)
+                && Objects.equals(groovyDsl, that.groovyDsl);
     }
 
     @Override
@@ -321,12 +325,16 @@ public class ModuleInfo {
                 classesDirs,
                 testClassesDirs,
                 resourcesDir,
+                annotationProcessorPath,
+                tasks,
+                dependencies,
                 plugins,
                 diagnostics,
                 activeVariant,
                 availableVariants,
                 languages,
-                outputDir
+                outputDir,
+                groovyDsl
         );
     }
 }

@@ -38,8 +38,11 @@ public class WorkspaceIndex {
     }
 
     public void removeWorkspace(String workspaceId) {
-        if (workspaceId != null) {
-            workspaces.remove(workspaceId);
+        if (workspaceId != null && workspaces.remove(workspaceId) != null) {
+            jarToSourceJar.clear();
+            for (WorkspaceContext remaining : workspaces.values()) {
+                indexSourceJars(remaining);
+            }
         }
     }
 
@@ -134,9 +137,18 @@ public class WorkspaceIndex {
         Set<Path> cp = new LinkedHashSet<>();
         addExistingPaths(module.getClasspath(), cp);
         addExistingPaths(module.getClassesDirs(), cp);
+        if (module.getOutputDir() != null) {
+            addExistingPaths(List.of(module.getOutputDir()), cp);
+        }
         if (test) {
             addExistingPaths(module.getTestClasspath(), cp);
             addExistingPaths(module.getTestClassesDirs(), cp);
+        }
+        for (ModuleInfo dependency : projectDependencies(context, module)) {
+            addExistingPaths(dependency.getClassesDirs(), cp);
+            if (dependency.getOutputDir() != null) {
+                addExistingPaths(List.of(dependency.getOutputDir()), cp);
+            }
         }
         return new ArrayList<>(cp);
     }
@@ -219,6 +231,7 @@ public class WorkspaceIndex {
         Set<Path> paths = new LinkedHashSet<>();
         addExistingPaths(module.getAnnotationProcessorPath(), paths);
         addExistingPaths(module.getClasspath(), paths);
+        addExistingPaths(module.getTestClasspath(), paths);
         for (ModuleInfo dependency : projectDependencies(context, module)) {
             addExistingPaths(dependency.getAnnotationProcessorPath(), paths);
             addExistingPaths(dependency.getClasspath(), paths);
@@ -360,8 +373,15 @@ public class WorkspaceIndex {
                 Path root = Path.of(module.getRootDir());
                 addExistingDirs(List.of(
                         root.resolve("target/generated-sources/annotations").toString(),
+                        root.resolve("build/generated/sources/annotationProcessor/java/main").toString()
+                ), roots);
+            }
+            if (module.getTestGeneratedSourceRoots() != null && !module.getTestGeneratedSourceRoots().isEmpty()) {
+                addExistingDirs(module.getTestGeneratedSourceRoots(), roots);
+            } else if (module.getRootDir() != null) {
+                Path root = Path.of(module.getRootDir());
+                addExistingDirs(List.of(
                         root.resolve("target/generated-test-sources/test-annotations").toString(),
-                        root.resolve("build/generated/sources/annotationProcessor/java/main").toString(),
                         root.resolve("build/generated/sources/annotationProcessor/java/test").toString()
                 ), roots);
             }
@@ -395,8 +415,15 @@ public class WorkspaceIndex {
                 Path root = Path.of(module.getRootDir());
                 collectFromRoots(List.of(
                         root.resolve("target/generated-sources/annotations").toString(),
+                        root.resolve("build/generated/sources/annotationProcessor/java/main").toString()
+                ), files);
+            }
+            if (module.getTestGeneratedSourceRoots() != null && !module.getTestGeneratedSourceRoots().isEmpty()) {
+                collectFromRoots(module.getTestGeneratedSourceRoots(), files);
+            } else if (module.getRootDir() != null) {
+                Path root = Path.of(module.getRootDir());
+                collectFromRoots(List.of(
                         root.resolve("target/generated-test-sources/test-annotations").toString(),
-                        root.resolve("build/generated/sources/annotationProcessor/java/main").toString(),
                         root.resolve("build/generated/sources/annotationProcessor/java/test").toString()
                 ), files);
             }
@@ -406,11 +433,17 @@ public class WorkspaceIndex {
 
     public List<Path> collectClasspath(WorkspaceContext context) {
         Set<Path> cp = new LinkedHashSet<>();
-        if (context == null) {
+        if (context == null || context.getModules() == null) {
             return List.of();
         }
         for (ModuleInfo module : context.getModules()) {
+            if (module == null || module.getClasspath() == null) {
+                continue;
+            }
             for (String entry : module.getClasspath()) {
+                if (entry == null || entry.isBlank()) {
+                    continue;
+                }
                 Path p = Path.of(entry);
                 if (Files.exists(p)) {
                     cp.add(p.toAbsolutePath().normalize());
@@ -434,11 +467,19 @@ public class WorkspaceIndex {
                     }
                 }
             }
-            // Also include classpath JARs so compileOnly/provided Lombok & APT JARs are discovered
+            // Also include classpath & testClasspath JARs so compileOnly/testCompileOnly/provided Lombok & APT JARs are discovered
             for (String entry : module.getClasspath()) {
                 Path p = Path.of(entry);
                 if (Files.exists(p)) {
                     ap.add(p.toAbsolutePath().normalize());
+                }
+            }
+            if (module.getTestClasspath() != null) {
+                for (String entry : module.getTestClasspath()) {
+                    Path p = Path.of(entry);
+                    if (Files.exists(p)) {
+                        ap.add(p.toAbsolutePath().normalize());
+                    }
                 }
             }
         }
@@ -492,6 +533,14 @@ public class WorkspaceIndex {
                         Path cp = Path.of(cpStr).toAbsolutePath().normalize();
                         if (cp.getFileName().toString().equals(expectedBinName)) {
                             jarToSourceJar.put(cp.toString(), srcJar);
+                        }
+                    }
+                    if (module.getTestClasspath() != null) {
+                        for (String cpStr : module.getTestClasspath()) {
+                            Path cp = Path.of(cpStr).toAbsolutePath().normalize();
+                            if (cp.getFileName().toString().equals(expectedBinName)) {
+                                jarToSourceJar.put(cp.toString(), srcJar);
+                            }
                         }
                     }
                 }

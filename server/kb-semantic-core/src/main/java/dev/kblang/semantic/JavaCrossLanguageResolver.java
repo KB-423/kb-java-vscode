@@ -143,11 +143,30 @@ final class JavaCrossLanguageResolver {
             }
 
             Pattern tokenPattern = Pattern.compile("\\b" + Pattern.quote(targetToken) + "\\b");
+            boolean inBlockComment = false;
             for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
                 String rawLine = lines[lineIdx];
                 String trimmed = rawLine.trim();
-                if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*") || trimmed.startsWith("package ")) {
+                if (inBlockComment) {
+                    int endIdx = rawLine.indexOf("*/");
+                    if (endIdx < 0) {
+                        continue;
+                    }
+                    inBlockComment = false;
+                    rawLine = " ".repeat(endIdx + 2) + rawLine.substring(endIdx + 2);
+                    trimmed = rawLine.trim();
+                }
+                if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("package ")) {
                     continue;
+                }
+                if (trimmed.startsWith("/*")) {
+                    int endIdx = rawLine.indexOf("*/", rawLine.indexOf("/*") + 2);
+                    if (endIdx < 0) {
+                        inBlockComment = true;
+                        continue;
+                    }
+                    rawLine = " ".repeat(endIdx + 2) + rawLine.substring(endIdx + 2);
+                    trimmed = rawLine.trim();
                 }
                 if (trimmed.startsWith("import ")) {
                     // Only include exact matching import if type-only or static member import
@@ -174,24 +193,26 @@ final class JavaCrossLanguageResolver {
                     if (isInsideStringOrComment(rawLine, start)) {
                         continue;
                     }
-                    if (!includeDeclaration && isDeclarationSite(rawLine, start, isTypeOnly)) {
+                    boolean isDecl = isDeclarationSite(rawLine, start, isTypeOnly);
+                    if (!includeDeclaration && isDecl) {
                         continue;
                     }
                     if (isTypeOnly) {
                         results.add(new Location(fileUri.toString(),
                                 new Range(new Position(lineIdx, start), new Position(lineIdx, end))));
                     } else {
-                        // Match Type.member, static-imported member(, or method call/override
+                        // Match Type.member, static-imported member(, or method call/declaration
                         boolean qualified = start > 0 && rawLine.charAt(start - 1) == '.';
                         boolean staticImported = symbolFqn.equals(header.staticImports.get(memberName))
                                 || header.staticWildcardImports.contains(symbolFqn);
                         boolean isCallOrDecl = end < rawLine.length() && rawLine.substring(end).stripLeading().startsWith("(");
-                        if (qualified || (staticImported && isCallOrDecl)) {
+                        if (qualified || (staticImported && isCallOrDecl) || (includeDeclaration && isDecl)) {
                             results.add(new Location(fileUri.toString(),
                                     new Range(new Position(lineIdx, start), new Position(lineIdx, end))));
                         }
                     }
                 }
+                inBlockComment = updateBlockCommentState(lines[lineIdx], false);
             }
         }
         return results;
@@ -222,30 +243,171 @@ final class JavaCrossLanguageResolver {
                 continue;
             }
 
+            boolean inBlockComment = false;
             for (int i = 0; i < lines.length; i++) {
-                Matcher m = implPattern.matcher(lines[i]);
-                if (m.find()) {
+                String line = lines[i];
+                if (inBlockComment) {
+                    int endIdx = line.indexOf("*/");
+                    if (endIdx < 0) {
+                        continue;
+                    }
+                    inBlockComment = false;
+                    line = " ".repeat(endIdx + 2) + line.substring(endIdx + 2);
+                }
+                if (line.trim().startsWith("//")) {
+                    continue;
+                }
+                if (!line.contains("{") && line.matches(".*\\b(?:class|enum|record|interface)\\s+[A-Za-z_$][\\w$]*.*")) {
+                    // Join multi-line type declaration header up to `{`
+                    StringBuilder joined = new StringBuilder(line);
+                    int k = i + 1;
+                    while (k < lines.length && k <= i + 6 && joined.indexOf("{") < 0 && !lines[k].contains(";")) {
+                        joined.append(' ').append(lines[k].trim());
+                        k++;
+                    }
+                    Matcher jm = implPattern.matcher(joined.toString());
+                    if (jm.find()) {
+                        int bodyStartLine = Math.max(i, k - 1);
+                        if (sym.isTypeOnly()) {
+                            int nameCol = lines[i].indexOf(jm.group(1));
+                            int col = Math.max(0, nameCol);
+                            results.add(new Location(fileUri.toString(),
+                                    new Range(new Position(i, col), new Position(i, col + jm.group(1).length()))));
+                        } else {
+                            findMethodImplementationInBody(fileUri, lines, bodyStartLine, memberName, results);
+                        }
+                    }
+                    i = bodyStartLineIndex(i, k, lines, joined.toString());
+                    inBlockComment = updateBlockCommentState(lines[i], false);
+                    continue;
+                }
+                Matcher m = implPattern.matcher(line);
+                if (m.find() && !isInsideStringOrComment(line, m.start())) {
                     if (sym.isTypeOnly()) {
                         results.add(new Location(fileUri.toString(),
                                 new Range(new Position(i, m.start(1)), new Position(i, m.end(1)))));
                     } else {
-                        Pattern methodPattern = Pattern.compile("\\b" + Pattern.quote(memberName) + "\\s*\\(");
-                        for (int j = i + 1; j < lines.length; j++) {
-                            String ml = lines[j];
-                            if (ml.trim().startsWith("//") || ml.trim().startsWith("*")) continue;
-                            Matcher mm = methodPattern.matcher(ml);
-                            if (mm.find() && !ml.contains(";")) {
-                                int nameStart = mm.start();
-                                results.add(new Location(fileUri.toString(),
-                                        new Range(new Position(j, nameStart), new Position(j, nameStart + memberName.length()))));
-                                break;
-                            }
+                        findMethodImplementationInBody(fileUri, lines, i, memberName, results);
+                    }
+                }
+                inBlockComment = updateBlockCommentState(lines[i], false);
+            }
+        }
+        return results;
+    }
+
+    private static int bodyStartLineIndex(int i, int k, String[] lines, String joined) {
+        return joined.indexOf("{") >= 0 ? Math.max(i, k - 1) : i;
+    }
+
+    private static void findMethodImplementationInBody(
+            URI fileUri,
+            String[] lines,
+            int declLineIdx,
+            String memberName,
+            List<Location> results
+    ) {
+        Pattern methodPattern = Pattern.compile("\\b" + Pattern.quote(memberName) + "\\s*\\(");
+        int braceDepth = 0;
+        boolean seenOpenBrace = false;
+        boolean inBlockComment = false;
+        for (int j = declLineIdx; j < lines.length; j++) {
+            String ml = lines[j];
+            if (j > declLineIdx) {
+                if (inBlockComment) {
+                    int endIdx = ml.indexOf("*/");
+                    if (endIdx < 0) {
+                        continue;
+                    }
+                    inBlockComment = false;
+                    ml = " ".repeat(endIdx + 2) + ml.substring(endIdx + 2);
+                }
+                if (!ml.trim().startsWith("//")) {
+                    Matcher mm = methodPattern.matcher(ml);
+                    if (mm.find() && !isInsideStringOrComment(ml, mm.start())) {
+                        String afterMatch = ml.substring(mm.end());
+                        int semiIdx = afterMatch.indexOf(';');
+                        int braceIdx = afterMatch.indexOf('{');
+                        boolean hasBody = braceIdx >= 0 || semiIdx < 0;
+                        if (hasBody && !ml.contains(" abstract ")) {
+                            int nameStart = mm.start();
+                            results.add(new Location(fileUri.toString(),
+                                    new Range(new Position(j, nameStart), new Position(j, nameStart + memberName.length()))));
+                            break;
                         }
                     }
                 }
             }
+            for (int c = 0; c < ml.length(); c++) {
+                char ch = ml.charAt(c);
+                if (ch == '/' && c + 1 < ml.length() && ml.charAt(c + 1) == '/') {
+                    break;
+                }
+                if (ch == '/' && c + 1 < ml.length() && ml.charAt(c + 1) == '*') {
+                    int close = ml.indexOf("*/", c + 2);
+                    if (close >= 0) {
+                        c = close + 1;
+                    } else {
+                        inBlockComment = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (ch == '{' && !isInsideStringOrComment(ml, c)) {
+                    braceDepth++;
+                    seenOpenBrace = true;
+                } else if (ch == '}' && !isInsideStringOrComment(ml, c)) {
+                    braceDepth--;
+                }
+            }
+            if (seenOpenBrace && braceDepth <= 0) {
+                break;
+            }
         }
-        return results;
+    }
+
+    private static boolean updateBlockCommentState(String line, boolean currentlyInBlock) {
+        boolean inBlock = currentlyInBlock;
+        boolean inStr = false;
+        boolean inChar = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            char next = i + 1 < line.length() ? line.charAt(i + 1) : '\0';
+            if (inBlock) {
+                if (c == '*' && next == '/') {
+                    inBlock = false;
+                    i++;
+                }
+                continue;
+            }
+            if (inStr) {
+                if (c == '\\' && i + 1 < line.length()) {
+                    i++;
+                    continue;
+                }
+                if (c == '"') inStr = false;
+                continue;
+            }
+            if (inChar) {
+                if (c == '\\' && i + 1 < line.length()) {
+                    i++;
+                    continue;
+                }
+                if (c == '\'') inChar = false;
+                continue;
+            }
+            if (c == '/' && next == '/') {
+                break;
+            }
+            if (c == '/' && next == '*') {
+                inBlock = true;
+                i++;
+                continue;
+            }
+            if (c == '"') inStr = true;
+            else if (c == '\'') inChar = true;
+        }
+        return inBlock;
     }
 
     private static boolean isFileReferencingSymbol(
@@ -270,7 +432,9 @@ final class JavaCrossLanguageResolver {
             if (ws.getModules() == null) continue;
             for (ModuleInfo mod : ws.getModules()) {
                 addRoots(files, mod.getSourceRoots());
+                addRoots(files, mod.getGeneratedSourceRoots());
                 addRoots(files, mod.getTestSourceRoots());
+                addRoots(files, mod.getTestGeneratedSourceRoots());
             }
         }
         return new ArrayList<>(files);
@@ -395,18 +559,48 @@ final class JavaCrossLanguageResolver {
     }
 
     private static boolean isInsideStringOrComment(String line, int index) {
-        int slComment = line.indexOf("//");
-        if (slComment >= 0 && slComment < index) return true;
         boolean inStr = false;
-        for (int i = 0; i < index; i++) {
+        boolean inChar = false;
+        boolean inBlock = false;
+        int limit = Math.min(index, line.length());
+        for (int i = 0; i < limit; i++) {
             char c = line.charAt(i);
-            if (c == '\\' && inStr) {
+            char next = i + 1 < line.length() ? line.charAt(i + 1) : '\0';
+            if (inBlock) {
+                if (c == '*' && next == '/') {
+                    inBlock = false;
+                    i++;
+                }
+                continue;
+            }
+            if (inStr) {
+                if (c == '\\' && i + 1 < line.length()) {
+                    i++;
+                    continue;
+                }
+                if (c == '"') inStr = false;
+                continue;
+            }
+            if (inChar) {
+                if (c == '\\' && i + 1 < line.length()) {
+                    i++;
+                    continue;
+                }
+                if (c == '\'') inChar = false;
+                continue;
+            }
+            if (c == '/' && next == '/') {
+                return true;
+            }
+            if (c == '/' && next == '*') {
+                inBlock = true;
                 i++;
                 continue;
             }
-            if (c == '"') inStr = !inStr;
+            if (c == '"') inStr = true;
+            else if (c == '\'') inChar = true;
         }
-        return inStr;
+        return inStr || inChar || inBlock;
     }
 
     private static boolean isDeclarationSite(String line, int start, boolean isTypeOnly) {

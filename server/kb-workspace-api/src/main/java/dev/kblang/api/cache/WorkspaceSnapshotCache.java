@@ -17,6 +17,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -137,9 +138,20 @@ public final class WorkspaceSnapshotCache {
             context.setLastSyncedAtEpochMs(now);
             entry.context = context;
 
-            Path tmpFile = cacheFile.resolveSibling(cacheFile.getFileName() + ".tmp");
-            Files.writeString(tmpFile, GSON.toJson(entry), StandardCharsets.UTF_8);
-            Files.move(tmpFile, cacheFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            Path tmpFile = Files.createTempFile(cacheFile.getParent(), cacheFile.getFileName().toString() + ".", ".tmp");
+            try {
+                Files.writeString(tmpFile, GSON.toJson(entry), StandardCharsets.UTF_8);
+                try {
+                    Files.move(tmpFile, cacheFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                    Files.move(tmpFile, cacheFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                try {
+                    Files.deleteIfExists(tmpFile);
+                } catch (Exception ignored) {
+                }
+            }
         } catch (Exception ignored) {
             // Cache write failure should never fail project import.
         }
@@ -168,9 +180,21 @@ public final class WorkspaceSnapshotCache {
             updateDigest(digest, "vmOptions=" + safe(params.getVmOptions()));
             updateDigest(digest, "offline=" + params.isOffline());
 
-            List<String> profiles = new ArrayList<>(params.getProfiles());
+            List<String> rawProfiles = params.getProfiles();
+            List<String> profiles = rawProfiles != null ? new ArrayList<>(rawProfiles) : new ArrayList<>();
             Collections.sort(profiles);
             updateDigest(digest, "profiles=" + String.join(",", profiles));
+
+            if (params.getProperties() != null && !params.getProperties().isEmpty()) {
+                List<String> propEntries = new ArrayList<>();
+                for (Map.Entry<String, String> entry : params.getProperties().entrySet()) {
+                    if (entry.getKey() != null && !entry.getKey().isBlank()) {
+                        propEntries.add(entry.getKey().trim() + "=" + safe(entry.getValue()));
+                    }
+                }
+                Collections.sort(propEntries);
+                updateDigest(digest, "properties=" + String.join(";", propEntries));
+            }
         }
 
         // Include external settings / properties file metadata so editing settings.xml invalidates cache
@@ -209,6 +233,11 @@ public final class WorkspaceSnapshotCache {
                         String rel = normalizedRoot.relativize(file).toString().replace('\\', '/');
                         discovered.put(rel, file);
                     }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, java.io.IOException exc) {
                     return FileVisitResult.CONTINUE;
                 }
             });
@@ -250,11 +279,17 @@ public final class WorkspaceSnapshotCache {
     }
 
     private static Path cacheFilePath(String buildTool, Path projectRoot) throws Exception {
-        String xdg = System.getenv("XDG_CACHE_HOME");
-        Path cacheBase = (xdg != null && !xdg.isBlank())
-                ? Path.of(xdg)
-                : Path.of(System.getProperty("user.home"), ".cache");
-        Path dir = cacheBase.resolve("kb-lang").resolve("snapshots");
+        String overrideDir = System.getProperty("kb.snapshot.cache.dir");
+        Path dir;
+        if (overrideDir != null && !overrideDir.isBlank()) {
+            dir = Path.of(overrideDir.trim());
+        } else {
+            String xdg = System.getenv("XDG_CACHE_HOME");
+            Path cacheBase = (xdg != null && !xdg.isBlank())
+                    ? Path.of(xdg)
+                    : Path.of(System.getProperty("user.home"), ".cache");
+            dir = cacheBase.resolve("kb-lang").resolve("snapshots");
+        }
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         digest.update(projectRoot.toAbsolutePath().normalize().toString().getBytes(StandardCharsets.UTF_8));
         String hash = bytesToHex(digest.digest()).substring(0, 24);

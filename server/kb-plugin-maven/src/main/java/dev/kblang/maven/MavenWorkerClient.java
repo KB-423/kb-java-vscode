@@ -42,7 +42,7 @@ final class MavenWorkerClient implements MavenLifecycleProvider {
         }
 
         List<String> command = new ArrayList<>();
-        command.add(javaExecutable());
+        command.add(javaExecutable(params));
         command.add("-cp");
         command.add(classpath);
         command.add("dev.kblang.maven.worker.Main");
@@ -74,12 +74,15 @@ final class MavenWorkerClient implements MavenLifecycleProvider {
             }
         }
 
+        Process process = null;
+        CompletableFuture<byte[]> stdout = null;
         try {
             ProcessBuilder builder = new ProcessBuilder(command);
             builder.redirectError(ProcessBuilder.Redirect.INHERIT);
-            Process process = builder.start();
-            CompletableFuture<byte[]> stdout = CompletableFuture.supplyAsync(() -> {
-                try (InputStream input = process.getInputStream()) {
+            process = builder.start();
+            Process startedProcess = process;
+            stdout = CompletableFuture.supplyAsync(() -> {
+                try (InputStream input = startedProcess.getInputStream()) {
                     return input.readAllBytes();
                 } catch (Exception e) {
                     throw new IllegalStateException(e);
@@ -87,7 +90,9 @@ final class MavenWorkerClient implements MavenLifecycleProvider {
             });
             boolean exited = process.waitFor(WORKER_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!exited) {
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
                 process.destroyForcibly();
+                stdout.cancel(true);
                 throw new IllegalStateException("maven-worker timed out");
             }
             byte[] json = stdout.get(10, TimeUnit.SECONDS);
@@ -112,7 +117,22 @@ final class MavenWorkerClient implements MavenLifecycleProvider {
                 System.err.println("[kb-maven-server] maven-worker warning: " + warning);
             }
             return model;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (process != null) {
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
+                process.destroyForcibly();
+            }
+            if (stdout != null) {
+                stdout.cancel(true);
+            }
+            MavenWorkerModel unavailable = new MavenWorkerModel();
+            unavailable.warnings.add("maven-worker interrupted");
+            return unavailable;
         } catch (Exception e) {
+            if (stdout != null) {
+                stdout.cancel(true);
+            }
             MavenWorkerModel unavailable = new MavenWorkerModel();
             unavailable.warnings.add(e.getMessage());
             System.err.println("[kb-maven-server] maven-worker failed: " + e.getMessage());
@@ -165,14 +185,17 @@ final class MavenWorkerClient implements MavenLifecycleProvider {
         }
     }
 
-    private static String javaExecutable() {
-        Path executable = Path.of(
-                System.getProperty("java.home"),
-                "bin",
-                System.getProperty("os.name", "").toLowerCase().contains("windows")
-                        ? "java.exe"
-                        : "java"
-        );
+    private static String javaExecutable(ImportProjectParams params) {
+        String binName = System.getProperty("os.name", "").toLowerCase().contains("windows")
+                ? "java.exe"
+                : "java";
+        if (params != null && params.getJavaHome() != null && !params.getJavaHome().isBlank()) {
+            Path custom = Path.of(params.getJavaHome().trim(), "bin", binName);
+            if (Files.isRegularFile(custom)) {
+                return custom.toString();
+            }
+        }
+        Path executable = Path.of(System.getProperty("java.home"), "bin", binName);
         return Files.isRegularFile(executable) ? executable.toString() : "java";
     }
 }

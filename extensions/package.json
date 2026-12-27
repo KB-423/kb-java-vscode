@@ -12,8 +12,11 @@
     "clean": "npm run clean --workspaces",
     "stage:backends": "node ./scripts/package-vsix.mjs --stage-only",
     "package:vsix": "node ./scripts/package-vsix.mjs",
+    "test": "npm run test:process-util && npm run test:launch-plan && npm run test:workspace-bus && npm run test:external-libraries && npm run test:contracts",
+    "test:process-util": "node ./scripts/test-process-util.mjs",
     "test:launch-plan": "node ./scripts/test-launch-plan.mjs",
     "test:workspace-bus": "node ./scripts/test-workspace-bus.mjs",
+    "test:external-libraries": "node ./scripts/test-external-libraries.mjs",
     "test:contracts": "node ./scripts/test-vscode-contracts.mjs",
     "test:e2e": "node ./scripts/test-vscode-e2e.mjs"
   },
