@@ -140,6 +140,35 @@ function dependencyConflicts(dependencies: DependencyInfo[]): Array<{
     );
 }
 
+function formatCompactErrorSummary(
+  errorSummary?: string,
+  projectRoot?: string,
+  maxLen = 140
+): string {
+  if (!errorSummary) {
+    return '';
+  }
+  const lines = errorSummary
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return '';
+  }
+  const diagnosticLine = lines.find(
+    (line) =>
+      line.startsWith('[FATAL]') ||
+      line.startsWith('[ERROR]') ||
+      line.startsWith('Caused by:')
+  );
+  let chosen = diagnosticLine ?? lines[0];
+  if (projectRoot) {
+    const escapedRoot = projectRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    chosen = chosen.replace(new RegExp(escapedRoot + '[\\\\/]?', 'g'), '');
+  }
+  return chosen.length > maxLen ? `${chosen.slice(0, maxLen - 3)}...` : chosen;
+}
+
 export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<MavenNode | undefined>();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
@@ -253,8 +282,11 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         );
         if (element.context.stale) {
           const hasModules = element.context.modules.length > 0;
-          const firstErrLine = (element.context.syncError || '').split('\n')[0]?.trim() || '';
-          const shortErr = firstErrLine.length > 60 ? `${firstErrLine.slice(0, 57)}...` : firstErrLine;
+          const shortErr = formatCompactErrorSummary(
+            element.context.syncError,
+            element.context.projectRoot,
+            140
+          );
           item.description = hasModules
             ? (shortErr ? `sync failed (last good) · ${shortErr}` : 'sync failed (using last good)')
             : (shortErr ? `sync failed · ${shortErr}` : 'sync failed');
@@ -282,13 +314,14 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
       }
       case 'syncWarning': {
         const err = element.context.syncError || 'Maven import failed';
-        const firstLine = err.split('\n')[0]?.trim() || err;
+        const firstLine =
+          formatCompactErrorSummary(err, element.context.projectRoot, 140) || err;
         const hasModules = element.context.modules.length > 0;
         const item = new vscode.TreeItem(
           hasModules ? 'Sync failed (using last good config)' : 'Maven import failed',
           vscode.TreeItemCollapsibleState.None
         );
-        item.description = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
+        item.description = firstLine;
         const lastTime = element.context.lastSyncedAtEpochMs
           ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
           : '';

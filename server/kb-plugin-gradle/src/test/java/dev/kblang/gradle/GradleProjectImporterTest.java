@@ -234,6 +234,10 @@ class GradleProjectImporterTest {
         assertTrue(fallback.isFromCache());
         assertNotNull(fallback.getSyncError());
         assertFalse(fallback.getSyncError().isBlank());
+        assertTrue(fallback.getSyncError().contains("build.gradle")
+                        && fallback.getSyncError().contains("\n"),
+                "syncError must preserve full multi-line compiler diagnostic instead of 2-line truncation: "
+                        + fallback.getSyncError());
         assertEquals(good.getModules().size(), fallback.getModules().size(),
                 "Last-known-good fallback must preserve previously synced modules");
     }

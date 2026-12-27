@@ -266,6 +266,11 @@
           "maximum": 10000,
           "description": "Debounce delay in milliseconds before running or prompting a Gradle sync after build file changes."
         },
+        "kb.gradle.clearOutputBeforeRun": {
+          "type": "boolean",
+          "default": true,
+          "description": "Clear the KB Gradle output channel before starting a project sync or task execution."
+        },
         "kb.gradle.runUsing": {
           "type": "string",
           "enum": ["ide", "gradle"],

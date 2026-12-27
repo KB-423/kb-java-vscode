@@ -183,8 +183,86 @@ class VsCodeJvmInteractionContractTest {
                     .findFirst()
                     .orElseThrow();
             String applied = env.editor.applyCompletion(uri, cursor, chosen);
-            assertTrue(applied.contains("greeter.greetUser"), "Expected greetUser inserted, got:\n" + applied);
+            assertTrue(applied.contains("greeter.greetUser("), "Expected greetUser( inserted, got:\n" + applied);
             assertFalse(applied.contains("greetUgreetUser"), "Must not duplicate typed prefix:\n" + applied);
+            assertEquals(org.eclipse.lsp4j.InsertTextFormat.Snippet, chosen.getInsertTextFormat());
+            assertEquals("greetUser($1)", chosen.getInsertText());
+
+            // Must NOT duplicate '(' when '(' already follows cursor
+            MarkedDoc existingParen = MarkedDoc.parse("""
+                    package demo.interop
+                    import demo.core.Greeter
+
+                    fun runExisting(greeter: Greeter): String {
+                        return greeter.greetU$0("world")
+                    }
+                    """);
+            env.editor.replaceAll(uri, existingParen.text());
+            CompletionItem noExtraParen = env.editor.complete(uri, existingParen.cursor()).getItems().stream()
+                    .filter(item -> item.getLabel().equals("greetUser"))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("greetUser", noExtraParen.getInsertText(),
+                    "Must not insert extra parens when '(' already follows cursor");
+
+            // Must NOT insert '()' on callable references after '::'
+            MarkedDoc callableRef = MarkedDoc.parse("""
+                    package demo.interop
+
+                    val ref = ::clampRan$0
+                    """);
+            env.editor.replaceAll(uri, callableRef.text());
+            CompletionItem refItem = env.editor.complete(uri, callableRef.cursor()).getItems().stream()
+                    .filter(item -> item.getLabel().equals("clampRange"))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("clampRange", refItem.getInsertText(),
+                    "Must not insert parens after '::' callable reference");
+        }
+    }
+
+    @Test
+    @DisplayName("JVM Contract 1b: Gradle .gradle.kts completion adds parens, omits redundant auto-import, and emits no duplicate keyword")
+    void jvmContract1b_gradleKtsCompletionParensAndNoRedundantImport(@TempDir Path tempDir) throws Exception {
+        try (Env env = createEnv(tempDir)) {
+            Path scriptFile = tempDir.resolve("build.gradle.kts");
+            String scriptText = """
+                    plugins {
+                        kotlin("jvm")
+                    }
+
+                    dependencies {
+                        implem
+                    }
+                    """;
+            Files.writeString(scriptFile, scriptText);
+
+            dev.kblang.api.KotlinDslScriptInfo scriptInfo = new dev.kblang.api.KotlinDslScriptInfo(scriptFile.toString());
+            scriptInfo.getImplicitImports().add("org.gradle.kotlin.dsl.*");
+
+            WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+            ctx.setTargetJavaVersion("17");
+            ctx.getKotlinDslScripts().put(scriptFile.toString(), scriptInfo);
+            env.server.updateWorkspace(ctx);
+
+            // Place cursor right after `implem`
+            URI uri = scriptFile.toUri();
+            env.editor.open(uri, "kotlin", scriptText);
+            Position cursor = new Position(5, "    implem".length());
+            List<CompletionItem> items = env.editor.complete(uri, cursor).getItems();
+            assertFalse(items.stream().anyMatch(i -> "implementation".equals(i.getLabel())
+                            && i.getKind() == org.eclipse.lsp4j.CompletionItemKind.Keyword),
+                    "Gradle DSL 'implementation' must not appear as a bare Keyword item");
+            // When implicit imports include org.gradle.kotlin.dsl.*, no item for 'implementation' may add a redundant import
+            for (CompletionItem item : items) {
+                if ("implementation".equals(item.getLabel())) {
+                    assertTrue(item.getAdditionalTextEdits() == null || item.getAdditionalTextEdits().isEmpty(),
+                            "Must not add redundant import for org.gradle.kotlin.dsl.implementation: "
+                                    + item.getAdditionalTextEdits());
+                    assertTrue(item.getInsertText() != null && item.getInsertText().startsWith("implementation("),
+                            "Expected call parentheses on implementation completion, got: " + item.getInsertText());
+                }
+            }
         }
     }
 

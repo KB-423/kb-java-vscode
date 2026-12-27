@@ -275,6 +275,11 @@
           "default": "internalConsole",
           "description": "Console for Run and Debug output (default: internalConsole = Debug Console; set integratedTerminal to output in terminal)."
         },
+        "kb.java.clearOutputBeforeRun": {
+          "type": "boolean",
+          "default": true,
+          "description": "Clear the KB Java & Kotlin output channel before starting a build or standalone run."
+        },
         "kb.java.autoScaffoldNewFile": {
           "type": "boolean",
           "default": true,

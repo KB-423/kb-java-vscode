@@ -63,6 +63,12 @@ function getSyncDebounceMs(): number {
   return Math.max(200, Math.min(10000, Math.floor(raw)));
 }
 
+function clearOutputIfConfigured(output: vscode.OutputChannel): void {
+  if (getMavenConfig().get<boolean>('clearOutputBeforeRun', true) && typeof output.clear === 'function') {
+    output.clear();
+  }
+}
+
 function normalizeForCompare(filePath: string): string {
   const resolved = path.resolve(filePath);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -531,6 +537,7 @@ function runMavenCommand(
     args.push('-P', activeProfiles.join(','));
   }
 
+  clearOutputIfConfigured(output);
   output.show(true);
   output.appendLine(`\n[KB Maven] > ${formatProcessCommand(exe, args)} (cwd: ${cwd})`);
   mavenDiagnostics?.clear();
@@ -1446,6 +1453,35 @@ function createFailedWorkspaceFallback(dir: string, errMsg: string): WorkspaceCo
   };
 }
 
+function formatCompactErrorSummary(
+  errorSummary?: string,
+  projectRoot?: string,
+  maxLen = 360
+): string {
+  if (!errorSummary) {
+    return '';
+  }
+  const lines = errorSummary
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return '';
+  }
+  const diagnosticLine = lines.find(
+    (line) =>
+      line.startsWith('[FATAL]') ||
+      line.startsWith('[ERROR]') ||
+      line.startsWith('Caused by:')
+  );
+  let chosen = diagnosticLine ?? lines[0];
+  if (projectRoot) {
+    const escapedRoot = projectRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    chosen = chosen.replace(new RegExp(escapedRoot + '[\\\\/]?', 'g'), '');
+  }
+  return chosen.length > maxLen ? `${chosen.slice(0, maxLen - 3)}...` : chosen;
+}
+
 function notifyImportFailure(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
@@ -1459,7 +1495,8 @@ function notifyImportFailure(
   }
   staleToastVisible = true;
   const projectName = path.basename(dir);
-  const shortErr = errorSummary ? `: ${errorSummary.split('\n')[0].slice(0, 120)}` : '';
+  const compact = formatCompactErrorSummary(errorSummary, dir, 360);
+  const shortErr = compact ? `: ${compact}` : '';
   const suffix = hasLastGood ? ' (using last good config)' : '';
   void vscode.window
     .showWarningMessage(
@@ -1604,6 +1641,7 @@ async function runMavenImportOnce(
     return;
   }
 
+  clearOutputIfConfigured(output);
   output.appendLine('\n[KB Maven] Starting project import');
   output.appendLine(
     `  forceRefresh=${options.forceRefresh === true}, downloadSources=${options.downloadSources === true}, scoped=${isScoped}`
@@ -1719,7 +1757,7 @@ async function runMavenImportOnce(
             workspaceBus.publishWorkspace(enriched);
           }
           output.appendLine(
-            `[KB Maven] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)). Reason: ${enriched.syncError ?? 'unknown error'}`
+            `[KB Maven] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)).\n${enriched.syncError ?? 'unknown error'}`
           );
           notifyImportFailure(context, output, treeProvider, dir, true, enriched.syncError);
         } else {

@@ -673,11 +673,21 @@ function inferMainClass(fsPath?: string): string | undefined {
   }
 }
 
+function clearOutputIfConfigured(output: vscode.OutputChannel): void {
+  if (
+    vscode.workspace.getConfiguration('kb.java').get<boolean>('clearOutputBeforeRun', true) &&
+    typeof output.clear === 'function'
+  ) {
+    output.clear();
+  }
+}
+
 async function compileModuleBeforeLaunch(
   ws: WorkspaceContext,
   mod: ModuleInfo | undefined,
   outputChannel: vscode.OutputChannel
 ): Promise<boolean> {
+  clearOutputIfConfigured(outputChannel);
   // Save dirty buffers first so timestamp-based incremental compilation sees latest edits
   await vscode.workspace.saveAll(false);
 
@@ -1373,6 +1383,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         .get<string>('run.console', 'internalConsole');
 
       if (!ws) {
+        clearOutputIfConfigured(outputChannel);
         outputChannel.show(true);
         outputChannel.appendLine(`\n[KB Java] Running standalone ${fsPath}...`);
         const javaCmd = process.platform === 'win32' ? 'java.exe' : 'java';
@@ -1493,6 +1504,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       }
 
       // Standalone .kt fallback: invoke kotlinc & java directly without a shell (cross-platform, no injection)
+      clearOutputIfConfigured(outputChannel);
       outputChannel.show(true);
       outputChannel.appendLine(`\n[KB Kotlin] Compiling & running standalone ${fsPath}...`);
       const tmpJar = path.join(os.tmpdir(), `kb_kt_run_${process.pid}_${Date.now()}.jar`);

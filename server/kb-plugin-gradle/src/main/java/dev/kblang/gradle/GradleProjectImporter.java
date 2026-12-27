@@ -118,18 +118,22 @@ public class GradleProjectImporter implements ProjectImporter {
                         connection, normalizedRoot, params, cancellationToken
                 );
                 if (result.configurationErrors != null && !result.configurationErrors.isEmpty()) {
-                    throw new RuntimeException(result.configurationErrors.get(0));
+                    throw new ConfigurationFailedException(result.configurationErrors.get(0));
                 }
                 mapAuthoritativeResult(context, result, params);
                 context.getScriptClasspath().addAll(result.scriptClasspath);
+            } catch (ConfigurationFailedException configError) {
+                // Gradle configuration/script compilation already failed with the authoritative error;
+                // running IdeaProject fallback would only fail identically and duplicate daemon traces.
+                throw configError;
             } catch (Exception actionError) {
-                System.err.println("[kb-gradle-server] Authoritative BuildAction failed: "
-                        + actionError.getMessage());
+                System.err.println("[kb-gradle-server] Authoritative BuildAction failed:\n"
+                        + extractRootCauseSummary(actionError));
                 try {
                     importIdeaFallback(connection, context, params, cancellationToken);
                 } catch (Exception fallbackError) {
-                    System.err.println("[kb-gradle-server] Idea fallback failed: "
-                            + fallbackError.getMessage());
+                    System.err.println("[kb-gradle-server] Idea fallback failed:\n"
+                            + extractRootCauseSummary(fallbackError));
                     actionError.addSuppressed(fallbackError);
                     throw actionError;
                 }
@@ -148,14 +152,18 @@ public class GradleProjectImporter implements ProjectImporter {
                 fallback.setSyncError(summary);
                 fallback.setImportDurationMs(System.currentTimeMillis() - startMs);
                 System.err.println("[kb-gradle-server] Sync failed for " + normalizedRoot
-                        + " (" + summary + "); falling back to last-known-good snapshot ("
-                        + fallback.getModules().size() + " module(s))");
+                        + "; falling back to last-known-good snapshot ("
+                        + fallback.getModules().size() + " module(s)).\n"
+                        + summary);
                 return fallback;
+            }
+            if (importError instanceof ConfigurationFailedException) {
+                throw new RuntimeException("Gradle import failed:\n" + summary, importError);
             }
             if (importError instanceof RuntimeException re) {
                 throw re;
             }
-            throw new RuntimeException("Gradle import failed: " + summary, importError);
+            throw new RuntimeException("Gradle import failed:\n" + summary, importError);
         }
 
         context.getScriptClasspath().addAll(discoverGradleScriptClasspath(normalizedRoot, params));
@@ -171,54 +179,14 @@ public class GradleProjectImporter implements ProjectImporter {
         return context;
     }
 
-    static String extractRootCauseSummary(Throwable error) {
-        if (error == null) {
-            return "Unknown Gradle sync error";
+    private static final class ConfigurationFailedException extends RuntimeException {
+        ConfigurationFailedException(String message) {
+            super(message);
         }
-        String best = null;
-        Throwable cur = error;
-        int depth = 0;
-        while (cur != null && depth < 16) {
-            String msg = cur.getMessage();
-            if (msg != null && !msg.isBlank()) {
-                String cleaned = msg.replace('\r', '\n').trim();
-                if (cleaned.contains(".gradle")
-                        || cleaned.contains("ScriptCompilation")
-                        || cleaned.contains("Script compilation error")
-                        || cleaned.contains("e: file:")
-                        || cleaned.contains("Unresolved reference")
-                        || cleaned.contains("line ")) {
-                    best = firstRelevantLines(cleaned);
-                } else if (best == null) {
-                    best = firstRelevantLines(cleaned);
-                } else {
-                    // Prefer deeper non-wrapper cause messages when no script-specific error was found yet
-                    if (!best.contains(".gradle") && !best.contains("e: file:")) {
-                        best = firstRelevantLines(cleaned);
-                    }
-                }
-            }
-            cur = cur.getCause();
-            depth++;
-        }
-        if (best == null || best.isBlank()) {
-            best = error.getClass().getSimpleName();
-        }
-        return best.length() > 300 ? best.substring(0, 297) + "..." : best;
     }
 
-    private static String firstRelevantLines(String text) {
-        String[] lines = text.split("\n");
-        StringBuilder sb = new StringBuilder();
-        int added = 0;
-        for (String line : lines) {
-            String t = line.trim();
-            if (t.isEmpty()) continue;
-            if (sb.length() > 0) sb.append(" | ");
-            sb.append(t);
-            if (++added >= 2) break;
-        }
-        return sb.toString();
+    static String extractRootCauseSummary(Throwable error) {
+        return KbImportBuildAction.extractFullErrorMessage(error);
     }
 
     private static boolean isCachedContextUsable(WorkspaceContext context) {

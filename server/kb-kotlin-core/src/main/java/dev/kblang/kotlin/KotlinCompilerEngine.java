@@ -39,6 +39,7 @@ import org.eclipse.lsp4j.DiagnosticSeverity;
 import org.eclipse.lsp4j.DocumentSymbol;
 import org.eclipse.lsp4j.FormattingOptions;
 import org.eclipse.lsp4j.Hover;
+import org.eclipse.lsp4j.InsertTextFormat;
 import org.eclipse.lsp4j.Location;
 import org.eclipse.lsp4j.LocationLink;
 import org.eclipse.lsp4j.MarkupContent;
@@ -900,6 +901,19 @@ public class KotlinCompilerEngine {
         String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
         String currentPkg = extractPackageName(text);
         Set<String> existingImports = extractExistingImports(text);
+        Path currentFilePath = null;
+        try {
+            if ("file".equalsIgnoreCase(normalized.getScheme())) {
+                currentFilePath = Path.of(normalized).toAbsolutePath().normalize();
+            }
+        } catch (Exception ignored) {
+        }
+        Set<String> effectiveImports = buildEffectiveImports(normalized, currentFilePath, existingImports);
+        String afterCursor = line.substring(col).stripLeading();
+        String beforePrefix = line.substring(0, Math.max(0, col - prefix.length())).stripTrailing();
+        boolean allowCallParens = !afterCursor.startsWith("(")
+                && !afterCursor.startsWith("{")
+                && !beforePrefix.endsWith("::");
 
         // Context 1: `val ` or `var ` declaration name position (before `:` or `=`)
         if (isValVarNamePosition(before)) {
@@ -910,7 +924,7 @@ public class KotlinCompilerEngine {
         int atIdx = findAnnotationAtIndex(before);
         if (atIdx >= 0) {
             String annoPrefix = before.substring(atIdx + 1);
-            return completeAnnotations(annoPrefix, text, currentPkg, existingImports);
+            return completeAnnotations(annoPrefix, text, currentPkg, effectiveImports);
         }
 
         // Context 3: `import ` line (qualified package / class / top-level function / static member completion)
@@ -920,11 +934,12 @@ public class KotlinCompilerEngine {
 
         // Context 4: Type position after `:` (e.g. `val x: `, `fun f(a: `, `class Foo : `)
         if (isTypeAnnotationPosition(before)) {
-            return completeTypes(prefix, lowerPrefix, text, currentPkg, existingImports);
+            return completeTypes(prefix, lowerPrefix, text, currentPkg, effectiveImports);
         }
 
         List<CompletionItem> items = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
+        Set<String> inScopeNames = new LinkedHashSet<>();
 
         // K2 Analysis API dot-member and lexical scope completion
         K2AnalysisFacade k2 = getOrCreateK2Facade(normalized);
@@ -932,11 +947,11 @@ public class KotlinCompilerEngine {
         int dotIdx = before.lastIndexOf('.');
         if (k2 != null && rawOffset >= 0) {
             try {
-                Path filePath = Path.of(normalized).toAbsolutePath().normalize();
+                Path filePath = currentFilePath != null ? currentFilePath : Path.of(normalized).toAbsolutePath().normalize();
                 if (dotIdx > 0) {
                     for (K2ScopeCandidate c : k2.collectMemberCandidates(filePath, text, rawOffset, prefix)) {
                         if (seen.add("K2M:" + c.name())) {
-                            items.add(toCompletionItem(c));
+                            items.add(toCompletionItem(c, allowCallParens));
                         }
                     }
                     // Auto-import extension functions/properties matching receiver type + supertypes
@@ -948,7 +963,10 @@ public class KotlinCompilerEngine {
                                 ci.setKind(ext.isProperty() ? CompletionItemKind.Property : CompletionItemKind.Function);
                                 ci.setDetail("extension " + ext.fqn());
                                 ci.setFilterText(ext.name());
-                                if (needsImport(ext.packageName(), ext.fqn(), currentPkg, existingImports)) {
+                                if (!ext.isProperty()) {
+                                    applyFunctionCallInsertText(ci, ext.name(), ext.fqn() + "(arg)", allowCallParens);
+                                }
+                                if (needsImport(ext.packageName(), ext.fqn(), currentPkg, effectiveImports)) {
                                     TextEdit edit = createImportEdit(text, ext.fqn());
                                     if (edit != null) {
                                         ci.setAdditionalTextEdits(List.of(edit));
@@ -964,8 +982,9 @@ public class KotlinCompilerEngine {
                     }
                 } else {
                     for (K2ScopeCandidate c : k2.collectScopeCandidates(filePath, text, rawOffset, prefix)) {
+                        inScopeNames.add(c.name());
                         if (seen.add("L:" + c.name())) {
-                            items.add(toCompletionItem(c));
+                            items.add(toCompletionItem(c, allowCallParens));
                         }
                     }
                 }
@@ -987,12 +1006,19 @@ public class KotlinCompilerEngine {
                 public void visitElement(PsiElement element) {
                     if (element instanceof KtNamedDeclaration nd && nd.getName() != null) {
                         String n = nd.getName();
-                        if (!n.startsWith("__kb") && !n.startsWith("<") && matches(n, lowerPrefix) && seen.add("L:" + n)) {
-                            CompletionItem item = new CompletionItem(n);
-                            item.setKind(nd instanceof KtClassOrObject
-                                    ? CompletionItemKind.Class
-                                    : (nd instanceof KtNamedFunction ? CompletionItemKind.Function : CompletionItemKind.Variable));
-                            items.add(item);
+                        if (!n.startsWith("__kb") && !n.startsWith("<") && matches(n, lowerPrefix)) {
+                            inScopeNames.add(n);
+                            if (seen.add("L:" + n)) {
+                                CompletionItem item = new CompletionItem(n);
+                                item.setKind(nd instanceof KtClassOrObject
+                                        ? CompletionItemKind.Class
+                                        : (nd instanceof KtNamedFunction ? CompletionItemKind.Function : CompletionItemKind.Variable));
+                                if (nd instanceof KtNamedFunction nf) {
+                                    String sigHint = nf.getValueParameters().isEmpty() ? "()" : "(arg)";
+                                    applyFunctionCallInsertText(item, n, sigHint, allowCallParens);
+                                }
+                                items.add(item);
+                            }
                         }
                     }
                     super.visitElement(element);
@@ -1003,18 +1029,22 @@ public class KotlinCompilerEngine {
 
         // Global classes & top-level functions with auto-import when typing an identifier prefix
         if (!prefix.isEmpty()) {
-            for (CompletionItem ci : completeGlobalTypes(prefix, text, currentPkg, existingImports, true)) {
+            for (CompletionItem ci : completeGlobalTypes(prefix, text, currentPkg, effectiveImports, true)) {
                 if (seen.add("G:" + ci.getDetail())) {
                     items.add(ci);
                 }
             }
             for (KotlinGlobalIndex.ClassEntry e : globalIndex.searchTopLevelByPrefix(prefix, currentPkg, 20)) {
+                if (inScopeNames.contains(e.simpleName())) {
+                    continue;
+                }
                 if (seen.add("TF:" + e.fqn())) {
                     CompletionItem ci = new CompletionItem(e.simpleName());
                     ci.setKind(CompletionItemKind.Function);
                     ci.setDetail(e.fqn());
                     ci.setFilterText(e.simpleName());
-                    if (needsImport(e.packageName(), e.fqn(), currentPkg, existingImports)) {
+                    applyFunctionCallInsertText(ci, e.simpleName(), e.fqn() + "(arg)", allowCallParens);
+                    if (needsImport(e.packageName(), e.fqn(), currentPkg, effectiveImports)) {
                         TextEdit edit = createImportEdit(text, e.fqn());
                         if (edit != null) ci.setAdditionalTextEdits(List.of(edit));
                     }
@@ -2053,7 +2083,27 @@ public class KotlinCompilerEngine {
         }
     }
 
-    private static CompletionItem toCompletionItem(K2ScopeCandidate c) {
+    private Set<String> buildEffectiveImports(URI normalized, Path filePath, Set<String> existingImports) {
+        Set<String> effective = new LinkedHashSet<>(existingImports);
+        effective.addAll(DEFAULT_IMPLICIT_IMPORTS);
+        if (GradleKtsScriptManager.isGradleKts(normalized)) {
+            effective.add("org.gradle.kotlin.dsl.*");
+            if (filePath != null) {
+                WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
+                KotlinDslScriptInfo scriptInfo = GradleKtsScriptManager.findScriptInfo(ws, normalized);
+                if (scriptInfo != null && scriptInfo.getImplicitImports() != null) {
+                    for (String imp : scriptInfo.getImplicitImports()) {
+                        if (imp != null && !imp.isBlank()) {
+                            effective.add(imp.trim());
+                        }
+                    }
+                }
+            }
+        }
+        return effective;
+    }
+
+    private static CompletionItem toCompletionItem(K2ScopeCandidate c, boolean allowCallParens) {
         CompletionItem item = new CompletionItem(c.name());
         item.setKind(switch (c.kind()) {
             case "FUNCTION" -> CompletionItemKind.Function;
@@ -2067,7 +2117,65 @@ public class KotlinCompilerEngine {
         if (c.detail() != null && !c.detail().isBlank()) {
             item.setDetail(c.detail());
         }
+        if ("FUNCTION".equals(c.kind()) || "CONSTRUCTOR".equals(c.kind())) {
+            applyFunctionCallInsertText(item, c.name(), c.detail(), allowCallParens);
+        }
         return item;
+    }
+
+    private static void applyFunctionCallInsertText(
+            CompletionItem item,
+            String name,
+            String signatureDetail,
+            boolean allowCallParens
+    ) {
+        if (!allowCallParens) {
+            item.setInsertText(name);
+            return;
+        }
+        if (hasEmptyParameterList(signatureDetail)) {
+            item.setInsertText(name + "()");
+        } else {
+            item.setInsertText(name + "($1)");
+            item.setInsertTextFormat(InsertTextFormat.Snippet);
+            item.setCommand(new org.eclipse.lsp4j.Command(
+                    "Trigger Parameter Hints", "editor.action.triggerParameterHints"));
+        }
+    }
+
+    private static boolean hasEmptyParameterList(String detail) {
+        if (detail == null || detail.isBlank()) {
+            return false;
+        }
+        int angleDepth = 0;
+        int openIdx = -1;
+        for (int i = 0; i < detail.length(); i++) {
+            char ch = detail.charAt(i);
+            if (ch == '<') {
+                angleDepth++;
+            } else if (ch == '>' && angleDepth > 0) {
+                angleDepth--;
+            } else if (ch == '(' && angleDepth == 0) {
+                openIdx = i;
+                break;
+            }
+        }
+        if (openIdx < 0) {
+            return false;
+        }
+        int parenDepth = 0;
+        for (int i = openIdx; i < detail.length(); i++) {
+            char ch = detail.charAt(i);
+            if (ch == '(') {
+                parenDepth++;
+            } else if (ch == ')') {
+                parenDepth--;
+                if (parenDepth == 0) {
+                    return detail.substring(openIdx + 1, i).isBlank();
+                }
+            }
+        }
+        return false;
     }
 
     ResolveJarEntryResult resolveJarEntry(String uri) throws IOException {
@@ -2797,7 +2905,7 @@ public class KotlinCompilerEngine {
                             filePath, unsavedContentIfOpen(normalized, sourceText), qualifier, memberPrefix
                     )) {
                         if (seen.add(c.kind() + ":" + c.name())) {
-                            items.add(toCompletionItem(c));
+                            items.add(toCompletionItem(c, false));
                         }
                     }
                 } catch (Exception e) {
@@ -2922,10 +3030,21 @@ public class KotlinCompilerEngine {
         return positionToOffset(text, pos);
     }
 
+    private static final List<String> DEFAULT_IMPLICIT_IMPORTS = List.of(
+            "kotlin.*",
+            "kotlin.annotation.*",
+            "kotlin.collections.*",
+            "kotlin.comparisons.*",
+            "kotlin.io.*",
+            "kotlin.ranges.*",
+            "kotlin.sequences.*",
+            "kotlin.text.*",
+            "kotlin.jvm.*",
+            "java.lang.*"
+    );
+
     private static final List<String> KOTLIN_KEYWORDS = List.of(
             "package", "import", "class", "interface", "object", "fun", "val", "var",
-            "if", "else", "when", "for", "while", "do", "return", "true", "false", "null",
-            "plugins", "repositories", "dependencies", "implementation", "api", "testImplementation",
-            "mavenCentral", "tasks", "subprojects", "allprojects", "application", "java"
+            "if", "else", "when", "for", "while", "do", "return", "true", "false", "null"
     );
 }

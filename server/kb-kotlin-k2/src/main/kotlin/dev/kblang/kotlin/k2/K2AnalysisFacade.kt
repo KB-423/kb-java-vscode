@@ -421,6 +421,25 @@ class K2AnalysisFacade private constructor(
                     result.add(K2ScopeCandidate(name, kind, detail))
                 }
             }
+            for (implicitReceiver in scopeContext.implicitReceivers) {
+                val receiverType = implicitReceiver.type
+                val receiverScopes = listOfNotNull(
+                    receiverType.scope?.declarationScope,
+                    receiverType.syntheticJavaPropertiesScope?.declarationScope
+                )
+                for (recScope in receiverScopes) {
+                    for (decl in recScope.declarations) {
+                        val name = (decl as? KaNamedSymbol)?.name?.asString() ?: continue
+                        if (lowerPrefix.isNotEmpty() && !name.lowercase().startsWith(lowerPrefix)) {
+                            continue
+                        }
+                        val kind = symbolKind(decl)
+                        if (!seen.add("$kind::$name")) continue
+                        val detail = renderSignature(decl)
+                        result.add(K2ScopeCandidate(name, kind, detail))
+                    }
+                }
+            }
             result
         }
     }

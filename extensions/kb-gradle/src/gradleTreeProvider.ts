@@ -78,6 +78,98 @@ function hasUnresolvedOutput(module: ModuleInfo): boolean {
   );
 }
 
+function relativizeErrorPath(rawPath: string, projectRoot?: string): string {
+  const cleaned = rawPath.trim().replace(/^file:\/\//i, '');
+  if (projectRoot) {
+    const absRoot = path.resolve(projectRoot);
+    const absPath = path.resolve(cleaned);
+    const rel = path.relative(absRoot, absPath);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.replace(/\\/g, '/');
+    }
+    if (absPath === absRoot) {
+      return path.basename(absRoot);
+    }
+  }
+  const parts = cleaned.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.length >= 2 ? parts.slice(-2).join('/') : (parts[0] ?? cleaned);
+}
+
+function formatCompactErrorSummary(
+  errorSummary?: string,
+  projectRoot?: string,
+  maxLen = 140
+): string {
+  if (!errorSummary) {
+    return '';
+  }
+  const lines = errorSummary
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return '';
+  }
+
+  let compactLocation: string | undefined;
+  let diagnosticLine: string | undefined;
+  for (const line of lines) {
+    if (!compactLocation) {
+      const fileMatch = /^(?:Build|Settings) file '([^']+)'(?: line:\s*(\d+))?/i.exec(line)
+        ?? /^Script '([^']+)'(?: line:\s*(\d+))?/i.exec(line);
+      if (fileMatch) {
+        const rel = relativizeErrorPath(fileMatch[1], projectRoot);
+        compactLocation = fileMatch[2] ? `${rel}:${fileMatch[2]}` : rel;
+        continue;
+      }
+      const ktsMatch = /^e:\s+(?:file:\/\/)?(.+?):(\d+):(\d+):\s*(.+)$/.exec(line);
+      if (ktsMatch) {
+        const rel = relativizeErrorPath(ktsMatch[1], projectRoot);
+        compactLocation = `${rel}:${ktsMatch[2]}:${ktsMatch[3]}`;
+        diagnosticLine = ktsMatch[4].trim();
+        break;
+      }
+    }
+    if (!diagnosticLine) {
+      if (line.startsWith('^ ')) {
+        diagnosticLine = line.slice(2).trim();
+      } else if (
+        line.includes('Unresolved reference') ||
+        line.startsWith('Expecting ') ||
+        line.startsWith('Unexpected ') ||
+        line.startsWith('Caused by:')
+      ) {
+        diagnosticLine = line;
+      }
+    }
+  }
+
+  let chosen: string;
+  if (compactLocation && diagnosticLine) {
+    chosen = `${compactLocation}: ${diagnosticLine}`;
+  } else if (diagnosticLine) {
+    chosen = diagnosticLine;
+  } else if (compactLocation) {
+    const rest = lines.find(
+      (line) =>
+        line !== 'Script compilation error:' &&
+        !line.startsWith("Build file '") &&
+        !line.startsWith("Settings file '") &&
+        !line.startsWith("build file '") &&
+        !line.startsWith("Script '")
+    );
+    chosen = rest ? `${compactLocation}: ${rest}` : compactLocation;
+  } else {
+    chosen = lines.find((line) => line !== 'Script compilation error:') ?? lines[0];
+  }
+
+  if (projectRoot) {
+    const escapedRoot = projectRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    chosen = chosen.replace(new RegExp(escapedRoot + '[\\\\/]?', 'g'), '');
+  }
+  return chosen.length > maxLen ? `${chosen.slice(0, maxLen - 3)}...` : chosen;
+}
+
 export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<GradleNode | undefined>();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
@@ -152,8 +244,11 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         );
         if (element.context.stale) {
           const hasModules = element.context.modules.length > 0;
-          const firstErrLine = (element.context.syncError || '').split('\n')[0]?.trim() || '';
-          const shortErr = firstErrLine.length > 60 ? `${firstErrLine.slice(0, 57)}...` : firstErrLine;
+          const shortErr = formatCompactErrorSummary(
+            element.context.syncError,
+            element.context.projectRoot,
+            140
+          );
           item.description = hasModules
             ? (shortErr ? `sync failed (last good) · ${shortErr}` : 'sync failed (using last good)')
             : (shortErr ? `sync failed · ${shortErr}` : 'sync failed');
@@ -176,13 +271,14 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
       }
       case 'syncWarning': {
         const err = element.context.syncError || 'Gradle sync failed';
-        const firstLine = err.split('\n')[0]?.trim() || err;
+        const firstLine =
+          formatCompactErrorSummary(err, element.context.projectRoot, 140) || err;
         const hasModules = element.context.modules.length > 0;
         const item = new vscode.TreeItem(
           hasModules ? 'Sync failed (using last good config)' : 'Gradle sync failed',
           vscode.TreeItemCollapsibleState.None
         );
-        item.description = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
+        item.description = firstLine;
         const lastTime = element.context.lastSyncedAtEpochMs
           ? `\nLast good sync: ${new Date(element.context.lastSyncedAtEpochMs).toLocaleString()}`
           : '';

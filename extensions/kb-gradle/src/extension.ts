@@ -105,6 +105,12 @@ function getSyncDebounceMs(): number {
   return Math.max(200, Math.min(10000, Math.floor(raw)));
 }
 
+function clearOutputIfConfigured(output: vscode.OutputChannel): void {
+  if (getGradleConfig().get<boolean>('clearOutputBeforeRun', true) && typeof output.clear === 'function') {
+    output.clear();
+  }
+}
+
 function isTrackedGradleBuildFile(fsPath: string): boolean {
   return WATCHED_GRADLE_BUILD_FILE_NAMES.has(path.basename(fsPath));
 }
@@ -658,6 +664,7 @@ function runGradleCommand(
     args.push('--offline');
   }
 
+  clearOutputIfConfigured(output);
   output.show(true);
   output.appendLine(`\n[KB Gradle] > ${formatProcessCommand(exe, args)} (cwd: ${projectRoot})`);
   const startedAt = Date.now();
@@ -914,6 +921,7 @@ async function runGradleImportOnce(
     return;
   }
 
+  clearOutputIfConfigured(output);
   output.appendLine('\n[KB Gradle] Starting project import');
   output.appendLine(`  forceRefresh=${options.forceRefresh === true}, scoped=${isScoped}`);
   logGradleConfiguration(output, 'Effective import configuration');
@@ -1028,7 +1036,7 @@ async function runGradleImportOnce(
             publishedModelFingerprints.set(normalizedDir, fingerprint);
           }
           output.appendLine(
-            `[KB Gradle] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)). Reason: ${enriched.syncError ?? 'unknown error'}`
+            `[KB Gradle] Sync failed for ${dir}; keeping last-known-good configuration (${enriched.modules.length} module(s)).\n${enriched.syncError ?? 'unknown error'}`
           );
           notifyStaleFallback(context, output, treeProvider, dir, enriched.syncError);
         } else {
@@ -1075,6 +1083,98 @@ async function runGradleImportOnce(
   }
 }
 
+function relativizeErrorPath(rawPath: string, projectRoot?: string): string {
+  const cleaned = rawPath.trim().replace(/^file:\/\//i, '');
+  if (projectRoot) {
+    const absRoot = path.resolve(projectRoot);
+    const absPath = path.resolve(cleaned);
+    const rel = path.relative(absRoot, absPath);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.replace(/\\/g, '/');
+    }
+    if (absPath === absRoot) {
+      return path.basename(absRoot);
+    }
+  }
+  const parts = cleaned.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.length >= 2 ? parts.slice(-2).join('/') : (parts[0] ?? cleaned);
+}
+
+function formatCompactErrorSummary(
+  errorSummary?: string,
+  projectRoot?: string,
+  maxLen = 360
+): string {
+  if (!errorSummary) {
+    return '';
+  }
+  const lines = errorSummary
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return '';
+  }
+
+  let compactLocation: string | undefined;
+  let diagnosticLine: string | undefined;
+  for (const line of lines) {
+    if (!compactLocation) {
+      const fileMatch = /^(?:Build|Settings) file '([^']+)'(?: line:\s*(\d+))?/i.exec(line)
+        ?? /^Script '([^']+)'(?: line:\s*(\d+))?/i.exec(line);
+      if (fileMatch) {
+        const rel = relativizeErrorPath(fileMatch[1], projectRoot);
+        compactLocation = fileMatch[2] ? `${rel}:${fileMatch[2]}` : rel;
+        continue;
+      }
+      const ktsMatch = /^e:\s+(?:file:\/\/)?(.+?):(\d+):(\d+):\s*(.+)$/.exec(line);
+      if (ktsMatch) {
+        const rel = relativizeErrorPath(ktsMatch[1], projectRoot);
+        compactLocation = `${rel}:${ktsMatch[2]}:${ktsMatch[3]}`;
+        diagnosticLine = ktsMatch[4].trim();
+        break;
+      }
+    }
+    if (!diagnosticLine) {
+      if (line.startsWith('^ ')) {
+        diagnosticLine = line.slice(2).trim();
+      } else if (
+        line.includes('Unresolved reference') ||
+        line.startsWith('Expecting ') ||
+        line.startsWith('Unexpected ') ||
+        line.startsWith('Caused by:')
+      ) {
+        diagnosticLine = line;
+      }
+    }
+  }
+
+  let chosen: string;
+  if (compactLocation && diagnosticLine) {
+    chosen = `${compactLocation}: ${diagnosticLine}`;
+  } else if (diagnosticLine) {
+    chosen = diagnosticLine;
+  } else if (compactLocation) {
+    const rest = lines.find(
+      (line) =>
+        line !== 'Script compilation error:' &&
+        !line.startsWith("Build file '") &&
+        !line.startsWith("Settings file '") &&
+        !line.startsWith("build file '") &&
+        !line.startsWith("Script '")
+    );
+    chosen = rest ? `${compactLocation}: ${rest}` : compactLocation;
+  } else {
+    chosen = lines.find((line) => line !== 'Script compilation error:') ?? lines[0];
+  }
+
+  if (projectRoot) {
+    const escapedRoot = projectRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    chosen = chosen.replace(new RegExp(escapedRoot + '[\\\\/]?', 'g'), '');
+  }
+  return chosen.length > maxLen ? `${chosen.slice(0, maxLen - 3)}...` : chosen;
+}
+
 function notifyStaleFallback(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
@@ -1088,7 +1188,8 @@ function notifyStaleFallback(
   }
   staleToastVisible = true;
   const projectName = path.basename(dir);
-  const shortErr = errorSummary ? `: ${errorSummary.split('\n')[0].slice(0, 120)}` : '';
+  const compact = formatCompactErrorSummary(errorSummary, dir, 360);
+  const shortErr = compact ? `: ${compact}` : '';
   const suffix = hasLastGood ? ' (using last good config)' : '';
   void vscode.window
     .showWarningMessage(

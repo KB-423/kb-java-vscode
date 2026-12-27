@@ -480,6 +480,11 @@
           "maximum": 10000,
           "description": "Debounce delay in milliseconds before running or prompting a Maven sync after pom.xml changes."
         },
+        "kb.maven.clearOutputBeforeRun": {
+          "type": "boolean",
+          "default": true,
+          "description": "Clear the KB Maven output channel before starting a project sync or goal execution."
+        },
         "kb.maven.showBasicPhases": {
           "type": "boolean",
           "default": true,

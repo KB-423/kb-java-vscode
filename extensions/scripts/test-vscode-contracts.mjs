@@ -113,6 +113,8 @@ async function runExtensionContracts() {
   let mockConfigOverrides = {};
 
   const syncStatusEvents = [];
+  const outputClearCounts = new Map();
+  const warningMessages = [];
 
   class MockLanguageClient {
     async start() {}
@@ -276,13 +278,19 @@ async function runExtensionContracts() {
             onDidRenameFiles: () => ({ dispose() {} }),
           },
           window: {
-            createOutputChannel: () => ({ appendLine() {}, append() {}, show() {}, dispose() {} }),
+            createOutputChannel: (name) => ({
+              appendLine() {},
+              append() {},
+              show() {},
+              clear() { outputClearCounts.set(name, (outputClearCounts.get(name) ?? 0) + 1); },
+              dispose() {},
+            }),
             createStatusBarItem: () => ({ text: '', tooltip: '', show() {}, dispose() {} }),
             createTreeView: (viewId, opts) => {
               if (opts?.treeDataProvider) treeProviders.set(viewId, opts.treeDataProvider);
               return { dispose() {} };
             },
-            showWarningMessage: async () => undefined,
+            showWarningMessage: async (msg) => { warningMessages.push(String(msg)); return undefined; },
             showInformationMessage: async () => undefined,
             showErrorMessage: async () => undefined,
           },
@@ -569,33 +577,45 @@ async function runExtensionContracts() {
         'kb.gradle.syncDebounceMs': 200,
       };
       syncStatusEvents.length = 0;
+      outputClearCounts.set('KB Gradle', 0);
       await commandHandlers.get('kb.gradle.refreshWorkspace')();
       assert.deepEqual(gradleServer.importedRoots, [gProjA, gProjB], 'Initial Gradle refresh must import both projects');
       assert.equal(treeProviders.get('kbGradleProjects').getChildren().length, 2);
       assert.deepEqual(syncStatusEvents, [{ syncing: true }, { syncing: false }], 'Initial Gradle load must send kb/syncStatus true->false');
+      assert.equal(outputClearCounts.get('KB Gradle'), 1, 'clearOutputBeforeRun=true (default) must clear KB Gradle output before sync');
 
       // Manual save (Ctrl+S) in sub-a + duplicate FS watcher event -> ONLY gradle-proj-a re-imports, ZERO kb/syncStatus flash
       gradleServer.importedRoots.length = 0;
       syncStatusEvents.length = 0;
+      mockConfigOverrides['kb.gradle.clearOutputBeforeRun'] = false;
+      outputClearCounts.set('KB Gradle', 0);
       fireEditorSave(gSubABuild, 1 /* Manual */);
       const gradleWatcher = watchers.find((w) => String(w.glob).includes('build.gradle'));
       gradleWatcher?.fireChange({ fsPath: gSubABuild, path: gSubABuild, scheme: 'file' });
       await waitMs(400);
       assert.deepEqual(gradleServer.importedRoots, [gProjA], 'Saving gradle-proj-a/sub-a must ONLY refresh gradle-proj-a');
       assert.equal(syncStatusEvents.length, 0, 'Incremental Gradle re-sync must NOT send kb/syncStatus to flash LSP diagnostics');
+      assert.equal(outputClearCounts.get('KB Gradle'), 0, 'clearOutputBeforeRun=false must NOT clear KB Gradle output before sync');
+      delete mockConfigOverrides['kb.gradle.clearOutputBeforeRun'];
       assert.deepEqual(
         treeProviders.get('kbGradleProjects').getChildren().map((n) => n.context.projectRoot),
         [gProjA, gProjB],
         'Scoped Gradle refresh must preserve sibling project order in tree'
       );
 
-      // Failed re-sync with last-known-good modules -> ZERO syncWarning child row, root node shows concise error
+      // Failed re-sync with last-known-good modules -> ZERO syncWarning child row, root node & toast show relative path:line + root cause without cutting filenames
       gradleServer.importedRoots.length = 0;
+      warningMessages.length = 0;
       gradleServer.setNextResultOverride((base) => ({
         ...base,
         fromCache: true,
         stale: true,
-        syncError: 'Syntax error at line 3',
+        syncError: [
+          `Build file '${gProjA}/sub-a/build.gradle.kts' line: 7`,
+          'Script compilation error:',
+          '  Line 7:     implementation',
+          '              ^ Unresolved reference: implementation',
+        ].join('\n'),
       }));
       fireEditorSave(gSubABuild, 1 /* Manual */);
       await waitMs(400);
@@ -610,8 +630,16 @@ async function runExtensionContracts() {
       );
       const gProjAItem = gTree.getTreeItem(gProjANode);
       assert.ok(
-        String(gProjAItem.description).includes('sync failed') && String(gProjAItem.description).includes('Syntax error at line 3'),
-        `Expected concise error summary on root description, got: ${gProjAItem.description}`
+        String(gProjAItem.description).includes('sync failed')
+          && String(gProjAItem.description).includes('sub-a/build.gradle.kts:7')
+          && String(gProjAItem.description).includes('Unresolved reference: implementation'),
+        `Expected relative file:line + root cause on root description, got: ${gProjAItem.description}`
+      );
+      assert.ok(
+        warningMessages.some((m) =>
+          m.includes('sub-a/build.gradle.kts:7') && m.includes('Unresolved reference: implementation')
+        ),
+        `Expected warning toast to include full relative file:line + root cause, got: ${JSON.stringify(warningMessages)}`
       );
 
       // Auto-save (AfterDelay) in manual mode -> ZERO imports
@@ -658,20 +686,26 @@ async function runExtensionContracts() {
         'kb.maven.syncDebounceMs': 200,
       };
       syncStatusEvents.length = 0;
+      outputClearCounts.set('KB Maven', 0);
       await commandHandlers.get('kb.maven.refreshWorkspace')();
       assert.deepEqual(mavenServer.importedRoots, [mProjA, mProjB], 'Initial Maven refresh must import both projects');
       assert.equal(treeProviders.get('kbMavenProjects').getChildren().length, 2);
       assert.deepEqual(syncStatusEvents, [{ syncing: true }, { syncing: false }], 'Initial Maven load must send kb/syncStatus true->false');
+      assert.equal(outputClearCounts.get('KB Maven'), 1, 'clearOutputBeforeRun=true (default) must clear KB Maven output before sync');
 
       // Manual save (Ctrl+S) in mod-a + duplicate FS watcher event -> ONLY maven-proj-a re-imports, ZERO kb/syncStatus flash
       mavenServer.importedRoots.length = 0;
       syncStatusEvents.length = 0;
+      mockConfigOverrides['kb.maven.clearOutputBeforeRun'] = false;
+      outputClearCounts.set('KB Maven', 0);
       fireEditorSave(mModAPom, 1 /* Manual */);
       const mavenWatcher = watchers.find((w) => String(w.glob) === '**/pom.xml');
       mavenWatcher?.fireChange({ fsPath: mModAPom, path: mModAPom, scheme: 'file' });
       await waitMs(400);
       assert.deepEqual(mavenServer.importedRoots, [mProjA], 'Saving maven-proj-a/mod-a must ONLY refresh maven-proj-a');
       assert.equal(syncStatusEvents.length, 0, 'Incremental Maven re-sync must NOT send kb/syncStatus to flash LSP diagnostics');
+      assert.equal(outputClearCounts.get('KB Maven'), 0, 'clearOutputBeforeRun=false must NOT clear KB Maven output before sync');
+      delete mockConfigOverrides['kb.maven.clearOutputBeforeRun'];
       assert.deepEqual(
         treeProviders.get('kbMavenProjects').getChildren().map((n) => n.context.projectRoot),
         [mProjA, mProjB],

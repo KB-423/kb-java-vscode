@@ -97,12 +97,15 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
                     : controller.findModel(build.getRootProject(), GradleProject.class);
             indexGradleProjects(rootGradleProject, gradleProjectsByPath);
         } catch (Exception error) {
+            String fullError = extractFullErrorMessage(error);
             System.err.println("[kb-gradle-server] Root GradleProject model lookup failed ("
-                    + (buildPrefix.isEmpty() ? ":" : buildPrefix) + "): " + error.getMessage());
-            String summary = extractErrorSummary(error);
-            if (summary != null && !summary.isBlank() && !configurationErrors.contains(summary)) {
-                configurationErrors.add(summary);
+                    + (buildPrefix.isEmpty() ? ":" : buildPrefix) + "):\n" + fullError);
+            if (fullError != null && !fullError.isBlank() && !configurationErrors.contains(fullError)) {
+                configurationErrors.add(fullError);
             }
+            // Project configuration itself failed; skip per-subproject model lookups to avoid
+            // triggering redundant doomed calls and flooding stderr with duplicate daemon traces.
+            return;
         }
 
         for (BasicGradleProject project : build.getProjects()) {
@@ -177,8 +180,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             basic = controller.findModel(project, BasicAndroidProject.class);
         } catch (Exception error) {
             System.err.println("[kb-gradle-server] AGP model lookup failed for "
-                    + project.getPath() + ": " + error.getMessage());
-            error.printStackTrace(System.err);
+                    + project.getPath() + ": " + extractFullErrorMessage(error));
             return null;
         }
         if (basic == null) {
@@ -402,8 +404,7 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
             );
         } catch (Exception error) {
             System.err.println("[kb-gradle-server] AGP dependency model lookup failed for "
-                    + project.getPath() + " (" + variant + "): " + error.getMessage());
-            error.printStackTrace(System.err);
+                    + project.getPath() + " (" + variant + "): " + extractFullErrorMessage(error));
             return null;
         }
     }
@@ -682,51 +683,95 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         try {
             return controller.findModel(project, type);
         } catch (Exception error) {
+            String fullError = extractFullErrorMessage(error);
             System.err.println("[kb-gradle-server] Gradle model lookup failed for "
-                    + project.getPath() + " / " + type.getSimpleName() + ": "
-                    + error.getMessage());
-            error.printStackTrace(System.err);
+                    + project.getPath() + " / " + type.getSimpleName() + ":\n" + fullError);
             if (configurationErrors != null) {
-                String summary = extractErrorSummary(error);
-                if (summary != null && !summary.isBlank() && !configurationErrors.contains(summary)) {
-                    configurationErrors.add(summary);
+                if (fullError != null && !fullError.isBlank() && !configurationErrors.contains(fullError)) {
+                    configurationErrors.add(fullError);
                 }
             }
             return null;
         }
     }
 
-    private static String extractErrorSummary(Throwable error) {
+    private static final int MAX_ERROR_MESSAGE_LENGTH = 8_000;
+
+    static String extractFullErrorMessage(Throwable error) {
+        if (error == null) {
+            return "Gradle configuration failed";
+        }
         String best = null;
+        int bestScore = Integer.MIN_VALUE;
+        String locationHeader = null;
         Throwable cur = error;
         int depth = 0;
-        while (cur != null && depth < 16) {
+        while (cur != null && depth < 20) {
             String msg = cur.getMessage();
             if (msg != null && !msg.isBlank()) {
-                String cleaned = msg.replace('\r', '\n').trim();
-                if (cleaned.contains(".gradle") || cleaned.contains("ScriptCompilation") || cleaned.contains("line ")) {
-                    best = firstLines(cleaned);
-                } else if (best == null || !best.contains(".gradle")) {
-                    best = firstLines(cleaned);
+                String cleaned = msg.replace("\r\n", "\n").replace('\r', '\n').trim();
+                if (locationHeader == null) {
+                    for (String line : cleaned.split("\n")) {
+                        String t = line.trim();
+                        if (t.startsWith("Build file '")
+                                || t.startsWith("Settings file '")
+                                || t.startsWith("Script '")
+                                || t.startsWith("build file '")) {
+                            locationHeader = t;
+                            break;
+                        }
+                    }
+                }
+                int score = scoreErrorMessage(cleaned, cur.getClass().getSimpleName(), depth);
+                if (score >= bestScore) {
+                    best = cleaned;
+                    bestScore = score;
                 }
             }
             cur = cur.getCause();
             depth++;
         }
-        return best != null ? best : (error != null ? error.getClass().getSimpleName() : "Gradle configuration failed");
+        if (best == null || best.isBlank()) {
+            best = error.getClass().getSimpleName();
+        }
+        if (locationHeader != null && !best.contains(locationHeader)
+                && !best.contains("Build file '")
+                && !best.contains("Settings file '")
+                && !best.contains("build file '")) {
+            best = locationHeader + "\n" + best;
+        }
+        if (best.length() > MAX_ERROR_MESSAGE_LENGTH) {
+            return best.substring(0, MAX_ERROR_MESSAGE_LENGTH - 3) + "...";
+        }
+        return best;
     }
 
-    private static String firstLines(String text) {
-        StringBuilder sb = new StringBuilder();
-        int count = 0;
-        for (String line : text.split("\n")) {
-            String t = line.trim();
-            if (t.isEmpty()) continue;
-            if (sb.length() > 0) sb.append(" | ");
-            sb.append(t);
-            if (++count >= 2) break;
+    private static int scoreErrorMessage(String msg, String className, int depth) {
+        int score = depth;
+        if (msg.contains("Script compilation error")
+                || msg.contains("Unresolved reference")
+                || msg.contains("e: file:")
+                || msg.contains("startup failed")
+                || msg.contains("UnknownPluginException")
+                || msg.contains("Could not resolve")
+                || msg.contains("Plugin [id:")) {
+            score += 100;
+        } else if (msg.contains(".gradle") || msg.contains("line:") || msg.contains("line ")) {
+            score += 50;
         }
-        return sb.toString();
+        if (msg.contains("\n")) {
+            score += 10;
+        }
+        if (msg.startsWith("Could not fetch model of type")
+                || msg.startsWith("Could not run build action")
+                || msg.startsWith("A problem occurred configuring project")
+                || msg.startsWith("A problem occurred evaluating")) {
+            score -= 20;
+        }
+        if (className != null && className.contains("ScriptCompilation")) {
+            score += 20;
+        }
+        return score;
     }
 
     private static String absolute(File file) {
