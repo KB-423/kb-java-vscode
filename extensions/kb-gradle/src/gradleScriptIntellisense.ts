@@ -303,6 +303,512 @@ function isGroovyGradleFile(doc: vscode.TextDocument): boolean {
   );
 }
 
+interface ParsedGradleRef {
+  kind: 'include' | 'project' | 'includeBuild' | 'applyFrom';
+  target: string;
+  tokenRange: vscode.Range;
+  contentRange: vscode.Range;
+}
+
+interface ResolvedGradleSubproject {
+  gradlePath: string;
+  projectDir: string;
+  buildFile: string;
+}
+
+function buildLineStarts(text: string): number[] {
+  const starts: number[] = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10 /* \n */) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function offsetToPosition(lineStarts: number[], offset: number): vscode.Position {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const line = Math.max(0, hi);
+  return new vscode.Position(line, Math.max(0, offset - lineStarts[line]));
+}
+
+function isPositionInRange(pos: vscode.Position, range: vscode.Range): boolean {
+  if (pos.line < range.start.line || pos.line > range.end.line) {
+    return false;
+  }
+  if (pos.line === range.start.line && pos.character < range.start.character) {
+    return false;
+  }
+  if (pos.line === range.end.line && pos.character > range.end.character) {
+    return false;
+  }
+  return true;
+}
+
+function stripGradleCommentsPreservingOffsets(text: string): string {
+  const out = text.split('');
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = i + 1 < text.length ? text[i + 1] : '';
+    if (inSingle) {
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inSingle = false;
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') {
+        out[i] = ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i += 2;
+      while (i < text.length) {
+        if (text[i] === '*' && i + 1 < text.length && text[i + 1] === '/') {
+          out[i] = ' ';
+          out[i + 1] = ' ';
+          i += 2;
+          break;
+        }
+        if (text[i] !== '\n' && text[i] !== '\r') {
+          out[i] = ' ';
+        }
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return out.join('');
+}
+
+function scanQuotedString(
+  text: string,
+  quoteStart: number
+): { value: string; contentStart: number; contentEnd: number; tokenEnd: number } | undefined {
+  const quote = text[quoteStart];
+  if (quote !== '"' && quote !== "'") {
+    return undefined;
+  }
+  let i = quoteStart + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') {
+      return undefined;
+    }
+    if (ch === quote) {
+      const value = text.slice(quoteStart + 1, i);
+      return {
+        value,
+        contentStart: quoteStart + 1,
+        contentEnd: i,
+        tokenEnd: i + 1,
+      };
+    }
+    i++;
+  }
+  return undefined;
+}
+
+function extractGradleScriptReferences(rawText: string): ParsedGradleRef[] {
+  const cleaned = stripGradleCommentsPreservingOffsets(rawText);
+  const lineStarts = buildLineStarts(rawText);
+  const refs: ParsedGradleRef[] = [];
+
+  // Match parenthesized calls: include(...), project(...), findProject(...), includeBuild(...), apply(...)
+  const callRegex = /\b(include|includeBuild|project|findProject|apply)\s*\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = callRegex.exec(cleaned)) !== null) {
+    const fnName = match[1];
+    // Skip member calls like `foo.project(...)` except `settings.include(...)` / `dependencies.project(...)` / `this.project(...)`
+    let prevIdx = match.index - 1;
+    while (prevIdx >= 0 && /\s/.test(cleaned[prevIdx])) prevIdx--;
+    if (prevIdx >= 0 && cleaned[prevIdx] === '.') {
+      const beforeDot = cleaned.slice(Math.max(0, prevIdx - 24), prevIdx);
+      if (!/\b(?:settings|dependencies|this|rootProject)$/.test(beforeDot)) {
+        continue;
+      }
+    }
+
+    const openParen = cleaned.indexOf('(', match.index + fnName.length);
+    if (openParen < 0) continue;
+
+    let depth = 1;
+    let i = openParen + 1;
+    let lastSegmentStart = openParen + 1;
+    while (i < cleaned.length && depth > 0) {
+      const ch = cleaned[i];
+      if (ch === '"' || ch === "'") {
+        const str = scanQuotedString(cleaned, i);
+        if (!str) {
+          i++;
+          continue;
+        }
+        if (depth === 1 && str.value.trim().length > 0 && !str.value.includes('$')) {
+          const prefixBeforeStr = cleaned.slice(lastSegmentStart, i).trim();
+          let kind: ParsedGradleRef['kind'] | undefined;
+          if (fnName === 'include') {
+            if (prefixBeforeStr === '' || /^projectPaths\s*=/.test(prefixBeforeStr)) {
+              kind = 'include';
+            }
+          } else if (fnName === 'includeBuild') {
+            if (prefixBeforeStr === '' || /^rootProject\s*=/.test(prefixBeforeStr)) {
+              kind = 'includeBuild';
+            }
+          } else if (fnName === 'project' || fnName === 'findProject') {
+            if (prefixBeforeStr === '' || /^path\s*[=:]\s*$/.test(prefixBeforeStr)) {
+              kind = 'project';
+            }
+          } else if (fnName === 'apply') {
+            if (/^from\s*[=:]\s*$/.test(prefixBeforeStr)) {
+              kind = 'applyFrom';
+            }
+          }
+          if (kind) {
+            refs.push({
+              kind,
+              target: str.value.trim(),
+              tokenRange: new vscode.Range(
+                offsetToPosition(lineStarts, i),
+                offsetToPosition(lineStarts, str.tokenEnd)
+              ),
+              contentRange: new vscode.Range(
+                offsetToPosition(lineStarts, str.contentStart),
+                offsetToPosition(lineStarts, str.contentEnd)
+              ),
+            });
+          }
+        }
+        i = str.tokenEnd;
+        continue;
+      }
+      if (ch === '(' || ch === '[' || ch === '{') {
+        depth++;
+      } else if (ch === ')' || ch === ']' || ch === '}') {
+        depth--;
+      } else if (ch === ',' && depth === 1) {
+        lastSegmentStart = i + 1;
+      }
+      i++;
+    }
+  }
+
+  // Also support unparenthesized Groovy forms on a single line (e.g., `include ':a', ':b'` / `includeBuild 'lib'`)
+  const groovyUnparenRegex = /^[ \t]*(include|includeBuild)\s+(['"][^\r\n]*)/gm;
+  while ((match = groovyUnparenRegex.exec(cleaned)) !== null) {
+    const kind: ParsedGradleRef['kind'] = match[1] === 'include' ? 'include' : 'includeBuild';
+    const argsStart = match.index + match[0].length - match[2].length;
+    const argsText = match[2];
+    let idx = 0;
+    while (idx < argsText.length) {
+      if (argsText[idx] === '"' || argsText[idx] === "'") {
+        const str = scanQuotedString(argsText, idx);
+        if (str && str.value.trim().length > 0 && !str.value.includes('$')) {
+          const absStart = argsStart + idx;
+          refs.push({
+            kind,
+            target: str.value.trim(),
+            tokenRange: new vscode.Range(
+              offsetToPosition(lineStarts, absStart),
+              offsetToPosition(lineStarts, argsStart + str.tokenEnd)
+            ),
+            contentRange: new vscode.Range(
+              offsetToPosition(lineStarts, argsStart + str.contentStart),
+              offsetToPosition(lineStarts, argsStart + str.contentEnd)
+            ),
+          });
+          idx = str.tokenEnd;
+          continue;
+        }
+      }
+      idx++;
+    }
+  }
+
+  return refs;
+}
+
+function findGradleScriptReferenceAtPosition(
+  doc: vscode.TextDocument,
+  position: vscode.Position
+): ParsedGradleRef | undefined {
+  const refs = extractGradleScriptReferences(doc.getText());
+  for (const ref of refs) {
+    if (isPositionInRange(position, ref.tokenRange)) {
+      return ref;
+    }
+  }
+  return undefined;
+}
+
+function parseSettingsProjectDirOverrides(projectRoot?: string): Map<string, string> {
+  const overrides = new Map<string, string>();
+  if (!projectRoot) return overrides;
+  for (const name of ['settings.gradle.kts', 'settings.gradle']) {
+    const settingsFile = path.join(projectRoot, name);
+    if (!fs.existsSync(settingsFile)) continue;
+    try {
+      const cleaned = stripGradleCommentsPreservingOffsets(fs.readFileSync(settingsFile, 'utf8'));
+      const re =
+        /\bproject\s*\(\s*["']([^"'$]+)["']\s*\)\s*\.projectDir\s*=\s*(?:new\s+File|file)\s*\(\s*(?:rootDir\s*,\s*)?["']([^"'$]+)["']\s*\)/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(cleaned)) !== null) {
+        const canonPath = ':' + m[1].trim().replace(/^:+/, '');
+        const resolvedDir = path.resolve(projectRoot, m[2].trim());
+        overrides.set(canonPath, resolvedDir);
+      }
+    } catch {
+      // ignore unreadable settings file
+    }
+    break;
+  }
+  return overrides;
+}
+
+function parseSettingsIncludedPaths(projectRoot?: string): string[] {
+  if (!projectRoot) return [];
+  for (const name of ['settings.gradle.kts', 'settings.gradle']) {
+    const settingsFile = path.join(projectRoot, name);
+    if (!fs.existsSync(settingsFile)) continue;
+    try {
+      const refs = extractGradleScriptReferences(fs.readFileSync(settingsFile, 'utf8'));
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const ref of refs) {
+        if (ref.kind !== 'include') continue;
+        const canon = ':' + ref.target.replace(/^:+/, '');
+        if (canon.length > 1 && !seen.has(canon)) {
+          seen.add(canon);
+          out.push(canon);
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function findBuildFileInProjectDir(
+  dir: string,
+  subName: string,
+  preferKts: boolean
+): string | undefined {
+  const candidates = preferKts
+    ? ['build.gradle.kts', 'build.gradle', `${subName}.gradle.kts`, `${subName}.gradle`]
+    : ['build.gradle', 'build.gradle.kts', `${subName}.gradle`, `${subName}.gradle.kts`];
+  for (const candidate of candidates) {
+    const file = path.join(dir, candidate);
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+      return file;
+    }
+  }
+  return undefined;
+}
+
+function resolveGradleSubprojectBuildFile(
+  rawTarget: string,
+  effectiveRoot: string | undefined,
+  workspace: WorkspaceContext | undefined,
+  preferKts: boolean
+): ResolvedGradleSubproject | undefined {
+  const subPath = rawTarget.trim().replace(/^:+/, '');
+  if (!subPath) return undefined;
+  const canonPath = `:${subPath}`;
+  const subSegments = subPath.split(':').filter(Boolean);
+  const subName = subSegments[subSegments.length - 1] ?? subPath;
+  const candidateDirs: string[] = [];
+  const seenDirs = new Set<string>();
+  const addDir = (dir?: string): void => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (!seenDirs.has(key)) {
+      seenDirs.add(key);
+      candidateDirs.push(resolved);
+    }
+  };
+
+  // 1. Exact Gradle path match in loaded WorkspaceContext modules (tasks path prefix or relative path)
+  if (workspace?.modules && workspace.modules.length > 0) {
+    const wsRootNorm = path.resolve(workspace.projectRoot);
+    for (const mod of workspace.modules) {
+      const taskPrefixMatch = mod.tasks?.some(
+        (t) => typeof t.path === 'string' && t.path.startsWith(`${canonPath}:`)
+      );
+      if (taskPrefixMatch) {
+        addDir(mod.rootDir);
+      }
+      const rel = path.relative(wsRootNorm, path.resolve(mod.rootDir));
+      if (rel && !rel.startsWith('..')) {
+        const modGradlePath = `:${rel.split(path.sep).join(':')}`;
+        if (modGradlePath === canonPath) {
+          addDir(mod.rootDir);
+        }
+      }
+    }
+  }
+
+  // 2. Custom projectDir overrides from settings.gradle(.kts)
+  const overrides = parseSettingsProjectDirOverrides(effectiveRoot);
+  const customDir = overrides.get(canonPath);
+  if (customDir) {
+    addDir(customDir);
+  }
+
+  // 3. Standard Gradle subproject directory layout: <root>/<seg1>/<seg2>...
+  if (effectiveRoot && subSegments.length > 0) {
+    addDir(path.join(effectiveRoot, ...subSegments));
+  }
+
+  // 4. Unique leaf-name match in WorkspaceContext modules (handles flat-dir custom layouts)
+  if (workspace?.modules && workspace.modules.length > 0) {
+    const leafMatches = workspace.modules.filter(
+      (m) => m.name === subName || path.basename(m.rootDir) === subName
+    );
+    if (leafMatches.length === 1) {
+      addDir(leafMatches[0].rootDir);
+    }
+  }
+
+  for (const dir of candidateDirs) {
+    const buildFile = findBuildFileInProjectDir(dir, subName, preferKts);
+    if (buildFile) {
+      return {
+        gradlePath: canonPath,
+        projectDir: dir,
+        buildFile,
+      };
+    }
+  }
+  return undefined;
+}
+
+function resolveIncludeBuildFile(
+  rawTarget: string,
+  fromScriptPath: string,
+  preferKts: boolean
+): string | undefined {
+  const targetDir = path.resolve(path.dirname(fromScriptPath), rawTarget.trim());
+  const candidates = preferKts
+    ? ['settings.gradle.kts', 'settings.gradle', 'build.gradle.kts', 'build.gradle']
+    : ['settings.gradle', 'settings.gradle.kts', 'build.gradle', 'build.gradle.kts'];
+  for (const candidate of candidates) {
+    const file = path.join(targetDir, candidate);
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+      return file;
+    }
+  }
+  return undefined;
+}
+
+function makeLocationLink(
+  originSelectionRange: vscode.Range,
+  targetFile: string,
+  targetLine = 0,
+  targetCol = 0
+): vscode.LocationLink {
+  const pos = new vscode.Position(targetLine, targetCol);
+  const targetRange = new vscode.Range(pos, pos);
+  return {
+    originSelectionRange,
+    targetUri: vscode.Uri.file(targetFile),
+    targetRange,
+    targetSelectionRange: targetRange,
+  };
+}
+
+function collectAvailableSubprojectPaths(
+  workspace: WorkspaceContext | undefined,
+  effectiveRoot: string | undefined,
+  currentModuleDir?: string
+): Array<{ gradlePath: string; detail: string }> {
+  const map = new Map<string, string>();
+  const currentKey = currentModuleDir
+    ? (process.platform === 'win32' ? path.resolve(currentModuleDir).toLowerCase() : path.resolve(currentModuleDir))
+    : undefined;
+
+  if (workspace?.modules && workspace.modules.length > 0) {
+    const wsRootNorm = path.resolve(workspace.projectRoot);
+    for (const mod of workspace.modules) {
+      const modRootNorm = path.resolve(mod.rootDir);
+      if (modRootNorm === wsRootNorm) continue;
+      const modKey = process.platform === 'win32' ? modRootNorm.toLowerCase() : modRootNorm;
+      if (currentKey && modKey === currentKey) continue;
+      const rel = path.relative(wsRootNorm, modRootNorm);
+      const gradlePath =
+        rel && !rel.startsWith('..')
+          ? `:${rel.split(path.sep).join(':')}`
+          : `:${mod.name}`;
+      map.set(gradlePath, `Subproject at ${rel && !rel.startsWith('..') ? rel.replace(/\\/g, '/') : mod.rootDir}`);
+    }
+  }
+
+  for (const incPath of parseSettingsIncludedPaths(effectiveRoot)) {
+    if (!map.has(incPath)) {
+      const resolved = resolveGradleSubprojectBuildFile(incPath, effectiveRoot, workspace, true);
+      if (resolved) {
+        const modKey =
+          process.platform === 'win32' ? resolved.projectDir.toLowerCase() : resolved.projectDir;
+        if (currentKey && modKey === currentKey) continue;
+        const rel = effectiveRoot
+          ? path.relative(effectiveRoot, resolved.projectDir).replace(/\\/g, '/')
+          : resolved.projectDir;
+        map.set(incPath, `Subproject at ${rel}`);
+      } else {
+        map.set(incPath, 'Included in settings.gradle');
+      }
+    }
+  }
+
+  return Array.from(map.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([gradlePath, detail]) => ({ gradlePath, detail }));
+}
+
 function findOwningWorkspaceAndModule(
   fsPath: string,
   workspaces: WorkspaceContext[]
@@ -548,8 +1054,34 @@ export function registerGradleScriptIntellisense(
       const catalog = parseVersionCatalog(effectiveRoot);
       const props = parseGradleProperties(effectiveRoot, module?.rootDir);
 
-      // Handle `libs.` / `libs.versions.` / `libs.bundles.` / `libs.plugins.` completions
+      // Handle `project(":...")` / `findProject(":...")` subproject path completions in both .gradle.kts and .gradle
       const linePrefix = document.lineAt(position.line).text.slice(0, position.character);
+      const projectArgMatch = /\b(?:project|findProject)\s*\(\s*(?:path\s*[=:]\s*)?["']([^"'$]*)$/.exec(linePrefix);
+      if (projectArgMatch) {
+        const typedPath = projectArgMatch[1] ?? '';
+        const replaceRange = new vscode.Range(
+          position.line,
+          position.character - typedPath.length,
+          position.line,
+          position.character
+        );
+        const candidates = collectAvailableSubprojectPaths(
+          workspace,
+          effectiveRoot,
+          module?.rootDir ?? path.dirname(document.uri.fsPath)
+        );
+        if (candidates.length > 0) {
+          return candidates.map((c) => {
+            const item = new vscode.CompletionItem(c.gradlePath, vscode.CompletionItemKind.Module);
+            item.detail = c.detail;
+            item.range = replaceRange;
+            item.insertText = c.gradlePath;
+            return item;
+          });
+        }
+      }
+
+      // Handle `libs.` / `libs.versions.` / `libs.bundles.` / `libs.plugins.` completions
       const libsMatch = /\blibs\.(versions\.|bundles\.|plugins\.)?([A-Za-z0-9_.]*)$/.exec(linePrefix);
       if (libsMatch && catalog) {
         const sub = libsMatch[1];
@@ -708,13 +1240,57 @@ export function registerGradleScriptIntellisense(
 
   const hoverProvider: vscode.HoverProvider = {
     provideHover(document, position) {
-      const range = document.getWordRangeAtPosition(position, /[A-Za-z0-9_.-]+/);
-      if (!range) return undefined;
-      const word = document.getText(range);
       const isGroovy = isGroovyGradleFile(document);
       const workspaces = deps.getWorkspaces();
       const { workspace, module } = findOwningWorkspaceAndModule(document.uri.fsPath, workspaces);
       const effectiveRoot = workspace?.projectRoot ?? findNearestGradleRoot(document.uri.fsPath);
+
+      // 0. Subproject / includeBuild / applyFrom string references (both .gradle.kts and .gradle)
+      const scriptRef = findGradleScriptReferenceAtPosition(document, position);
+      if (scriptRef) {
+        if (scriptRef.kind === 'include' || scriptRef.kind === 'project') {
+          const resolved = resolveGradleSubprojectBuildFile(
+            scriptRef.target,
+            effectiveRoot,
+            workspace,
+            !isGroovy
+          );
+          if (resolved) {
+            const relBuild = effectiveRoot
+              ? path.relative(effectiveRoot, resolved.buildFile).replace(/\\/g, '/')
+              : resolved.buildFile;
+            const md = new vscode.MarkdownString();
+            md.appendMarkdown(`**Gradle Subproject** \`${resolved.gradlePath}\`\n\n`);
+            md.appendMarkdown(`Build script: \`${relBuild}\``);
+            return new vscode.Hover(md, scriptRef.contentRange);
+          }
+        } else if (scriptRef.kind === 'includeBuild') {
+          const targetFile = resolveIncludeBuildFile(scriptRef.target, document.uri.fsPath, !isGroovy);
+          if (targetFile) {
+            const rel = effectiveRoot
+              ? path.relative(effectiveRoot, targetFile).replace(/\\/g, '/')
+              : targetFile;
+            const md = new vscode.MarkdownString();
+            md.appendMarkdown(`**Gradle Included Build** \`${scriptRef.target}\`\n\n`);
+            md.appendMarkdown(`Script: \`${rel}\``);
+            return new vscode.Hover(md, scriptRef.contentRange);
+          }
+        } else if (scriptRef.kind === 'applyFrom') {
+          const targetFile = path.resolve(path.dirname(document.uri.fsPath), scriptRef.target);
+          if (fs.existsSync(targetFile) && fs.statSync(targetFile).isFile()) {
+            const rel = effectiveRoot
+              ? path.relative(effectiveRoot, targetFile).replace(/\\/g, '/')
+              : targetFile;
+            const md = new vscode.MarkdownString();
+            md.appendMarkdown(`**Gradle Script** \`${rel}\``);
+            return new vscode.Hover(md, scriptRef.contentRange);
+          }
+        }
+      }
+
+      const range = document.getWordRangeAtPosition(position, /[A-Za-z0-9_.-]+/);
+      if (!range) return undefined;
+      const word = document.getText(range);
 
       // 1. Version catalog `libs.*`
       if (word.startsWith('libs.')) {
@@ -784,14 +1360,43 @@ export function registerGradleScriptIntellisense(
       const { workspace, module } = findOwningWorkspaceAndModule(document.uri.fsPath, workspaces);
       const effectiveRoot = workspace?.projectRoot ?? findNearestGradleRoot(document.uri.fsPath);
 
-      // Gradle Kotlin DSL (.gradle.kts): jump from `libs.*` version catalog accessors to gradle/libs.versions.toml
+      // Gradle Kotlin DSL (.gradle.kts): jump from include(...)/project(":...")/includeBuild(...)/apply(from=...) and libs.*
       if (!isGroovyGradleFile(document)) {
+        const ktsRef = findGradleScriptReferenceAtPosition(document, position);
+        if (ktsRef) {
+          if (ktsRef.kind === 'include' || ktsRef.kind === 'project') {
+            const resolved = resolveGradleSubprojectBuildFile(
+              ktsRef.target,
+              effectiveRoot,
+              workspace,
+              true
+            );
+            if (resolved) {
+              return [makeLocationLink(ktsRef.contentRange, resolved.buildFile)];
+            }
+          } else if (ktsRef.kind === 'includeBuild') {
+            const targetFile = resolveIncludeBuildFile(ktsRef.target, document.uri.fsPath, true);
+            if (targetFile) {
+              return [makeLocationLink(ktsRef.contentRange, targetFile)];
+            }
+          } else if (ktsRef.kind === 'applyFrom') {
+            const resolved = path.resolve(path.dirname(document.uri.fsPath), ktsRef.target);
+            if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+              return [makeLocationLink(ktsRef.contentRange, resolved)];
+            }
+          }
+        }
+
         const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z0-9_.-]+/);
         if (!wordRange) return undefined;
         const word = document.getText(wordRange);
         if (word === 'libs' || word.startsWith('libs.')) {
           const catalog = parseVersionCatalog(effectiveRoot);
           return resolveVersionCatalogLocation(catalog, word);
+        }
+        const prop = parseGradleProperties(effectiveRoot, module?.rootDir).find((p) => p.key === word);
+        if (prop) {
+          return new vscode.Location(vscode.Uri.file(prop.filePath), new vscode.Position(prop.line, 0));
         }
         return undefined;
       }
@@ -803,39 +1408,46 @@ export function registerGradleScriptIntellisense(
       if (analyzed) {
         for (const ref of analyzed.references) {
           const refRange = new vscode.Range(ref.startLine, ref.startCharacter, ref.endLine, ref.endCharacter);
-          if (!refRange.contains(position)) continue;
+          if (!isPositionInRange(position, refRange)) continue;
+
+          // Narrow originSelectionRange inside quotes when refRange is a single-line string literal
+          let originRange = refRange;
+          if (ref.startLine === ref.endLine) {
+            const lineText = document.lineAt(ref.startLine).text;
+            const rawSlice = lineText.slice(ref.startCharacter, ref.endCharacter);
+            if (
+              rawSlice.length >= 2 &&
+              ((rawSlice.startsWith("'") && rawSlice.endsWith("'")) ||
+                (rawSlice.startsWith('"') && rawSlice.endsWith('"')))
+            ) {
+              originRange = new vscode.Range(
+                ref.startLine,
+                ref.startCharacter + 1,
+                ref.endLine,
+                ref.endCharacter - 1
+              );
+            }
+          }
 
           if (ref.kind === 'project' || ref.kind === 'include') {
-            const subPath = ref.target.replace(/^:+/, '');
-            const subName = subPath.split(':').pop() ?? subPath;
-            const candidateDirs = new Set<string>();
-            if (effectiveRoot && subPath) {
-              candidateDirs.add(path.join(effectiveRoot, ...subPath.split(':')));
-            }
-            const targetMod = workspace?.modules?.find(
-              (m) => m.name === subName || path.basename(m.rootDir) === subName
+            const resolved = resolveGradleSubprojectBuildFile(
+              ref.target,
+              effectiveRoot,
+              workspace,
+              false
             );
-            if (targetMod) candidateDirs.add(targetMod.rootDir);
-            for (const dir of candidateDirs) {
-              for (const candidate of ['build.gradle', 'build.gradle.kts']) {
-                const file = path.join(dir, candidate);
-                if (fs.existsSync(file)) {
-                  return new vscode.Location(vscode.Uri.file(file), new vscode.Position(0, 0));
-                }
-              }
+            if (resolved) {
+              return [makeLocationLink(originRange, resolved.buildFile)];
             }
           } else if (ref.kind === 'includeBuild') {
-            const targetDir = path.resolve(path.dirname(document.uri.fsPath), ref.target);
-            for (const candidate of ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts']) {
-              const file = path.join(targetDir, candidate);
-              if (fs.existsSync(file)) {
-                return new vscode.Location(vscode.Uri.file(file), new vscode.Position(0, 0));
-              }
+            const targetFile = resolveIncludeBuildFile(ref.target, document.uri.fsPath, false);
+            if (targetFile) {
+              return [makeLocationLink(originRange, targetFile)];
             }
           } else if (ref.kind === 'applyFrom') {
             const resolved = path.resolve(path.dirname(document.uri.fsPath), ref.target);
-            if (fs.existsSync(resolved)) {
-              return new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0));
+            if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+              return [makeLocationLink(originRange, resolved)];
             }
           } else if (ref.kind === 'versionCatalog') {
             const catalog = parseVersionCatalog(effectiveRoot);
@@ -843,6 +1455,32 @@ export function registerGradleScriptIntellisense(
             if (loc) {
               return loc;
             }
+          }
+        }
+      }
+
+      // Direct Groovy script reference fallback (works even if kb-gradle-server is still starting)
+      const directGroovyRef = findGradleScriptReferenceAtPosition(document, position);
+      if (directGroovyRef) {
+        if (directGroovyRef.kind === 'project' || directGroovyRef.kind === 'include') {
+          const resolved = resolveGradleSubprojectBuildFile(
+            directGroovyRef.target,
+            effectiveRoot,
+            workspace,
+            false
+          );
+          if (resolved) {
+            return [makeLocationLink(directGroovyRef.contentRange, resolved.buildFile)];
+          }
+        } else if (directGroovyRef.kind === 'includeBuild') {
+          const targetFile = resolveIncludeBuildFile(directGroovyRef.target, document.uri.fsPath, false);
+          if (targetFile) {
+            return [makeLocationLink(directGroovyRef.contentRange, targetFile)];
+          }
+        } else if (directGroovyRef.kind === 'applyFrom') {
+          const resolved = path.resolve(path.dirname(document.uri.fsPath), directGroovyRef.target);
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+            return [makeLocationLink(directGroovyRef.contentRange, resolved)];
           }
         }
       }

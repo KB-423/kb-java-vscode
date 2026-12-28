@@ -2,6 +2,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import type { WorkspaceContext } from '@kb-lang/workspace-protocol';
+
+export interface PomIntellisenseDeps {
+  getWorkspaces: () => WorkspaceContext[];
+}
 
 export interface PomPropertyEntry {
   name: string;
@@ -658,7 +663,268 @@ function findCompletionContext(
   };
 }
 
-export function registerPomIntellisense(context: vscode.ExtensionContext): void {
+interface PomNavigationTarget {
+  kind: 'module' | 'parent' | 'dependency';
+  label: string;
+  originRange: vscode.Range;
+  targetFile: string;
+  targetRange: vscode.Range;
+}
+
+function isPosInRange(pos: vscode.Position, range: vscode.Range): boolean {
+  if (pos.line < range.start.line || pos.line > range.end.line) return false;
+  if (pos.line === range.start.line && pos.character < range.start.character) return false;
+  if (pos.line === range.end.line && pos.character > range.end.character) return false;
+  return true;
+}
+
+function resolveReactorModulePom(
+  currentPomPath: string,
+  groupId: string | undefined,
+  artifactId: string,
+  workspaces: WorkspaceContext[]
+): { pomPath: string; targetRange?: vscode.Range } | undefined {
+  const normCurrent = path.resolve(currentPomPath);
+  const candidatePoms: string[] = [];
+  const seen = new Set<string>();
+  const addPom = (p: string): void => {
+    const resolved = path.resolve(p);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (!seen.has(key) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      seen.add(key);
+      candidatePoms.push(resolved);
+    }
+  };
+
+  // 1. Loaded Maven WorkspaceContext modules
+  for (const ws of workspaces) {
+    for (const mod of ws.modules ?? []) {
+      const modPom = path.join(mod.rootDir, 'pom.xml');
+      if (mod.name === artifactId || path.basename(mod.rootDir) === artifactId) {
+        if (!groupId || !mod.groupId || mod.groupId === groupId) {
+          addPom(modPom);
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: inspect parent pom.xml <modules> on disk when workspace isn't synced yet
+  const parentPomPath = path.resolve(path.dirname(normCurrent), '..', 'pom.xml');
+  if (fs.existsSync(parentPomPath) && fs.statSync(parentPomPath).isFile()) {
+    try {
+      const parentRaw = fs.readFileSync(parentPomPath, 'utf8');
+      const cleaned = stripXmlCommentsPreservingOffsets(parentRaw);
+      const rootBody = findRootBody(cleaned, 'project');
+      if (rootBody) {
+        const parentChildren = parseDirectChildren(cleaned, rootBody.bodyStart, rootBody.bodyEnd);
+        for (const child of parentChildren) {
+          if (child.tagName === 'modules') {
+            for (const modEl of parseDirectChildren(cleaned, child.contentStart, child.contentEnd)) {
+              if (modEl.tagName !== 'module' || !modEl.text) continue;
+              let modPath = path.resolve(path.dirname(parentPomPath), modEl.text);
+              if (fs.existsSync(modPath) && fs.statSync(modPath).isDirectory()) {
+                modPath = path.join(modPath, 'pom.xml');
+              }
+              addPom(modPath);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable parent pom
+    }
+  }
+
+  for (const pomPath of candidatePoms) {
+    if (path.resolve(pomPath) === normCurrent) continue;
+    try {
+      const raw = fs.readFileSync(pomPath, 'utf8');
+      const parsed = parsePomText(pomPath, raw, path.basename(path.dirname(pomPath)), new Set());
+      const effectiveGroup = parsed.groupId || parsed.parent?.groupId;
+      if (parsed.artifactId === artifactId && (!groupId || !effectiveGroup || effectiveGroup === groupId)) {
+        return { pomPath, targetRange: parsed.artifactIdRange };
+      }
+    } catch {
+      // ignore unreadable sibling pom
+    }
+  }
+  return undefined;
+}
+
+function interpolateMaybe(raw: string | undefined, props: Map<string, PomPropertyEntry>): string | undefined {
+  if (!raw) return undefined;
+  return raw.replace(PROPERTY_REF_REGEX, (full, key: string) => {
+    const hit = props.get(key.trim());
+    return hit ? hit.resolvedValue : full;
+  });
+}
+
+function findPomNavigationTargetAtPosition(
+  doc: vscode.TextDocument,
+  position: vscode.Position,
+  workspaces: WorkspaceContext[]
+): PomNavigationTarget | undefined {
+  const rawText = doc.getText();
+  const cleaned = stripXmlCommentsPreservingOffsets(rawText);
+  const lineStarts = buildLineStarts(rawText);
+  const rootBody = findRootBody(cleaned, 'project');
+  if (!rootBody) return undefined;
+
+  const topChildren = parseDirectChildren(cleaned, rootBody.bodyStart, rootBody.bodyEnd);
+  const docDir = path.dirname(doc.uri.fsPath);
+  let cachedProps: Map<string, PomPropertyEntry> | undefined;
+  const getProps = (): Map<string, PomPropertyEntry> => {
+    if (!cachedProps) {
+      cachedProps = resolvePomPropertiesForDocument(doc.uri.fsPath, rawText);
+    }
+    return cachedProps;
+  };
+
+  const checkModulesBlock = (modulesEl: DirectChildElement): PomNavigationTarget | undefined => {
+    for (const modEl of parseDirectChildren(cleaned, modulesEl.contentStart, modulesEl.contentEnd)) {
+      if (modEl.tagName !== 'module' || !modEl.text) continue;
+      const contentRange = rangeFromOffsets(lineStarts, modEl.contentStart, modEl.contentEnd);
+      if (!isPosInRange(position, contentRange)) continue;
+      let target = path.resolve(docDir, modEl.text);
+      if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+        target = path.join(target, 'pom.xml');
+      }
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+        return {
+          kind: 'module',
+          label: modEl.text,
+          originRange: contentRange,
+          targetFile: target,
+          targetRange: new vscode.Range(0, 0, 0, 0),
+        };
+      }
+    }
+    return undefined;
+  };
+
+  const checkDependenciesBlock = (depsEl: DirectChildElement): PomNavigationTarget | undefined => {
+    for (const depEl of parseDirectChildren(cleaned, depsEl.contentStart, depsEl.contentEnd)) {
+      if (depEl.tagName !== 'dependency') continue;
+      const depRange = rangeFromOffsets(lineStarts, depEl.tagStart, depEl.tagEnd);
+      if (!isPosInRange(position, depRange)) continue;
+      const depChildren = parseDirectChildren(cleaned, depEl.contentStart, depEl.contentEnd);
+      let groupEl: DirectChildElement | undefined;
+      let artifactEl: DirectChildElement | undefined;
+      for (const dc of depChildren) {
+        if (dc.tagName === 'groupId') groupEl = dc;
+        else if (dc.tagName === 'artifactId') artifactEl = dc;
+      }
+      if (!artifactEl?.text) continue;
+      const artifactRange = rangeFromOffsets(lineStarts, artifactEl.contentStart, artifactEl.contentEnd);
+      const groupRange = groupEl
+        ? rangeFromOffsets(lineStarts, groupEl.contentStart, groupEl.contentEnd)
+        : undefined;
+      const hitRange = isPosInRange(position, artifactRange)
+        ? artifactRange
+        : groupRange && isPosInRange(position, groupRange)
+          ? groupRange
+          : undefined;
+      if (!hitRange) continue;
+
+      const props = getProps();
+      const resolvedArtifact = interpolateMaybe(artifactEl.text, props);
+      const resolvedGroup = interpolateMaybe(groupEl?.text, props);
+      if (!resolvedArtifact || resolvedArtifact.includes('${')) continue;
+      const sibling = resolveReactorModulePom(doc.uri.fsPath, resolvedGroup, resolvedArtifact, workspaces);
+      if (sibling) {
+        return {
+          kind: 'dependency',
+          label: resolvedGroup ? `${resolvedGroup}:${resolvedArtifact}` : resolvedArtifact,
+          originRange: hitRange,
+          targetFile: sibling.pomPath,
+          targetRange: sibling.targetRange ?? new vscode.Range(0, 0, 0, 0),
+        };
+      }
+    }
+    return undefined;
+  };
+
+  for (const child of topChildren) {
+    if (child.tagName === 'modules') {
+      const hit = checkModulesBlock(child);
+      if (hit) return hit;
+    } else if (child.tagName === 'parent') {
+      const parentRange = rangeFromOffsets(lineStarts, child.tagStart, child.tagEnd);
+      if (!isPosInRange(position, parentRange)) continue;
+      const parentChildren = parseDirectChildren(cleaned, child.contentStart, child.contentEnd);
+      const parentInfo: ParsedPomParent = { range: parentRange };
+      let hitRange: vscode.Range | undefined;
+      for (const pc of parentChildren) {
+        if (pc.tagName === 'groupId') parentInfo.groupId = pc.text;
+        else if (pc.tagName === 'artifactId') parentInfo.artifactId = pc.text;
+        else if (pc.tagName === 'version') parentInfo.version = pc.text;
+        else if (pc.tagName === 'relativePath') {
+          if (pc.selfClosing || pc.text === '') {
+            parentInfo.hasExplicitEmptyRelativePath = true;
+            parentInfo.relativePath = '';
+          } else {
+            parentInfo.relativePath = pc.text;
+          }
+        }
+        if (pc.tagName === 'artifactId' || pc.tagName === 'groupId' || pc.tagName === 'relativePath') {
+          const r = rangeFromOffsets(lineStarts, pc.contentStart, pc.contentEnd);
+          if (isPosInRange(position, r)) {
+            hitRange = r;
+          }
+        }
+      }
+      if (hitRange) {
+        const settingsProps = parseSettingsXmlProperties(
+          getEffectiveSettingsPath(),
+          getConfiguredActiveProfiles()
+        );
+        const resolved = resolveParentPomPath(
+          doc.uri.fsPath,
+          parentInfo,
+          getEffectiveLocalRepo(settingsProps.localRepository)
+        );
+        if (resolved) {
+          return {
+            kind: 'parent',
+            label: parentInfo.artifactId || parentInfo.relativePath || 'parent',
+            originRange: hitRange,
+            targetFile: resolved.path,
+            targetRange: new vscode.Range(0, 0, 0, 0),
+          };
+        }
+      }
+    } else if (child.tagName === 'dependencies') {
+      const hit = checkDependenciesBlock(child);
+      if (hit) return hit;
+    } else if (child.tagName === 'dependencyManagement') {
+      for (const dmChild of parseDirectChildren(cleaned, child.contentStart, child.contentEnd)) {
+        if (dmChild.tagName === 'dependencies') {
+          const hit = checkDependenciesBlock(dmChild);
+          if (hit) return hit;
+        }
+      }
+    } else if (child.tagName === 'profiles') {
+      for (const profileEl of parseDirectChildren(cleaned, child.contentStart, child.contentEnd)) {
+        if (profileEl.tagName !== 'profile') continue;
+        for (const pc of parseDirectChildren(cleaned, profileEl.contentStart, profileEl.contentEnd)) {
+          if (pc.tagName === 'modules') {
+            const hit = checkModulesBlock(pc);
+            if (hit) return hit;
+          } else if (pc.tagName === 'dependencies') {
+            const hit = checkDependenciesBlock(pc);
+            if (hit) return hit;
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+export function registerPomIntellisense(
+  context: vscode.ExtensionContext,
+  deps?: PomIntellisenseDeps
+): void {
   const selector: vscode.DocumentSelector = [
     { scheme: 'file', pattern: '**/pom.xml' },
   ];
@@ -666,39 +932,65 @@ export function registerPomIntellisense(context: vscode.ExtensionContext): void 
   const hoverProvider: vscode.HoverProvider = {
     provideHover(doc, position) {
       const ref = findPropertyRefAtPosition(doc, position);
-      if (!ref) {
-        return undefined;
-      }
-      const props = resolvePomPropertiesForDocument(doc.uri.fsPath, doc.getText());
-      const entry = props.get(ref.name);
-      const md = new vscode.MarkdownString();
-      if (!entry) {
-        md.appendMarkdown(`**Maven property** \`\${${ref.name}}\`\n\n`);
-        md.appendMarkdown(`⚠️ Unresolved property (not found in \`pom.xml\`, parent POMs, or \`settings.xml\`).`);
+      if (ref) {
+        const props = resolvePomPropertiesForDocument(doc.uri.fsPath, doc.getText());
+        const entry = props.get(ref.name);
+        const md = new vscode.MarkdownString();
+        if (!entry) {
+          md.appendMarkdown(`**Maven property** \`\${${ref.name}}\`\n\n`);
+          md.appendMarkdown(`⚠️ Unresolved property (not found in \`pom.xml\`, parent POMs, or \`settings.xml\`).`);
+          return new vscode.Hover(md, ref.range);
+        }
+        md.appendMarkdown(`**Maven property** \`${entry.name}\` = \`${entry.resolvedValue}\``);
+        if (entry.rawValue !== entry.resolvedValue) {
+          md.appendMarkdown(`\n\nRaw expression: \`${entry.rawValue}\``);
+        }
+        const lineInfo = entry.range ? `:${entry.range.start.line + 1}` : '';
+        md.appendMarkdown(`\n\nDefined in: \`${entry.sourceLabel}${lineInfo}\``);
         return new vscode.Hover(md, ref.range);
       }
-      md.appendMarkdown(`**Maven property** \`${entry.name}\` = \`${entry.resolvedValue}\``);
-      if (entry.rawValue !== entry.resolvedValue) {
-        md.appendMarkdown(`\n\nRaw expression: \`${entry.rawValue}\``);
+
+      const nav = findPomNavigationTargetAtPosition(doc, position, deps?.getWorkspaces() ?? []);
+      if (nav) {
+        const rel = path.relative(path.dirname(doc.uri.fsPath), nav.targetFile).replace(/\\/g, '/');
+        const title =
+          nav.kind === 'module'
+            ? 'Maven Submodule'
+            : nav.kind === 'parent'
+              ? 'Maven Parent POM'
+              : 'Maven Reactor Module';
+        const md = new vscode.MarkdownString();
+        md.appendMarkdown(`**${title}** \`${nav.label}\`\n\n`);
+        md.appendMarkdown(`POM: \`${rel}\``);
+        return new vscode.Hover(md, nav.originRange);
       }
-      const lineInfo = entry.range ? `:${entry.range.start.line + 1}` : '';
-      md.appendMarkdown(`\n\nDefined in: \`${entry.sourceLabel}${lineInfo}\``);
-      return new vscode.Hover(md, ref.range);
+      return undefined;
     },
   };
 
   const definitionProvider: vscode.DefinitionProvider = {
     provideDefinition(doc, position) {
       const ref = findPropertyRefAtPosition(doc, position);
-      if (!ref) {
-        return undefined;
+      if (ref) {
+        const props = resolvePomPropertiesForDocument(doc.uri.fsPath, doc.getText());
+        const entry = props.get(ref.name);
+        if (!entry || !entry.filePath || !entry.range) {
+          return undefined;
+        }
+        return new vscode.Location(vscode.Uri.file(entry.filePath), entry.range);
       }
-      const props = resolvePomPropertiesForDocument(doc.uri.fsPath, doc.getText());
-      const entry = props.get(ref.name);
-      if (!entry || !entry.filePath || !entry.range) {
-        return undefined;
+
+      const nav = findPomNavigationTargetAtPosition(doc, position, deps?.getWorkspaces() ?? []);
+      if (nav) {
+        const link: vscode.LocationLink = {
+          originSelectionRange: nav.originRange,
+          targetUri: vscode.Uri.file(nav.targetFile),
+          targetRange: nav.targetRange,
+          targetSelectionRange: nav.targetRange,
+        };
+        return [link];
       }
-      return new vscode.Location(vscode.Uri.file(entry.filePath), entry.range);
+      return undefined;
     },
   };
 

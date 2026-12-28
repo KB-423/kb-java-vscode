@@ -2322,7 +2322,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbMave
   watcher.onDidCreate((uri) => handleExternalPomEvent(uri, 'created'));
   watcher.onDidDelete((uri) => handleExternalPomEvent(uri, 'deleted'));
   context.subscriptions.push(watcher);
-  registerPomIntellisense(context);
+  registerPomIntellisense(context, {
+    getWorkspaces: () => treeProvider.getWorkspaces(),
+  });
 
   const initialMavenDirs = resolveConfiguredProjectDirs();
   void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', initialMavenDirs.length > 0);

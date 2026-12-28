@@ -989,6 +989,178 @@ async function runExtensionContracts() {
     }
     console.log('[PASS] Extension Contract 8: Maven root project tree layout aligned with IDEA');
 
+    // =========================================================================
+    // Extension Contract 9: Submodule Navigation (Gradle KTS/Groovy + Maven POM)
+    // =========================================================================
+    {
+      const gradleDef = definitionProviders.find(
+        (p) => Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/*.gradle.kts')
+      );
+      const gradleHover = hoverProviders.find(
+        (p) => Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/*.gradle.kts')
+      );
+      const gradleComp = completionProviders.find(
+        (p) => Array.isArray(p.selector) && p.selector.some((s) => s.pattern === '**/*.gradle.kts')
+      );
+      assert.ok(gradleDef && gradleHover && gradleComp, 'Gradle script providers must be registered');
+
+      const sgitRoot = path.join(tempDir, 'sgit-gradle-kts');
+      const sgitCommon = path.join(sgitRoot, 'sgit-common');
+      const sgitSystem = path.join(sgitRoot, 'sgit-system');
+      const sgitFlow = path.join(sgitRoot, 'sgit-flow');
+      const sgitCustomIsc = path.join(sgitRoot, 'custom', 'isc');
+      const sgitConsole = path.join(sgitRoot, 'sgit-console');
+      for (const dir of [sgitCommon, sgitSystem, sgitFlow, sgitCustomIsc, sgitConsole]) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'build.gradle.kts'), '// subproject build\n');
+      }
+
+      const settingsKtsPath = path.join(sgitRoot, 'settings.gradle.kts');
+      const settingsKtsText = [
+        'rootProject.name = "sgit"',
+        'include(',
+        '    "sgit-common",',
+        '    "sgit-system",',
+        '    "sgit-flow",',
+        '    "sgit-isc",',
+        '    "sgit-console",',
+        ')',
+        'project(":sgit-isc").projectDir = file("custom/isc")',
+      ].join('\n');
+      fs.writeFileSync(settingsKtsPath, settingsKtsText);
+
+      const consoleBuildPath = path.join(sgitConsole, 'build.gradle.kts');
+      const consoleBuildText = [
+        'dependencies {',
+        '    implementation(project(":sgit-system"))',
+        '    implementation(project(":sgit-flow"))',
+        '    implementation(project(":sgit-isc"))',
+        '    implementation(project(":sgit-"))',
+        '}',
+      ].join('\n');
+      fs.writeFileSync(consoleBuildPath, consoleBuildText);
+
+      // 9a. settings.gradle.kts multi-line include("sgit-system") -> sgit-system/build.gradle.kts
+      const settingsDoc = createMockDoc(settingsKtsPath, 'kotlin', settingsKtsText);
+      const incDef = await gradleDef.provider.provideDefinition(settingsDoc, { line: 3, character: 8 });
+      assert.ok(Array.isArray(incDef) && incDef.length === 1, `Expected LocationLink for include("sgit-system"), got: ${JSON.stringify(incDef)}`);
+      assert.equal(incDef[0].targetUri.fsPath, path.join(sgitSystem, 'build.gradle.kts'));
+      assert.equal(settingsDoc.getText(incDef[0].originSelectionRange), 'sgit-system');
+
+      // 9b. settings.gradle.kts custom projectDir include("sgit-isc") -> custom/isc/build.gradle.kts
+      const customIncDef = await gradleDef.provider.provideDefinition(settingsDoc, { line: 5, character: 8 });
+      assert.ok(Array.isArray(customIncDef) && customIncDef.length === 1);
+      assert.equal(customIncDef[0].targetUri.fsPath, path.join(sgitCustomIsc, 'build.gradle.kts'));
+
+      // 9c. build.gradle.kts implementation(project(":sgit-system")) -> sgit-system/build.gradle.kts + Hover
+      const consoleDoc = createMockDoc(consoleBuildPath, 'kotlin', consoleBuildText);
+      const projDef = await gradleDef.provider.provideDefinition(consoleDoc, { line: 1, character: 32 });
+      assert.ok(Array.isArray(projDef) && projDef.length === 1, `Expected LocationLink for project(":sgit-system"), got: ${JSON.stringify(projDef)}`);
+      assert.equal(projDef[0].targetUri.fsPath, path.join(sgitSystem, 'build.gradle.kts'));
+      assert.equal(consoleDoc.getText(projDef[0].originSelectionRange), ':sgit-system');
+
+      const projHover = await gradleHover.provider.provideHover(consoleDoc, { line: 1, character: 32 });
+      assert.ok(projHover && String(projHover.contents?.value).includes('sgit-system/build.gradle.kts'));
+
+      // 9d. build.gradle.kts project(":sgit-isc") resolves custom projectDir override
+      const customProjDef = await gradleDef.provider.provideDefinition(consoleDoc, { line: 3, character: 32 });
+      assert.ok(Array.isArray(customProjDef) && customProjDef.length === 1);
+      assert.equal(customProjDef[0].targetUri.fsPath, path.join(sgitCustomIsc, 'build.gradle.kts'));
+
+      // 9e. build.gradle.kts completion inside project(":sgit-") suggests subprojects (excluding self)
+      const compItems = await gradleComp.provider.provideCompletionItems(consoleDoc, { line: 4, character: 34 });
+      assert.ok(Array.isArray(compItems) && compItems.some((i) => i.label === ':sgit-system'));
+      assert.ok(!compItems.some((i) => i.label === ':sgit-console'), 'Self module should be excluded from project() completions');
+
+      // 9f. Groovy build.gradle / settings.gradle jump fallback
+      const groovyRoot = path.join(tempDir, 'sgit-gradle-groovy');
+      const groovySub = path.join(groovyRoot, 'sgit-core');
+      fs.mkdirSync(groovySub, { recursive: true });
+      fs.writeFileSync(path.join(groovyRoot, 'settings.gradle'), "include ':sgit-core'\n");
+      const groovySubBuild = path.join(groovySub, 'build.gradle');
+      fs.writeFileSync(groovySubBuild, "plugins { id 'java' }\n");
+      const groovySettingsDoc = createMockDoc(
+        path.join(groovyRoot, 'settings.gradle'),
+        'gradle-groovy',
+        "include ':sgit-core'\n"
+      );
+      const groovyDefRes = await gradleDef.provider.provideDefinition(groovySettingsDoc, { line: 0, character: 12 });
+      assert.ok(Array.isArray(groovyDefRes) && groovyDefRes.length === 1);
+      assert.equal(groovyDefRes[0].targetUri.fsPath, groovySubBuild);
+
+      // 9g. Maven pom.xml <module>, <parent>, and reactor <dependency> jump & Hover
+      const mvRoot = path.join(tempDir, 'sgit-maven');
+      const mvCommonDir = path.join(mvRoot, 'sgit-common');
+      const mvSystemDir = path.join(mvRoot, 'sgit-system');
+      fs.mkdirSync(mvCommonDir, { recursive: true });
+      fs.mkdirSync(mvSystemDir, { recursive: true });
+      const mvRootPom = path.join(mvRoot, 'pom.xml');
+      const mvRootText = [
+        '<project>',
+        '  <groupId>com.sgit</groupId>',
+        '  <artifactId>sgit-parent</artifactId>',
+        '  <version>1.0.0</version>',
+        '  <packaging>pom</packaging>',
+        '  <modules>',
+        '    <module>sgit-common</module>',
+        '    <module>sgit-system</module>',
+        '  </modules>',
+        '</project>',
+      ].join('\n');
+      fs.writeFileSync(mvRootPom, mvRootText);
+      const mvCommonPom = path.join(mvCommonDir, 'pom.xml');
+      fs.writeFileSync(
+        mvCommonPom,
+        [
+          '<project>',
+          '  <parent>',
+          '    <groupId>com.sgit</groupId>',
+          '    <artifactId>sgit-parent</artifactId>',
+          '    <version>1.0.0</version>',
+          '  </parent>',
+          '  <artifactId>sgit-common</artifactId>',
+          '</project>',
+        ].join('\n')
+      );
+      const mvSystemPom = path.join(mvSystemDir, 'pom.xml');
+      const mvSystemText = [
+        '<project>',
+        '  <parent>',
+        '    <groupId>com.sgit</groupId>',
+        '    <artifactId>sgit-parent</artifactId>',
+        '    <version>1.0.0</version>',
+        '  </parent>',
+        '  <artifactId>sgit-system</artifactId>',
+        '  <dependencies>',
+        '    <dependency>',
+        '      <groupId>com.sgit</groupId>',
+        '      <artifactId>sgit-common</artifactId>',
+        '    </dependency>',
+        '  </dependencies>',
+        '</project>',
+      ].join('\n');
+      fs.writeFileSync(mvSystemPom, mvSystemText);
+
+      const mvRootDoc = createMockDoc(mvRootPom, 'xml', mvRootText);
+      const modDef = await pomDef.provider.provideDefinition(mvRootDoc, { line: 6, character: 15 });
+      assert.ok(Array.isArray(modDef) && modDef.length === 1, `Expected LocationLink for <module>sgit-common</module>, got: ${JSON.stringify(modDef)}`);
+      assert.equal(modDef[0].targetUri.fsPath, mvCommonPom);
+
+      const mvSysDoc = createMockDoc(mvSystemPom, 'xml', mvSystemText);
+      const parentDef = await pomDef.provider.provideDefinition(mvSysDoc, { line: 3, character: 20 });
+      assert.ok(Array.isArray(parentDef) && parentDef.length === 1);
+      assert.equal(parentDef[0].targetUri.fsPath, mvRootPom);
+
+      const reactorDepDef = await pomDef.provider.provideDefinition(mvSysDoc, { line: 10, character: 22 });
+      assert.ok(Array.isArray(reactorDepDef) && reactorDepDef.length === 1, `Expected LocationLink for reactor dependency sgit-common, got: ${JSON.stringify(reactorDepDef)}`);
+      assert.equal(reactorDepDef[0].targetUri.fsPath, mvCommonPom);
+      assert.equal(reactorDepDef[0].targetRange.start.line, 6);
+
+      const reactorDepHover = await pomHover.provider.provideHover(mvSysDoc, { line: 10, character: 22 });
+      assert.ok(reactorDepHover && String(reactorDepHover.contents?.value).includes('sgit-common/pom.xml'));
+    }
+    console.log('[PASS] Extension Contract 9: Gradle KTS/Groovy & Maven POM submodule navigation verified');
+
     for (const d of [...javaCtx.subscriptions, ...gradleCtx.subscriptions, ...mavenCtx.subscriptions]) d.dispose?.();
     await gradleMod.deactivate();
     await mavenMod.deactivate();

@@ -402,10 +402,19 @@ final class GroovyScriptAnalyzer {
             @Override
             public void visitMethodCallExpression(MethodCallExpression call) {
                 String method = call.getMethodAsString();
-                if ("project".equals(method)) {
+                if ("project".equals(method) || "findProject".equals(method)) {
                     for (Expression arg : flattenArgs(call.getArguments())) {
                         if (arg instanceof ConstantExpression ce && ce.getValue() instanceof String s && !s.isBlank()) {
                             addRef("project", s, arg, out);
+                        } else if (arg instanceof MapExpression mapExpr) {
+                            for (MapEntryExpression entry : mapExpr.getMapEntryExpressions()) {
+                                if (entry.getKeyExpression() instanceof ConstantExpression k
+                                        && "path".equals(k.getValue())
+                                        && entry.getValueExpression() instanceof ConstantExpression v
+                                        && v.getValue() instanceof String s && !s.isBlank()) {
+                                    addRef("project", s, entry.getValueExpression(), out);
+                                }
+                            }
                         }
                     }
                 } else if ("include".equals(method)) {
