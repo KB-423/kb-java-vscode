@@ -109,21 +109,7 @@ public final class KbJavaDebugServer {
             }
         });
         context.registerProvider(ISourceLookUpProvider.class, new KbSourceLookUpProvider());
-        context.registerProvider(IHotCodeReplaceProvider.class, new IHotCodeReplaceProvider() {
-            @Override
-            public void onClassRedefined(java.util.function.Consumer<List<String>> classNames) {
-            }
-
-            @Override
-            public java.util.concurrent.CompletableFuture<List<String>> redefineClasses() {
-                return java.util.concurrent.CompletableFuture.completedFuture(List.of());
-            }
-
-            @Override
-            public Observable<HotCodeReplaceEvent> getEventHub() {
-                return Observable.empty();
-            }
-        });
+        context.registerProvider(IHotCodeReplaceProvider.class, new KbHotCodeReplaceProvider(workspaceIndex));
         KbJdiEvaluationProvider evaluationProvider = new KbJdiEvaluationProvider();
         context.registerProvider(IEvaluationProvider.class, evaluationProvider);
         context.registerProvider(ICompletionsProvider.class, new KbDebugCompletionsProvider(evaluationProvider));

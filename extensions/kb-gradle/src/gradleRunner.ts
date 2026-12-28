@@ -56,6 +56,21 @@ export interface GradleTaskDebugRequest {
   console?: string;
 }
 
+export interface GradleHotReloadCompileRequest {
+  projectRoot: string;
+  moduleRootDir?: string;
+  projectName?: string;
+  tasks?: string[];
+  includeTests?: boolean;
+}
+
+export interface GradleHotReloadCompileResult {
+  success: boolean;
+  busy?: boolean;
+  durationMs: number;
+  errors: string[];
+}
+
 export interface GradleRunnerHelpers {
   resolveGradleExecutable: (projectRoot: string) => string;
   buildGradleEnv: (extraEnv?: Record<string, string>) => NodeJS.ProcessEnv;
@@ -825,6 +840,77 @@ export async function prepareTestLaunch(
     consoleMode,
     noDebug,
   };
+}
+
+export async function compileForHotReload(
+  req: GradleHotReloadCompileRequest,
+  helpers: GradleRunnerHelpers
+): Promise<GradleHotReloadCompileResult> {
+  const startedAt = Date.now();
+  const tasks =
+    req.tasks && req.tasks.length > 0
+      ? req.tasks
+      : req.includeTests
+        ? ['classes', 'testClasses']
+        : ['classes'];
+  const exe = helpers.resolveGradleExecutable(req.projectRoot);
+  const baseArgs = stripSkipTestArgs(helpers.buildGradleBaseArgs(helpers.isOffline()));
+  const args = [...tasks, ...baseArgs];
+  const env = helpers.buildGradleEnv();
+
+  helpers.output.appendLine(`\n[KB Gradle] Hot Code Replace compile: ${exe} ${args.join(' ')}`);
+
+  return new Promise<GradleHotReloadCompileResult>((resolve) => {
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let child: cp.ChildProcess;
+    try {
+      child = spawnGradleProcess(exe, args, {
+        cwd: req.projectRoot,
+        env,
+      });
+    } catch (err) {
+      const msg = `Failed to start Gradle compile: ${String(err)}`;
+      helpers.output.appendLine(`[KB Gradle] ${msg}`);
+      resolve({ success: false, durationMs: Date.now() - startedAt, errors: [msg] });
+      return;
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stdoutBuf += text;
+      helpers.output.append(text);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stderrBuf += text;
+      helpers.output.append(text);
+    });
+    child.on('error', (err) => {
+      const msg = `Failed to start Gradle compile: ${err.message}`;
+      helpers.output.appendLine(`[KB Gradle] ${msg}`);
+      resolve({ success: false, durationMs: Date.now() - startedAt, errors: [msg] });
+    });
+    child.on('close', (code) => {
+      const durationMs = Date.now() - startedAt;
+      if (code === 0) {
+        helpers.output.appendLine(`[KB Gradle] Hot Code Replace compile succeeded (${durationMs}ms).`);
+        resolve({ success: true, durationMs, errors: [] });
+        return;
+      }
+      const combined = `${stderrBuf}\n${stdoutBuf}`;
+      const errorLines = combined
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && (/^e:\s/i.test(l) || /\berror:/i.test(l) || /^>\s/.test(l)))
+        .slice(0, 12);
+      if (errorLines.length === 0) {
+        errorLines.push(`Gradle compile failed with exit code ${code ?? -1}`);
+      }
+      helpers.output.appendLine(`[KB Gradle] Hot Code Replace compile failed (${durationMs}ms, code=${code ?? -1}).`);
+      resolve({ success: false, durationMs, errors: errorLines });
+    });
+  });
 }
 
 export async function launchMainWithGradle(

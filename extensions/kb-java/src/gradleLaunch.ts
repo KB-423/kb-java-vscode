@@ -57,10 +57,26 @@ export interface MavenTestLaunchRequest {
   name?: string;
 }
 
+export interface GradleHotReloadCompileRequest {
+  projectRoot: string;
+  moduleRootDir?: string;
+  projectName?: string;
+  tasks?: string[];
+  includeTests?: boolean;
+}
+
+export interface GradleHotReloadCompileResult {
+  success: boolean;
+  busy?: boolean;
+  durationMs: number;
+  errors: string[];
+}
+
 export interface KbGradleExtensionApi {
   readonly apiVersion: number;
   prepareMainLaunch(request: GradleMainLaunchRequest): Promise<GradleMainLaunchPlan>;
   prepareTestLaunch?(request: GradleTestLaunchRequest): Promise<GradleMainLaunchPlan>;
+  compileForHotReload?(request: GradleHotReloadCompileRequest): Promise<GradleHotReloadCompileResult>;
 }
 
 export interface KbMavenExtensionApi {
@@ -345,6 +361,11 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         hostName: '127.0.0.1',
         port: this.plan.debugPort,
         projectName: this.plan.projectName,
+        __parentWorkspaceRoot: this.plan.cwd,
+        __isTestSession: Boolean(
+          this.session.configuration.__gradleTestRequest ||
+            this.session.configuration.__mavenTestRequest
+        ),
       },
       {
         parentSession: this.session,

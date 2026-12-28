@@ -17,8 +17,9 @@ Designed for millisecond-level LSP responsiveness and IntelliJ IDEA–style ergo
   - Automatically opens `-sources.jar` when available, or decompiles `.class` files on the fly with **Vineflower** (`kb-jar://`, `kb-class://`, `kb-kt-jar://`)
   - Right-click any `.class` file → **Open Decompiled Java**
 - **Full Java Debugging (DAP + Debug Console)**
-  - Run & Debug CodeLens above `main` methods
+  - Run & Debug CodeLens above `main` methods and JUnit tests
   - Source breakpoints, decompiled `.class` breakpoints, conditional breakpoints, and logpoints
+  - **Hot Code Replace (JDWP)**: live class reloading on save (`auto`), via **Reload Changed Classes** (`manual`), or disabled (`never`), with explicit success/failure popups and optional root-session restart
   - Interactive **Debug Console** expression evaluation and code completion (powered by JDI)
   - Compatible with target JDK **8, 11, 17, 21, and 25+**
   - Supports both `"type": "java"` and `"type": "kb-java"` launch/attach configurations
@@ -48,6 +49,8 @@ For automatic build-system import and IDEA-style tool windows, install the compa
 | `kb.java.inlayHints.parameterNames` | `"literals"` | Parameter name inlay hints for Java, Kotlin & Gradle KTS (`literals`, `all`, or `none`) |
 | `kb.java.run.buildBeforeLaunch` | `true` | Incrementally compile target module before launching/restarting |
 | `kb.java.run.console` | `"internalConsole"` | Console for Run/Debug output (`internalConsole`, `integratedTerminal`, `externalTerminal`) |
+| `kb.java.debug.hotCodeReplace` | `"auto"` | Control JDWP Hot Code Replace during debug sessions (`auto`, `manual`, or `never` to disable) |
+| `kb.java.debug.hotCodeReplace.onFailure` | `"prompt"` | Action on Hot Code Replace failure (`prompt` with Restart/Show Output, or `restart` after error popup) |
 
 ## License
 

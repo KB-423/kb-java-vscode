@@ -19,7 +19,10 @@ import {
   resolveBackendLaunch,
 } from './backendRuntime';
 import {
+  compileForHotReload,
   debugGradleTask,
+  GradleHotReloadCompileRequest,
+  GradleHotReloadCompileResult,
   GradleMainLaunchPlan,
   GradleMainLaunchRequest,
   GradleRunnerHelpers,
@@ -35,6 +38,7 @@ export interface KbGradleExtensionApi {
   readonly apiVersion: number;
   prepareMainLaunch(request: GradleMainLaunchRequest): Promise<GradleMainLaunchPlan>;
   prepareTestLaunch(request: GradleTestLaunchRequest): Promise<GradleMainLaunchPlan>;
+  compileForHotReload(request: GradleHotReloadCompileRequest): Promise<GradleHotReloadCompileResult>;
 }
 
 interface GradleImportParams {
@@ -1656,6 +1660,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
     apiVersion: 1,
     prepareMainLaunch: (request) => prepareMainLaunch(request, runnerHelpers),
     prepareTestLaunch: (request) => prepareTestLaunch(request, runnerHelpers),
+    compileForHotReload: async (request) => {
+      if (activeBuildProcess) {
+        return {
+          success: false,
+          busy: true,
+          durationMs: 0,
+          errors: ['A Gradle build is already running. Wait for it to finish or stop it before hot reloading.'],
+        };
+      }
+      return compileForHotReload(request, runnerHelpers);
+    },
   };
 }
 

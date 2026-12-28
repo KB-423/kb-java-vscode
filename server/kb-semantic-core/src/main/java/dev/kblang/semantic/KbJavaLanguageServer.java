@@ -220,7 +220,8 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
             String wsId = params != null && params.get("workspaceId") != null
                     ? String.valueOf(params.get("workspaceId"))
                     : null;
-            return compilerEngine.compileWorkspaceIncremental(wsId);
+            boolean includeTests = params != null && Boolean.TRUE.equals(params.get("includeTests"));
+            return compilerEngine.compileWorkspaceIncremental(wsId, includeTests);
         }, jarResolverExecutor);
     }
 

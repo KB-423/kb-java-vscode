@@ -701,6 +701,227 @@ class KbJavaDebugServerTest {
         }
     }
 
+    @Test
+    void hotCodeReplaceRedefinesMethodBodyRejectsSchemaChangeAndRetainsBaseline(@TempDir Path tmp) throws Exception {
+        Path srcRoot = Files.createDirectories(tmp.resolve("src/main/java"));
+        Path demoPkg = Files.createDirectories(srcRoot.resolve("demo"));
+        Path outDir = Files.createDirectories(tmp.resolve("target/classes"));
+
+        Path workerFile = demoPkg.resolve("Worker.java");
+        Path mainFile = demoPkg.resolve("HotMain.java");
+        String workerV1 = """
+                package demo;
+                public class Worker {
+                    public static String message() {
+                        return "V1";
+                    }
+                }
+                """;
+        String mainSrc = """
+                package demo;
+                public class HotMain {
+                    public static void main(String[] args) {
+                        String first = Worker.message();
+                        System.out.println("FIRST=" + first); // BREAK_HERE
+                        String second = Worker.message();
+                        System.out.println("SECOND=" + second);
+                    }
+                }
+                """;
+        Files.writeString(workerFile, workerV1, StandardCharsets.UTF_8);
+        Files.writeString(mainFile, mainSrc, StandardCharsets.UTF_8);
+
+        javax.tools.JavaCompiler javac = javax.tools.ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac);
+        assertEquals(0, javac.run(null, null, null, "-g", "-d", outDir.toString(),
+                workerFile.toString(), mainFile.toString()));
+
+        WorkspaceIndex workspaceIndex = new WorkspaceIndex();
+        WorkspaceContext ws = new WorkspaceContext(tmp.toString(), tmp.toString(), "maven");
+        ws.setTargetJavaVersion(String.valueOf(Runtime.version().feature()));
+        ModuleInfo mod = new ModuleInfo("hcr-app", tmp.toString());
+        mod.setSourceRoots(List.of(srcRoot.toString()));
+        mod.setOutputDir(outDir.toString());
+        ws.setModules(List.of(mod));
+        workspaceIndex.updateWorkspace(ws);
+
+        GlobalClassIndex globalIndex = new GlobalClassIndex();
+        JarSourceResolver jarResolver = new JarSourceResolver(workspaceIndex);
+        JavaCompilerEngine compilerEngine = new JavaCompilerEngine(workspaceIndex, jarResolver, globalIndex);
+        KbJavaDebugServer debugServer = new KbJavaDebugServer(workspaceIndex, globalIndex, jarResolver, compilerEngine);
+
+        int port = debugServer.startDebugSession();
+        StringBuilder consoleLogs = new StringBuilder();
+        try (Socket socket = new Socket("127.0.0.1", port);
+             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))) {
+            socket.setSoTimeout(20_000);
+            int seq = 1;
+
+            JsonObject initArgs = new JsonObject();
+            initArgs.addProperty("adapterID", "java");
+            initArgs.addProperty("linesStartAt1", true);
+            initArgs.addProperty("columnsStartAt1", true);
+            sendDap(writer, seq, "initialize", initArgs);
+            assertTrue(readDap(reader, "response", seq++).get("success").getAsBoolean());
+
+            JsonObject launchArgs = new JsonObject();
+            launchArgs.addProperty("mainClass", "demo.HotMain");
+            launchArgs.addProperty("projectName", "hcr-app");
+            launchArgs.addProperty("cwd", tmp.toString());
+            launchArgs.addProperty("console", "internalConsole");
+            JsonArray cp = new JsonArray();
+            cp.add(outDir.toString());
+            launchArgs.add("classPaths", cp);
+            sendDap(writer, seq, "launch", launchArgs);
+            assertTrue(readDap(reader, "response", seq++).get("success").getAsBoolean());
+
+            int bpLine = findLineContaining(mainSrc, "BREAK_HERE") + 1;
+            JsonObject bpArgs = new JsonObject();
+            JsonObject sourceObj = new JsonObject();
+            sourceObj.addProperty("path", mainFile.toAbsolutePath().normalize().toString());
+            bpArgs.add("source", sourceObj);
+            JsonArray bps = new JsonArray();
+            JsonObject bp = new JsonObject();
+            bp.addProperty("line", bpLine);
+            bps.add(bp);
+            bpArgs.add("breakpoints", bps);
+            sendDap(writer, seq, "setBreakpoints", bpArgs);
+            assertTrue(readDap(reader, "response", seq++).get("success").getAsBoolean());
+
+            sendDap(writer, seq, "configurationDone", new JsonObject());
+            assertTrue(readDap(reader, "response", seq++).get("success").getAsBoolean());
+
+            JsonObject stopped = readDapUntilStopped(reader, consoleLogs);
+            long threadId = stopped.getAsJsonObject("body").get("threadId").getAsLong();
+
+            // 1. Modify Worker.message() body V1 -> V2, compile incrementally, and redefineClasses
+            Path workerClass = outDir.resolve("demo/Worker.class");
+            long prevClassTime = Files.getLastModifiedTime(workerClass).toMillis();
+            Files.writeString(workerFile, """
+                    package demo;
+                    public class Worker {
+                        public static String message() {
+                            return "V2";
+                        }
+                    }
+                    """, StandardCharsets.UTF_8);
+            Files.setLastModifiedTime(workerFile, java.nio.file.attribute.FileTime.fromMillis(prevClassTime + 5_000));
+
+            JavaCompilerEngine.CompileWorkspaceResult compV2 = compilerEngine.compileWorkspaceIncremental(tmp.toString(), true);
+            assertTrue(compV2.success(), "Incremental compile V2 must succeed: " + compV2.errors());
+            assertTrue(compV2.updatedClassFiles().stream().anyMatch(p -> p.endsWith("Worker.class")),
+                    "Expected updatedClassFiles to include Worker.class, got: " + compV2.updatedClassFiles());
+
+            sendDap(writer, seq, "redefineClasses", new JsonObject());
+            JsonObject redefV2 = readDap(reader, "response", seq++);
+            assertTrue(redefV2.get("success").getAsBoolean());
+            JsonObject bodyV2 = redefV2.getAsJsonObject("body");
+            assertFalse(bodyV2.has("errorMessage") && !bodyV2.get("errorMessage").isJsonNull(),
+                    "Expected no HCR error for method-body change, got: " + bodyV2);
+            assertTrue(bodyV2.getAsJsonArray("changedClasses").toString().contains("demo.Worker"),
+                    "Expected demo.Worker in changedClasses, got: " + bodyV2);
+
+            // 2. Add a brand-new unloaded class -> redefineClasses succeeds cleanly without errors
+            Path extraFile = demoPkg.resolve("ExtraUnloaded.java");
+            Files.writeString(extraFile, """
+                    package demo;
+                    public class ExtraUnloaded {
+                        public static int num() { return 7; }
+                    }
+                    """, StandardCharsets.UTF_8);
+            JavaCompilerEngine.CompileWorkspaceResult compExtra = compilerEngine.compileWorkspaceIncremental(tmp.toString(), true);
+            assertTrue(compExtra.success(), "Incremental compile for ExtraUnloaded must succeed: " + compExtra.errors());
+
+            sendDap(writer, seq, "redefineClasses", new JsonObject());
+            JsonObject redefExtra = readDap(reader, "response", seq++);
+            JsonObject bodyExtra = redefExtra.getAsJsonObject("body");
+            assertFalse(bodyExtra.has("errorMessage") && !bodyExtra.get("errorMessage").isJsonNull(),
+                    "Unloaded class must not trigger HCR error, got: " + bodyExtra);
+            assertEquals(0, bodyExtra.getAsJsonArray("changedClasses").size());
+
+            // 3. Structural schema change (add field) -> rejected with clear errorMessage & baseline preserved
+            long v2ClassTime = Files.getLastModifiedTime(workerClass).toMillis();
+            Files.writeString(workerFile, """
+                    package demo;
+                    public class Worker {
+                        public int addedField = 123;
+                        public static String message() {
+                            return "V_BAD";
+                        }
+                    }
+                    """, StandardCharsets.UTF_8);
+            Files.setLastModifiedTime(workerFile, java.nio.file.attribute.FileTime.fromMillis(v2ClassTime + 5_000));
+            assertTrue(compilerEngine.compileWorkspaceIncremental(tmp.toString(), true).success());
+
+            sendDap(writer, seq, "redefineClasses", new JsonObject());
+            JsonObject redefBad = readDap(reader, "response", seq++);
+            JsonObject bodyBad = redefBad.getAsJsonObject("body");
+            assertTrue(bodyBad.has("errorMessage") && !bodyBad.get("errorMessage").isJsonNull()
+                            && !bodyBad.get("errorMessage").getAsString().isBlank(),
+                    "Expected clear errorMessage for schema change, got: " + bodyBad);
+
+            // 4. Revert schema change & update body to V3 -> succeeds because baseline was NOT advanced on failure
+            long badClassTime = Files.getLastModifiedTime(workerClass).toMillis();
+            Files.writeString(workerFile, """
+                    package demo;
+                    public class Worker {
+                        public static String message() {
+                            return "V3";
+                        }
+                    }
+                    """, StandardCharsets.UTF_8);
+            Files.setLastModifiedTime(workerFile, java.nio.file.attribute.FileTime.fromMillis(badClassTime + 5_000));
+            assertTrue(compilerEngine.compileWorkspaceIncremental(tmp.toString(), true).success());
+
+            sendDap(writer, seq, "redefineClasses", new JsonObject());
+            JsonObject redefV3 = readDap(reader, "response", seq++);
+            JsonObject bodyV3 = redefV3.getAsJsonObject("body");
+            assertFalse(bodyV3.has("errorMessage") && !bodyV3.get("errorMessage").isJsonNull(),
+                    "Expected V3 method-body HCR to succeed after reverting schema change, got: " + bodyV3);
+            assertTrue(bodyV3.getAsJsonArray("changedClasses").toString().contains("demo.Worker"));
+
+            // 5. Resume program and verify live stdout now prints SECOND=V3 (initial was FIRST=V1)
+            JsonObject contArgs = new JsonObject();
+            contArgs.addProperty("threadId", threadId);
+            sendDap(writer, seq, "continue", contArgs);
+            assertTrue(readDap(reader, "response", seq++).get("success").getAsBoolean());
+
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (System.currentTimeMillis() < deadline && !consoleLogs.toString().contains("SECOND=V3")) {
+                int contentLength = -1;
+                String line;
+                while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                    if (line.startsWith("Content-Length:")) {
+                        contentLength = Integer.parseInt(line.substring("Content-Length:".length()).trim());
+                    }
+                }
+                if (contentLength < 0) break;
+                char[] buf = new char[contentLength];
+                int off = 0;
+                while (off < contentLength) {
+                    int r = reader.read(buf, off, contentLength - off);
+                    if (r <= 0) break;
+                    off += r;
+                }
+                JsonObject msg = JsonParser.parseString(new String(buf, 0, off)).getAsJsonObject();
+                if ("event".equals(msg.get("type").getAsString())) {
+                    String evt = msg.get("event").getAsString();
+                    if ("output".equals(evt) && msg.has("body") && msg.getAsJsonObject("body").has("output")) {
+                        consoleLogs.append(msg.getAsJsonObject("body").get("output").getAsString());
+                    } else if ("terminated".equals(evt)) {
+                        break;
+                    }
+                }
+            }
+            assertTrue(consoleLogs.toString().contains("FIRST=V1"), "Expected FIRST=V1 in logs: " + consoleLogs);
+            assertTrue(consoleLogs.toString().contains("SECOND=V3"),
+                    "Expected live hot-reloaded SECOND=V3 in logs, got: " + consoleLogs);
+
+            sendDap(writer, seq, "disconnect", new JsonObject());
+        }
+    }
+
     private static void createJar(Path classes, Path jar) throws Exception {
         try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(jar));
              Stream<Path> paths = Files.walk(classes)) {

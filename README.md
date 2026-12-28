@@ -85,6 +85,7 @@ code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 ### 2. 日常使用
 - **打开项目**：用 VS Code 打开包含 `pom.xml` 或 `build.gradle(.kts)` 的项目根目录，插件会自动导入并同步 classpath 给 Java / Kotlin LSP；若项目位于子目录，可在侧边栏点击 `+`（Link Project）或配置 `projectPaths`。
 - **断点调试**：直接在 `.java` 编辑器左侧装订线点击设置断点，然后使用 `main` 方法上方的 **Debug** CodeLens、F5 或现有 `launch.json` 启动。调试配置支持标准 `"type": "java"`，也兼容 `"type": "kb-java"`；断点命中后会停在对应源码行。
+- **热重载（Hot Code Replace）**：在活跃的 Debug 会话中修改并保存 `.java`（以及 Gradle 项目中的 `.kt`）方法体后，默认自动增量编译并通过 JDWP 热替换已加载类，每次执行结果（成功或失败）均会弹窗提示；也可点击调试工具栏的 **Reload Changed Classes** 手动触发，或将 `kb.java.debug.hotCodeReplace` 设为 `"never"` 关闭。
 - **Class 文件断点**：对第三方或已编译代码使用 `kb-jar://`/`kb-class://` 反编译视图；在资源管理器中右键 `.class` 文件选择 **Open Decompiled Java**，随后可以像普通 Java 源码一样在反编译行上设置断点。
 - **执行构建**：
   - 点击侧边栏任务节点直接运行，或点击顶部终端图标 **Execute Goal / Task...** 输入任意命令（如 `clean package -DskipTests`、`clean build`）。
@@ -107,6 +108,8 @@ code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 | `kb.java.inlayHints.parameterNames` | `"literals" \| "all" \| "none"` | `"literals"` | Java / Kotlin / Gradle KTS 方法与构造器调用的参数名 Inlay Hints 模式 |
 | `kb.java.run.buildBeforeLaunch` | `boolean` | `true` | 启动或重启前增量编译目标模块，确保断点与最新源码一致 |
 | `kb.java.run.console` | `"internalConsole" \| "integratedTerminal" \| "externalTerminal"` | `"internalConsole"` | Run/Debug 控制台位置 |
+| `kb.java.debug.hotCodeReplace` | `"auto" \| "manual" \| "never"` | `"auto"` | 控制调试期间的 JDWP 热重载模式：`auto` 保存自动防抖触发，`manual` 仅手动触发，`never` 彻底关闭 |
+| `kb.java.debug.hotCodeReplace.onFailure` | `"prompt" \| "restart"` | `"prompt"` | 热重载失败（如增删字段/修改方法签名）时的处理方式：`prompt` 弹错并提供 Restart/Show Output，`restart` 弹错后自动重启根调试会话 |
 
 ### KB Maven（`kb.maven.*`）
 

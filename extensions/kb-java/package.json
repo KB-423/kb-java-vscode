@@ -117,6 +117,15 @@
         "category": "KB Java"
       },
       {
+        "command": "kb.java.hotCodeReplace",
+        "title": "Reload Changed Classes (Hot Code Replace)",
+        "category": "KB Java",
+        "icon": {
+          "light": "resources/icons/actions/light/refresh.svg",
+          "dark": "resources/icons/actions/dark/refresh.svg"
+        }
+      },
+      {
         "command": "kb.java.revealInJavaProjects",
         "title": "Locate in Java Projects",
         "category": "KB Java",
@@ -238,6 +247,13 @@
           "when": "view == kbJavaExternalLibraries",
           "group": "navigation@3"
         }
+      ],
+      "debug/toolbargroup": [
+        {
+          "command": "kb.java.hotCodeReplace",
+          "when": "inDebugMode && (debugType == 'java' || debugType == 'kb-java') && kb.java.hasDebugSession",
+          "group": "navigation@10"
+        }
       ]
     },
     "configuration": {
@@ -279,6 +295,27 @@
           "enum": ["internalConsole", "integratedTerminal", "externalTerminal"],
           "default": "internalConsole",
           "description": "Console for Run and Debug output (default: internalConsole = Debug Console; set integratedTerminal to output in terminal)."
+        },
+        "kb.java.debug.hotCodeReplace": {
+          "type": "string",
+          "enum": ["auto", "manual", "never"],
+          "enumDescriptions": [
+            "Automatically compile and reload changed classes via JDWP when saving files during an active debug session",
+            "Only reload changed classes when explicitly invoking Reload Changed Classes",
+            "Disable Hot Code Replace completely"
+          ],
+          "default": "auto",
+          "description": "Control Hot Code Replace (JDWP class redefinition) during Java/Kotlin debug sessions."
+        },
+        "kb.java.debug.hotCodeReplace.onFailure": {
+          "type": "string",
+          "enum": ["prompt", "restart"],
+          "enumDescriptions": [
+            "Show an error popup with Restart and Show Output actions when Hot Code Replace fails",
+            "Show an error popup and automatically restart the debug session when Hot Code Replace fails"
+          ],
+          "default": "prompt",
+          "description": "Action to take when Hot Code Replace fails (for example, after unsupported structural class changes)."
         },
         "kb.java.clearOutputBeforeRun": {
           "type": "boolean",

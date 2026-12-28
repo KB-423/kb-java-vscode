@@ -206,17 +206,32 @@ public class JavaCompilerEngine {
             int compiledFiles,
             int copiedResources,
             long durationMs,
-            List<String> errors
+            List<String> errors,
+            List<String> updatedClassFiles
     ) {
+        public CompileWorkspaceResult(
+                boolean success,
+                boolean needsFullBuild,
+                int compiledFiles,
+                int copiedResources,
+                long durationMs,
+                List<String> errors
+        ) {
+            this(success, needsFullBuild, compiledFiles, copiedResources, durationMs, errors, List.of());
+        }
     }
 
     /**
-     * IDEA-style in-process incremental compiler for pre-launch / restart builds.
+     * IDEA-style in-process incremental compiler for pre-launch / restart / hot-reload builds.
      * Compiles only {@code .java} files newer than their {@code .class} output directly into each
      * module's {@code outputDir} (typically 15ms–800ms). Returns {@code needsFullBuild=true} if a
      * code module has never been built yet so the client falls back to a cold Maven/Gradle build once.
      */
     public CompileWorkspaceResult compileWorkspaceIncremental(String workspaceId) {
+        return compileWorkspaceIncremental(workspaceId, false);
+    }
+
+    public CompileWorkspaceResult compileWorkspaceIncremental(String workspaceId, boolean includeTests) {
         long startMs = System.currentTimeMillis();
         WorkspaceContext workspace = null;
         for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
@@ -226,7 +241,7 @@ public class JavaCompilerEngine {
             }
         }
         if (workspace == null) {
-            return new CompileWorkspaceResult(true, false, 0, 0, System.currentTimeMillis() - startMs, List.of());
+            return new CompileWorkspaceResult(true, false, 0, 0, System.currentTimeMillis() - startMs, List.of(), List.of());
         }
 
         // 1. Check whether any source module has authoritative classesDirs and compiled classes.
@@ -261,192 +276,284 @@ public class JavaCompilerEngine {
                     List.of("System JavaCompiler unavailable"));
         }
 
-        List<Path> allSourceRoots = workspaceIndex.collectAllSourceRoots(workspace);
         List<Path> processorPath = workspaceIndex.collectAnnotationProcessorPath(workspace);
         List<File> lombokJars = collectLombokProcessorJars(processorPath);
         List<File> inProcessLombokJars = resolveInProcessLombokProcessorJars(processorPath);
         int totalCompiled = 0;
         int totalCopied = 0;
         List<String> errors = new ArrayList<>();
+        Set<String> updatedClassFiles = new java.util.LinkedHashSet<>();
 
         synchronized (compileLock) {
             for (var mod : workspace.getModules()) {
                 Path outDir = javaOutputDir(mod);
-                if (outDir == null || mod.getSourceRoots().isEmpty()) {
-                    continue;
-                }
-                Path resourceOutput = mod.getResourcesDir() != null
-                        ? Path.of(mod.getResourcesDir()).toAbsolutePath().normalize()
-                        : outDir;
+                if (outDir != null && !mod.getSourceRoots().isEmpty()) {
+                    Path resourceOutput = mod.getResourcesDir() != null
+                            ? Path.of(mod.getResourcesDir()).toAbsolutePath().normalize()
+                            : outDir;
 
-                // Sync modified resource files (skip files with Maven ${...} placeholders if already filtered)
-                for (String resRootStr : mod.getResourceRoots()) {
-                    Path resRoot = Path.of(resRootStr).toAbsolutePath().normalize();
-                    if (!Files.isDirectory(resRoot)) {
-                        continue;
-                    }
-                    try (var stream = Files.walk(resRoot)) {
-                        for (Path resFile : stream.filter(Files::isRegularFile).toList()) {
-                            Path rel = resRoot.relativize(resFile);
-                            Path dest = resourceOutput.resolve(rel);
-                            if (Files.isRegularFile(dest)
-                                    && Files.getLastModifiedTime(resFile).toMillis()
-                                    <= Files.getLastModifiedTime(dest).toMillis()) {
-                                continue;
-                            }
-                            Files.createDirectories(dest.getParent());
-                            Files.copy(resFile, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                            totalCopied++;
+                    // Sync modified resource files
+                    for (String resRootStr : mod.getResourceRoots()) {
+                        Path resRoot = Path.of(resRootStr).toAbsolutePath().normalize();
+                        if (!Files.isDirectory(resRoot)) {
+                            continue;
                         }
-                    } catch (IOException ignored) {
-                    }
-                }
-
-                // Collect dirty .java files whose mtime > corresponding .class mtime
-                List<Path> dirtyFiles = new ArrayList<>();
-                List<String> scanRoots = new ArrayList<>(mod.getSourceRoots());
-                if (mod.getGeneratedSourceRoots() != null) {
-                    scanRoots.addAll(mod.getGeneratedSourceRoots());
-                }
-                for (String srStr : scanRoots) {
-                    Path sr = Path.of(srStr).toAbsolutePath().normalize();
-                    if (!Files.isDirectory(sr)) {
-                        continue;
-                    }
-                    try (var stream = Files.walk(sr)) {
-                        for (Path javaFile : stream.filter(p -> Files.isRegularFile(p)
-                                && p.getFileName().toString().endsWith(".java")).toList()) {
-                            Path rel = sr.relativize(javaFile);
-                            String relClass = rel.toString().substring(0, rel.toString().length() - 5) + ".class";
-                            Path classFile = outDir.resolve(relClass);
-                            boolean dirty = !Files.isRegularFile(classFile)
-                                    || Files.getLastModifiedTime(javaFile).toMillis()
-                                    > Files.getLastModifiedTime(classFile).toMillis();
-                            if (!dirty) {
-                                URI javaUri = normalizeUri(javaFile.toUri());
-                                String openContent = openDocuments.get(javaUri);
-                                if (openContent != null) {
-                                    String diskContent = readDiskContent(javaUri);
-                                    if (!openContent.equals(diskContent)) {
-                                        dirty = true;
-                                    }
+                        try (var stream = Files.walk(resRoot)) {
+                            for (Path resFile : stream.filter(Files::isRegularFile).toList()) {
+                                Path rel = resRoot.relativize(resFile);
+                                Path dest = resourceOutput.resolve(rel);
+                                if (Files.isRegularFile(dest)
+                                        && Files.getLastModifiedTime(resFile).toMillis()
+                                        <= Files.getLastModifiedTime(dest).toMillis()) {
+                                    continue;
                                 }
+                                Files.createDirectories(dest.getParent());
+                                Files.copy(resFile, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                totalCopied++;
                             }
-                            if (dirty) {
-                                dirtyFiles.add(javaFile);
+                        } catch (IOException ignored) {
+                        }
+                    }
+
+                    List<String> scanRoots = new ArrayList<>(mod.getSourceRoots());
+                    if (mod.getGeneratedSourceRoots() != null) {
+                        scanRoots.addAll(mod.getGeneratedSourceRoots());
+                    }
+                    List<Path> dirtyFiles = collectDirtyJavaFiles(scanRoots, outDir);
+                    if (!dirtyFiles.isEmpty()) {
+                        List<File> modOutputDirs = collectVisibleOutputDirs(workspace, mod, false);
+                        List<Path> modSourceRoots = workspaceIndex.collectSourceRoots(workspace, mod, false);
+                        Map<Path, long[]> beforeClasses = snapshotClassFileMeta(outDir);
+                        List<String> compileErrors = compileDirtySourceSet(
+                                compiler, workspace, mod, dirtyFiles, modOutputDirs, mod.getClasspath(),
+                                modSourceRoots, lombokJars, inProcessLombokJars, outDir
+                        );
+                        totalCompiled += dirtyFiles.size();
+                        if (!compileErrors.isEmpty()) {
+                            return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
+                                    System.currentTimeMillis() - startMs, compileErrors, new ArrayList<>(updatedClassFiles));
+                        }
+                        collectUpdatedClassFiles(outDir, beforeClasses, updatedClassFiles);
+                    }
+                }
+
+                if (includeTests && mod.getTestSourceRoots() != null && !mod.getTestSourceRoots().isEmpty()) {
+                    Path testOutDir = testJavaOutputDir(mod);
+                    if (testOutDir != null && Files.isDirectory(testOutDir)) {
+                        List<String> testScanRoots = new ArrayList<>(mod.getTestSourceRoots());
+                        if (mod.getTestGeneratedSourceRoots() != null) {
+                            testScanRoots.addAll(mod.getTestGeneratedSourceRoots());
+                        }
+                        List<Path> dirtyTestFiles = collectDirtyJavaFiles(testScanRoots, testOutDir);
+                        if (!dirtyTestFiles.isEmpty()) {
+                            List<File> testOutputDirs = collectVisibleOutputDirs(workspace, mod, true);
+                            List<String> testCp = new ArrayList<>();
+                            if (mod.getTestClasspath() != null && !mod.getTestClasspath().isEmpty()) {
+                                testCp.addAll(mod.getTestClasspath());
+                            } else {
+                                testCp.addAll(mod.getClasspath());
                             }
-                        }
-                    } catch (IOException ignored) {
-                    }
-                }
-
-                if (dirtyFiles.isEmpty()) {
-                    continue;
-                }
-
-                List<ModuleInfo> visibleMods = workspaceIndex.collectVisibleModules(workspace, mod);
-                List<File> modOutputDirs = new ArrayList<>();
-                for (ModuleInfo vm : visibleMods) {
-                    if (vm.getOutputDir() != null) {
-                        Path p = Path.of(vm.getOutputDir());
-                        if (Files.isDirectory(p)) modOutputDirs.add(p.toFile());
-                    }
-                    for (String cd : vm.getClassesDirs()) {
-                        Path p = Path.of(cd);
-                        if (Files.isDirectory(p) && !modOutputDirs.contains(p.toFile())) modOutputDirs.add(p.toFile());
-                    }
-                }
-                List<Path> modSourceRoots = workspaceIndex.collectSourceRoots(workspace, mod, false);
-
-                // If kb.java.javaHome points to a different JDK (e.g. JDK 8 on a JDK 25 server),
-                // invoke `<kb.java.javaHome>/bin/javac` directly so cross-version APIs & bytecode match 100%.
-                Path externalJavac = resolveExternalJavac();
-                if (externalJavac != null) {
-                    List<String> extErrors = compileDirtyWithExternalJavac(
-                            externalJavac, mod, dirtyFiles, modOutputDirs, modSourceRoots,
-                            lombokJars, outDir, workspace.getTargetJavaVersion()
-                    );
-                    totalCompiled += dirtyFiles.size();
-                    if (!extErrors.isEmpty()) {
-                        return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
-                                System.currentTimeMillis() - startMs, extErrors);
-                    }
-                    continue;
-                }
-
-                try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
-                    List<File> cpFiles = new ArrayList<>(modOutputDirs);
-                    for (String cpEntry : mod.getClasspath()) {
-                        Path p = Path.of(cpEntry);
-                        if (Files.exists(p)) {
-                            cpFiles.add(p.toFile());
-                        }
-                    }
-                    if (!cpFiles.isEmpty()) {
-                        fm.setLocation(StandardLocation.CLASS_PATH, cpFiles);
-                    }
-                    if (!modSourceRoots.isEmpty()) {
-                        fm.setLocation(StandardLocation.SOURCE_PATH,
-                                modSourceRoots.stream().map(Path::toFile).toList());
-                    }
-                    Files.createDirectories(outDir);
-                    fm.setLocation(StandardLocation.CLASS_OUTPUT, List.of(outDir.toFile()));
-                    if (!inProcessLombokJars.isEmpty()) {
-                        fm.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, inProcessLombokJars);
-                    }
-
-                    List<JavaFileObject> units = new ArrayList<>(dirtyFiles.size());
-                    for (Path df : dirtyFiles) {
-                        URI uri = normalizeUri(df.toUri());
-                        units.add(toJavaFileObject(uri, df));
-                    }
-
-                    List<String> opts = new ArrayList<>();
-                    opts.add("-g");
-                    opts.add("-parameters");
-                    opts.add("-Xlint:none");
-                    if (workspace.getTargetJavaVersion() != null) {
-                        String ver = normalizeReleaseVersion(workspace.getTargetJavaVersion());
-                        if (ver != null) {
-                            opts.add("--release");
-                            opts.add(ver);
-                        }
-                    }
-                    if (inProcessLombokJars.isEmpty()) {
-                        opts.add("-proc:none");
-                    } else if (Runtime.version().feature() >= 21) {
-                        opts.add("-proc:full");
-                    }
-
-                    DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
-                    JavaFileManager wrappedFm = new InMemorySourceFileManager(fm, openDocuments);
-                    JavacTask task = (JavacTask) compiler.getTask(null, wrappedFm, diags, opts, null, units);
-                    boolean ok = Boolean.TRUE.equals(task.call());
-                    totalCompiled += dirtyFiles.size();
-
-                    if (!ok) {
-                        for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
-                            if (d.getKind() == Diagnostic.Kind.ERROR) {
-                                String src = d.getSource() != null ? d.getSource().getName() : "<unknown>";
-                                errors.add(src + ":" + d.getLineNumber() + ": " + d.getMessage(Locale.getDefault()));
+                            List<Path> testSourceRoots = workspaceIndex.collectSourceRoots(workspace, mod, true);
+                            Map<Path, long[]> beforeClasses = snapshotClassFileMeta(testOutDir);
+                            List<String> compileErrors = compileDirtySourceSet(
+                                    compiler, workspace, mod, dirtyTestFiles, testOutputDirs, testCp,
+                                    testSourceRoots, lombokJars, inProcessLombokJars, testOutDir
+                            );
+                            totalCompiled += dirtyTestFiles.size();
+                            if (!compileErrors.isEmpty()) {
+                                return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
+                                        System.currentTimeMillis() - startMs, compileErrors, new ArrayList<>(updatedClassFiles));
                             }
+                            collectUpdatedClassFiles(testOutDir, beforeClasses, updatedClassFiles);
                         }
-                        if (errors.isEmpty()) {
-                            errors.add("Incremental javac failed for module " + mod.getName());
-                        }
-                        return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
-                                System.currentTimeMillis() - startMs, errors);
                     }
-                } catch (Exception e) {
-                    errors.add("Incremental compile error in " + mod.getName() + ": " + e.getMessage());
-                    return new CompileWorkspaceResult(false, false, totalCompiled, totalCopied,
-                            System.currentTimeMillis() - startMs, errors);
                 }
             }
         }
 
         return new CompileWorkspaceResult(true, false, totalCompiled, totalCopied,
-                System.currentTimeMillis() - startMs, List.of());
+                System.currentTimeMillis() - startMs, List.of(), new ArrayList<>(updatedClassFiles));
+    }
+
+    private List<Path> collectDirtyJavaFiles(List<String> scanRoots, Path outDir) {
+        List<Path> dirtyFiles = new ArrayList<>();
+        for (String srStr : scanRoots) {
+            Path sr = Path.of(srStr).toAbsolutePath().normalize();
+            if (!Files.isDirectory(sr)) {
+                continue;
+            }
+            try (var stream = Files.walk(sr)) {
+                for (Path javaFile : stream.filter(p -> Files.isRegularFile(p)
+                        && p.getFileName().toString().endsWith(".java")).toList()) {
+                    Path rel = sr.relativize(javaFile);
+                    String relClass = rel.toString().substring(0, rel.toString().length() - 5) + ".class";
+                    Path classFile = outDir.resolve(relClass);
+                    boolean dirty = !Files.isRegularFile(classFile)
+                            || Files.getLastModifiedTime(javaFile).toMillis()
+                            > Files.getLastModifiedTime(classFile).toMillis();
+                    if (!dirty) {
+                        URI javaUri = normalizeUri(javaFile.toUri());
+                        String openContent = openDocuments.get(javaUri);
+                        if (openContent != null) {
+                            String diskContent = readDiskContent(javaUri);
+                            if (!openContent.equals(diskContent)) {
+                                dirty = true;
+                            }
+                        }
+                    }
+                    if (dirty) {
+                        dirtyFiles.add(javaFile);
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return dirtyFiles;
+    }
+
+    private List<File> collectVisibleOutputDirs(WorkspaceContext workspace, ModuleInfo mod, boolean includeTestOut) {
+        List<ModuleInfo> visibleMods = workspaceIndex.collectVisibleModules(workspace, mod);
+        List<File> modOutputDirs = new ArrayList<>();
+        for (ModuleInfo vm : visibleMods) {
+            if (vm.getOutputDir() != null) {
+                Path p = Path.of(vm.getOutputDir());
+                if (Files.isDirectory(p) && !modOutputDirs.contains(p.toFile())) modOutputDirs.add(p.toFile());
+            }
+            for (String cd : vm.getClassesDirs()) {
+                Path p = Path.of(cd);
+                if (Files.isDirectory(p) && !modOutputDirs.contains(p.toFile())) modOutputDirs.add(p.toFile());
+            }
+        }
+        if (includeTestOut) {
+            for (String tcd : mod.getTestClassesDirs()) {
+                Path p = Path.of(tcd);
+                if (Files.isDirectory(p) && !modOutputDirs.contains(p.toFile())) modOutputDirs.add(p.toFile());
+            }
+        }
+        return modOutputDirs;
+    }
+
+    private List<String> compileDirtySourceSet(
+            JavaCompiler compiler,
+            WorkspaceContext workspace,
+            ModuleInfo mod,
+            List<Path> dirtyFiles,
+            List<File> modOutputDirs,
+            List<String> rawClasspath,
+            List<Path> modSourceRoots,
+            List<File> lombokJars,
+            List<File> inProcessLombokJars,
+            Path outDir
+    ) {
+        Path externalJavac = resolveExternalJavac();
+        if (externalJavac != null) {
+            return compileDirtyWithExternalJavac(
+                    externalJavac, mod, dirtyFiles, modOutputDirs, rawClasspath, modSourceRoots,
+                    lombokJars, outDir, workspace.getTargetJavaVersion()
+            );
+        }
+
+        List<String> errors = new ArrayList<>();
+        try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+            List<File> cpFiles = new ArrayList<>(modOutputDirs);
+            if (rawClasspath != null) {
+                for (String cpEntry : rawClasspath) {
+                    Path p = Path.of(cpEntry);
+                    if (Files.exists(p) && !cpFiles.contains(p.toFile())) {
+                        cpFiles.add(p.toFile());
+                    }
+                }
+            }
+            if (!cpFiles.isEmpty()) {
+                fm.setLocation(StandardLocation.CLASS_PATH, cpFiles);
+            }
+            if (!modSourceRoots.isEmpty()) {
+                fm.setLocation(StandardLocation.SOURCE_PATH,
+                        modSourceRoots.stream().map(Path::toFile).toList());
+            }
+            Files.createDirectories(outDir);
+            fm.setLocation(StandardLocation.CLASS_OUTPUT, List.of(outDir.toFile()));
+            if (!inProcessLombokJars.isEmpty()) {
+                fm.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, inProcessLombokJars);
+            }
+
+            List<JavaFileObject> units = new ArrayList<>(dirtyFiles.size());
+            for (Path df : dirtyFiles) {
+                URI uri = normalizeUri(df.toUri());
+                units.add(toJavaFileObject(uri, df));
+            }
+
+            List<String> opts = new ArrayList<>();
+            opts.add("-g");
+            opts.add("-parameters");
+            opts.add("-Xlint:none");
+            if (workspace.getTargetJavaVersion() != null) {
+                String ver = normalizeReleaseVersion(workspace.getTargetJavaVersion());
+                if (ver != null) {
+                    opts.add("--release");
+                    opts.add(ver);
+                }
+            }
+            if (inProcessLombokJars.isEmpty()) {
+                opts.add("-proc:none");
+            } else if (Runtime.version().feature() >= 21) {
+                opts.add("-proc:full");
+            }
+
+            DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+            JavaFileManager wrappedFm = new InMemorySourceFileManager(fm, openDocuments);
+            JavacTask task = (JavacTask) compiler.getTask(null, wrappedFm, diags, opts, null, units);
+            boolean ok = Boolean.TRUE.equals(task.call());
+            if (!ok) {
+                for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
+                    if (d.getKind() == Diagnostic.Kind.ERROR) {
+                        String src = d.getSource() != null ? d.getSource().getName() : "<unknown>";
+                        errors.add(src + ":" + d.getLineNumber() + ": " + d.getMessage(Locale.getDefault()));
+                    }
+                }
+                if (errors.isEmpty()) {
+                    errors.add("Incremental javac failed for module " + mod.getName());
+                }
+            }
+        } catch (Exception e) {
+            errors.add("Incremental compile error in " + mod.getName() + ": " + e.getMessage());
+        }
+        return errors;
+    }
+
+    private static Map<Path, long[]> snapshotClassFileMeta(Path outDir) {
+        Map<Path, long[]> meta = new HashMap<>();
+        if (outDir == null || !Files.isDirectory(outDir)) {
+            return meta;
+        }
+        try (var stream = Files.walk(outDir)) {
+            for (Path p : stream.filter(f -> Files.isRegularFile(f)
+                    && f.getFileName().toString().endsWith(".class")).toList()) {
+                Path norm = p.toAbsolutePath().normalize();
+                meta.put(norm, new long[]{Files.getLastModifiedTime(norm).toMillis(), Files.size(norm)});
+            }
+        } catch (IOException ignored) {
+        }
+        return meta;
+    }
+
+    private static void collectUpdatedClassFiles(Path outDir, Map<Path, long[]> before, Set<String> updatedOut) {
+        if (outDir == null || !Files.isDirectory(outDir)) {
+            return;
+        }
+        try (var stream = Files.walk(outDir)) {
+            for (Path p : stream.filter(f -> Files.isRegularFile(f)
+                    && f.getFileName().toString().endsWith(".class")).toList()) {
+                Path norm = p.toAbsolutePath().normalize();
+                long mtime = Files.getLastModifiedTime(norm).toMillis();
+                long size = Files.size(norm);
+                long[] prev = before.get(norm);
+                if (prev == null || prev[0] != mtime || prev[1] != size) {
+                    updatedOut.add(norm.toString());
+                }
+            }
+        } catch (IOException ignored) {
+        }
     }
 
     private Path resolveExternalJavac() {
@@ -471,6 +578,7 @@ public class JavaCompilerEngine {
             dev.kblang.api.ModuleInfo mod,
             List<Path> dirtyFiles,
             List<File> allOutputDirs,
+            List<String> rawClasspath,
             List<Path> allSourceRoots,
             List<File> lombokJars,
             Path outDir,
@@ -493,9 +601,11 @@ public class JavaCompilerEngine {
             for (File out : allOutputDirs) {
                 cpEntries.add(out.getAbsolutePath());
             }
-            for (String cpEntry : mod.getClasspath()) {
-                if (Files.exists(Path.of(cpEntry))) {
-                    cpEntries.add(cpEntry);
+            if (rawClasspath != null) {
+                for (String cpEntry : rawClasspath) {
+                    if (Files.exists(Path.of(cpEntry)) && !cpEntries.contains(cpEntry)) {
+                        cpEntries.add(cpEntry);
+                    }
                 }
             }
             if (!cpEntries.isEmpty()) {
@@ -613,6 +723,25 @@ public class JavaCompilerEngine {
             }
         }
         return outputs.isEmpty() ? null : outputs.get(0);
+    }
+
+    private static Path testJavaOutputDir(ModuleInfo module) {
+        if (module.getTestClassesDirs() == null || module.getTestClassesDirs().isEmpty()) {
+            return null;
+        }
+        List<Path> dirs = new ArrayList<>();
+        for (String tcd : module.getTestClassesDirs()) {
+            if (tcd != null && !tcd.isBlank()) {
+                dirs.add(Path.of(tcd).toAbsolutePath().normalize());
+            }
+        }
+        for (Path dir : dirs) {
+            String normalized = dir.toString().replace('\\', '/');
+            if (normalized.contains("/classes/java/")) {
+                return dir;
+            }
+        }
+        return dirs.isEmpty() ? null : dirs.get(0);
     }
 
     public void invalidateSessionCache() {

@@ -28,6 +28,8 @@ import {
 import { readArchiveEntryText } from './jarArchive';
 import { JavaProjectsTreeProvider } from './javaProjectsProvider';
 import {
+  GradleHotReloadCompileRequest,
+  GradleHotReloadCompileResult,
   GradleLaunchSessionAdapter,
   GradleMainLaunchPlan,
   GradleMainLaunchRequest,
@@ -36,6 +38,7 @@ import {
   KbMavenExtensionApi,
   MavenTestLaunchRequest,
 } from './gradleLaunch';
+import { HotCodeReplaceManager } from './hotCodeReplace';
 import { createWorkspaceBus } from './workspaceBus';
 
 interface ResolveJarEntryResult {
@@ -51,6 +54,7 @@ interface CompileWorkspaceResult {
   copiedResources: number;
   durationMs: number;
   errors: string[];
+  updatedClassFiles?: string[];
 }
 
 const JAVA_DEBUG_TYPE = 'java';
@@ -452,6 +456,33 @@ function resolveGradleTestTaskPath(mod: ModuleInfo | undefined): string | undefi
   }
   const exact = mod.tasks.find((t) => t.name === 'test');
   return exact?.path;
+}
+
+async function compileGradleForHotReload(
+  req: GradleHotReloadCompileRequest
+): Promise<GradleHotReloadCompileResult | undefined> {
+  const gradleExt =
+    vscode.extensions.getExtension<KbGradleExtensionApi>('kb423.kb-gradle');
+  if (!gradleExt) {
+    return {
+      success: false,
+      durationMs: 0,
+      errors: [
+        'Hot Code Replace for Gradle Kotlin/mixed projects requires the KB Gradle extension (kb423.kb-gradle) to be installed.',
+      ],
+    };
+  }
+  const api = await gradleExt.activate();
+  if (!api || api.apiVersion < 1 || typeof api.compileForHotReload !== 'function') {
+    return {
+      success: false,
+      durationMs: 0,
+      errors: [
+        'Installed KB Gradle extension does not support Hot Code Replace compilation. Update all KB extensions together.',
+      ],
+    };
+  }
+  return api.compileForHotReload(req);
 }
 
 async function prepareGradleTestLaunch(
@@ -1105,6 +1136,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     ensureVirtualJvmLanguage(doc);
   }
 
+  const hotCodeReplace = new HotCodeReplaceManager({
+    outputChannel,
+    isJavaBackendReady,
+    sendJavaServerRequest,
+    getWorkspaces: () => Array.from(pendingWorkspaces.values()),
+    findWorkspaceAndModule,
+    compileGradleForHotReload,
+  });
+  hotCodeReplace.register(context);
+
   const debugConfigurationProvider: vscode.DebugConfigurationProvider = {
     async resolveDebugConfigurationWithSubstitutedVariables(
       _folder: vscode.WorkspaceFolder | undefined,
@@ -1371,12 +1412,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       if (doc.uri.scheme === 'file' && (doc.uri.fsPath.endsWith('.java') || doc.uri.fsPath.endsWith('.kt'))) {
         javaProjectsProvider.refresh(doc.uri.fsPath);
       }
+      hotCodeReplace.onDidSaveDocument(doc);
     }),
     outputChannel,
     statusBarItem,
     jvmWatcher,
     vscode.commands.registerCommand('kb.java.recheckWorkspace', () => {
       sendJavaServerNotification('kb/recheckWorkspace');
+    }),
+    vscode.commands.registerCommand('kb.java.hotCodeReplace', async () => {
+      await hotCodeReplace.triggerManual();
     }),
     vscode.commands.registerCommand('kb.java.openLibraryEntry', async (uri?: vscode.Uri) => {
       if (!uri) {
