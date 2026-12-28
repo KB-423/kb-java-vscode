@@ -23,20 +23,27 @@ import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.SelectionRange;
 import org.eclipse.lsp4j.SymbolKind;
 import org.eclipse.lsp4j.TypeHierarchyItem;
+import org.jetbrains.kotlin.lexer.KtTokens;
+import org.jetbrains.kotlin.psi.KtAnnotationEntry;
 import org.jetbrains.kotlin.psi.KtBlockExpression;
 import org.jetbrains.kotlin.psi.KtClass;
 import org.jetbrains.kotlin.psi.KtClassOrObject;
 import org.jetbrains.kotlin.psi.KtFile;
+import org.jetbrains.kotlin.psi.KtImportDirective;
 import org.jetbrains.kotlin.psi.KtImportList;
 import org.jetbrains.kotlin.psi.KtNamedFunction;
+import org.jetbrains.kotlin.psi.KtObjectDeclaration;
+import org.jetbrains.kotlin.psi.KtTypeReference;
 
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Implements IDEA-parity Kotlin/KTS LSP features: {@code documentHighlight}, {@code selectionRange},
@@ -290,6 +297,24 @@ public final class KotlinIdeaFeatures {
         return out;
     }
 
+    private static final Set<String> KOTLIN_TEST_ANNOTATION_FQNS = Set.of(
+            "org.junit.jupiter.api.Test",
+            "org.junit.jupiter.params.ParameterizedTest",
+            "org.junit.jupiter.api.RepeatedTest",
+            "org.junit.jupiter.api.TestFactory",
+            "org.junit.jupiter.api.TestTemplate",
+            "org.junit.Test",
+            "kotlin.test.Test"
+    );
+
+    private static final Set<String> KOTLIN_TEST_ANNOTATION_SIMPLE_NAMES = Set.of(
+            "Test",
+            "ParameterizedTest",
+            "RepeatedTest",
+            "TestFactory",
+            "TestTemplate"
+    );
+
     public static List<CodeLens> codeLens(KotlinCompilerEngine engine, URI fileUri) {
         URI normalized = Path.of(fileUri).toAbsolutePath().normalize().toUri();
         String text = engine.getDocumentContent(normalized);
@@ -297,24 +322,178 @@ public final class KotlinIdeaFeatures {
         try {
             KtFile target = K2AnalysisFacade.parseFile(Path.of(normalized).getFileName().toString(), text);
             List<CodeLens> lenses = new ArrayList<>();
+            Map<KtClass, String> testClassFqns = new LinkedHashMap<>();
+            boolean hasConflictingTestImport = hasConflictingKotlinTestImport(target);
 
             target.accept(new PsiRecursiveElementWalkingVisitor() {
                 @Override
                 public void visitElement(PsiElement element) {
-                    if (element instanceof KtNamedFunction fn && "main".equals(fn.getName())) {
-                        Range r = shiftRange(text, fn.getTextRange(), 0);
-                        if (r != null) {
-                            Command cmd = new Command("$(play) Run", "kb.kotlin.runMain", List.of(normalized.toString()));
-                            lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), cmd, null));
+                    if (element instanceof KtNamedFunction fn) {
+                        if (isKotlinMainFunction(fn)) {
+                            Range r = shiftRange(text, fn.getTextRange(), 0);
+                            if (r != null) {
+                                Command runCmd = new Command("$(play) Run", "kb.kotlin.runMain", List.of(normalized.toString()));
+                                Command debugCmd = new Command("$(debug-alt) Debug", "kb.kotlin.debugMain", List.of(normalized.toString()));
+                                lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
+                                lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
+                            }
+                        } else if (isKotlinJunitTestFunction(fn, hasConflictingTestImport)) {
+                            KtClass owner = PsiTreeUtil.getParentOfType(fn, KtClass.class);
+                            if (owner != null && isRunnableKotlinTestClass(owner)) {
+                                Range r = shiftRange(text, fn.getTextRange(), 0);
+                                String classFqn = resolveKotlinBinaryClassName(target, owner);
+                                String methodName = unquoteKotlinIdentifier(fn.getName());
+                                if (r != null && classFqn != null && methodName != null && !methodName.isEmpty()) {
+                                    Command runCmd = new Command("$(play) Run Test", "kb.java.runTest",
+                                            List.of(normalized.toString(), classFqn, methodName));
+                                    Command debugCmd = new Command("$(debug-alt) Debug Test", "kb.java.debugTest",
+                                            List.of(normalized.toString(), classFqn, methodName));
+                                    lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
+                                    lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
+                                    markKotlinTestClassAndEnclosing(target, owner, testClassFqns);
+                                }
+                            }
                         }
                     }
                     super.visitElement(element);
                 }
             });
+
+            if (!testClassFqns.isEmpty()) {
+                List<CodeLens> classLenses = new ArrayList<>();
+                for (Map.Entry<KtClass, String> entry : testClassFqns.entrySet()) {
+                    Range r = shiftRange(text, entry.getKey().getTextRange(), 0);
+                    if (r != null) {
+                        Command runCmd = new Command("$(play) Run Tests", "kb.java.runTest",
+                                List.of(normalized.toString(), entry.getValue()));
+                        Command debugCmd = new Command("$(debug-alt) Debug Tests", "kb.java.debugTest",
+                                List.of(normalized.toString(), entry.getValue()));
+                        classLenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
+                        classLenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
+                    }
+                }
+                classLenses.addAll(lenses);
+                return classLenses;
+            }
             return lenses;
         } catch (Exception e) {
             return List.of();
         }
+    }
+
+    private static boolean isKotlinMainFunction(KtNamedFunction fn) {
+        if (!"main".equals(fn.getName())) {
+            return false;
+        }
+        if (fn.hasModifier(KtTokens.PRIVATE_KEYWORD) || fn.hasModifier(KtTokens.ABSTRACT_KEYWORD)) {
+            return false;
+        }
+        KtTypeReference retType = fn.getTypeReference();
+        if (retType != null) {
+            String rt = retType.getText().trim();
+            if (!"Unit".equals(rt) && !"kotlin.Unit".equals(rt)) {
+                return false;
+            }
+        }
+        int paramCount = fn.getValueParameters().size();
+        if (paramCount > 1) {
+            return false;
+        }
+        if (paramCount == 1) {
+            KtTypeReference pt = fn.getValueParameters().get(0).getTypeReference();
+            String pText = pt != null ? pt.getText().replaceAll("\\s+", "") : "";
+            if (!pText.equals("Array<String>") && !pText.equals("Array<kotlin.String>")
+                    && !pText.equals("kotlin.Array<String>") && !pText.equals("kotlin.Array<kotlin.String>")) {
+                return false;
+            }
+        }
+        if (fn.isTopLevel()) {
+            return true;
+        }
+        KtClassOrObject enclosing = PsiTreeUtil.getParentOfType(fn, KtClassOrObject.class);
+        if (enclosing instanceof KtObjectDeclaration obj && obj.isCompanion()) {
+            for (KtAnnotationEntry ann : fn.getAnnotationEntries()) {
+                String shortName = ann.getShortName() != null ? ann.getShortName().asString() : "";
+                if ("JvmStatic".equals(shortName)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRunnableKotlinTestClass(KtClass cls) {
+        return !cls.isInterface() && !cls.hasModifier(KtTokens.ABSTRACT_KEYWORD);
+    }
+
+    private static boolean hasConflictingKotlinTestImport(KtFile file) {
+        for (KtImportDirective imp : file.getImportDirectives()) {
+            String fq = imp.getImportPath() != null ? imp.getImportPath().getPathStr() : "";
+            if (fq.endsWith(".Test") && !KOTLIN_TEST_ANNOTATION_FQNS.contains(fq)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isKotlinJunitTestFunction(KtNamedFunction fn, boolean hasConflictingTestImport) {
+        if (fn.isTopLevel()
+                || fn.hasModifier(KtTokens.PRIVATE_KEYWORD)
+                || fn.hasModifier(KtTokens.ABSTRACT_KEYWORD)) {
+            return false;
+        }
+        for (KtAnnotationEntry ann : fn.getAnnotationEntries()) {
+            String fullText = ann.getCalleeExpression() != null ? ann.getCalleeExpression().getText().trim() : "";
+            if (KOTLIN_TEST_ANNOTATION_FQNS.contains(fullText)) {
+                return true;
+            }
+            String shortName = ann.getShortName() != null ? ann.getShortName().asString() : "";
+            if (!hasConflictingTestImport && KOTLIN_TEST_ANNOTATION_SIMPLE_NAMES.contains(shortName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String resolveKotlinBinaryClassName(KtFile file, KtClass cls) {
+        List<String> segments = new ArrayList<>();
+        KtClass cur = cls;
+        while (cur != null) {
+            String name = cur.getName();
+            if (name == null || name.isBlank()) {
+                return null;
+            }
+            segments.add(0, name);
+            cur = PsiTreeUtil.getParentOfType(cur, KtClass.class);
+        }
+        String joined = String.join("$", segments);
+        String pkg = file.getPackageFqName().asString();
+        return pkg.isEmpty() ? joined : pkg + "." + joined;
+    }
+
+    private static void markKotlinTestClassAndEnclosing(
+            KtFile file,
+            KtClass owner,
+            Map<KtClass, String> testClassFqns
+    ) {
+        KtClass cur = owner;
+        while (cur != null) {
+            if (isRunnableKotlinTestClass(cur)) {
+                String fqn = resolveKotlinBinaryClassName(file, cur);
+                if (fqn != null) {
+                    testClassFqns.putIfAbsent(cur, fqn);
+                }
+            }
+            cur = PsiTreeUtil.getParentOfType(cur, KtClass.class);
+        }
+    }
+
+    private static String unquoteKotlinIdentifier(String raw) {
+        if (raw == null) return null;
+        if (raw.length() >= 2 && raw.startsWith("`") && raw.endsWith("`")) {
+            return raw.substring(1, raw.length() - 1);
+        }
+        return raw;
     }
 
     private static Range clampRange(String text, int startOffset, int endOffset) {

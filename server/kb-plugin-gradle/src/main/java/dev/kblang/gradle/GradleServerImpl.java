@@ -61,7 +61,7 @@ public class GradleServerImpl implements BuildAnalyzerRpc {
     @Override
     public CompletableFuture<HealthResponse> health() {
         return CompletableFuture.completedFuture(
-                new HealthResponse("ok", "kb-gradle-server", "0.1.0")
+                new HealthResponse("ok", "kb-gradle-server", "0.2.0")
         );
     }
 

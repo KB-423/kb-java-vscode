@@ -45,12 +45,18 @@ final class KotlinJarSourceResolver {
 
     private final Object resolveLock = new Object();
     private volatile SharedDecompiler sharedDecompiler = VineflowerSharedDecompiler.defaultInstance();
+    private volatile Path configuredJavaHome;
     private final Map<Path, Map<String, String>> sourcesJarIndexCache = new ConcurrentHashMap<>();
 
     void setSharedDecompiler(SharedDecompiler sharedDecompiler) {
         if (sharedDecompiler != null) {
             this.sharedDecompiler = sharedDecompiler;
         }
+    }
+
+    void setConfiguredJavaHome(Path javaHome) {
+        this.configuredJavaHome = javaHome;
+        clearCache();
     }
 
     SharedDecompiler getSharedDecompiler() {
@@ -317,12 +323,20 @@ final class KotlinJarSourceResolver {
         return Files.isRegularFile(sourceJar) ? Optional.of(sourceJar) : Optional.empty();
     }
 
-    private static Optional<Path> findJdkSrcZip() {
+    private Path resolveEffectiveJavaHome() {
+        Path custom = this.configuredJavaHome;
+        if (custom != null && Files.isDirectory(custom)) {
+            return custom;
+        }
         String javaHome = System.getProperty("java.home");
-        if (javaHome == null || javaHome.isBlank()) {
+        return (javaHome != null && !javaHome.isBlank()) ? Path.of(javaHome) : null;
+    }
+
+    private Optional<Path> findJdkSrcZip() {
+        Path home = resolveEffectiveJavaHome();
+        if (home == null) {
             return Optional.empty();
         }
-        Path home = Path.of(javaHome);
         return Stream.of(home.resolve("lib/src.zip"), home.resolve("src.zip"))
                 .filter(Files::isRegularFile)
                 .findFirst();
@@ -358,7 +372,7 @@ final class KotlinJarSourceResolver {
         }
     }
 
-    private static String readJavapOutline(Path jarPath, String entryPath) {
+    private String readJavapOutline(Path jarPath, String entryPath) {
         String binaryName = entryPath.endsWith(".class")
                 ? entryPath.substring(0, entryPath.length() - 6).replace('/', '.')
                 : entryPath;
@@ -369,20 +383,21 @@ final class KotlinJarSourceResolver {
         );
     }
 
-    private static String readJavapModuleOutline(String moduleName, String entryPath) {
+    private String readJavapModuleOutline(String moduleName, String entryPath) {
         String binaryName = entryPath.endsWith(".class")
                 ? entryPath.substring(0, entryPath.length() - 6).replace('/', '.')
                 : entryPath;
         return runJavap("-p", "--module", moduleName, binaryName);
     }
 
-    private static String runJavap(String... arguments) {
+    private String runJavap(String... arguments) {
         try {
             String name = System.getProperty("os.name", "")
                     .toLowerCase()
                     .contains("win") ? "javap.exe" : "javap";
-            Path javap = Path.of(System.getProperty("java.home"), "bin", name);
-            if (!Files.isRegularFile(javap)) {
+            Path home = resolveEffectiveJavaHome();
+            Path javap = home != null ? home.resolve("bin").resolve(name) : null;
+            if (javap == null || !Files.isRegularFile(javap)) {
                 return "";
             }
             String[] command = new String[arguments.length + 1];

@@ -24,13 +24,26 @@ import java.util.concurrent.CompletableFuture;
 public final class UnifiedWorkspaceService implements WorkspaceService {
 
     private final PluginRegistry registry;
+    private final java.util.function.Consumer<Object> hostConfigListener;
 
     public UnifiedWorkspaceService(PluginRegistry registry) {
+        this(registry, null);
+    }
+
+    public UnifiedWorkspaceService(PluginRegistry registry, java.util.function.Consumer<Object> hostConfigListener) {
         this.registry = registry;
+        this.hostConfigListener = hostConfigListener;
     }
 
     @Override
     public void didChangeConfiguration(DidChangeConfigurationParams params) {
+        if (hostConfigListener != null && params != null && params.getSettings() != null) {
+            try {
+                hostConfigListener.accept(params.getSettings());
+            } catch (Exception e) {
+                System.err.println("[kb-jvm-server] host didChangeConfiguration failed: " + e.getMessage());
+            }
+        }
         for (LanguagePlugin plugin : registry.loadedPlugins()) {
             try {
                 plugin.languageServer().getWorkspaceService().didChangeConfiguration(params);

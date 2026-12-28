@@ -16,41 +16,6 @@ export interface GradleScriptIntellisenseDeps {
   resolveGradleApiClass?: (fqn: string, scriptClasspath: string[]) => Promise<string | undefined>;
 }
 
-const CORE_GRADLE_DSL_API_FQNS: Record<string, string> = {
-  plugins: 'org.gradle.plugin.use.PluginDependenciesSpec',
-  id: 'org.gradle.plugin.use.PluginDependenciesSpec',
-  dependencies: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  implementation: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  api: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  compileOnly: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  runtimeOnly: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  testImplementation: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  testRuntimeOnly: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  annotationProcessor: 'org.gradle.api.artifacts.dsl.DependencyHandler',
-  repositories: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
-  mavenCentral: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
-  google: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
-  gradlePluginPortal: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
-  mavenLocal: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
-  maven: 'org.gradle.api.artifacts.dsl.RepositoryHandler',
-  allprojects: 'org.gradle.api.Project',
-  subprojects: 'org.gradle.api.Project',
-  project: 'org.gradle.api.Project',
-  apply: 'org.gradle.api.Project',
-  group: 'org.gradle.api.Project',
-  version: 'org.gradle.api.Project',
-  tasks: 'org.gradle.api.tasks.TaskContainer',
-  ext: 'org.gradle.api.plugins.ExtraPropertiesExtension',
-  java: 'org.gradle.api.plugins.JavaPluginExtension',
-  application: 'org.gradle.api.plugins.JavaApplication',
-  sourceSets: 'org.gradle.api.tasks.SourceSetContainer',
-  rootProject: 'org.gradle.api.initialization.Settings',
-  include: 'org.gradle.api.initialization.Settings',
-  includeBuild: 'org.gradle.api.initialization.Settings',
-  pluginManagement: 'org.gradle.plugin.management.PluginManagementSpec',
-  dependencyResolutionManagement: 'org.gradle.api.initialization.resolve.DependencyResolutionManagement',
-};
-
 function findNearestGradleRoot(fsPath: string): string | undefined {
   let dir = path.dirname(path.resolve(fsPath));
   for (let i = 0; i < 6; i++) {
@@ -898,10 +863,10 @@ export function registerGradleScriptIntellisense(
           return new vscode.Location(vscode.Uri.file(prop.filePath), new vscode.Position(prop.line, 0));
         }
 
-        // Fallback 2: Gradle extension / core DSL API class jump via kb-jar://
+        // Fallback 2: Gradle runtime extension API class jump via kb-jar:// (no static FQN fallback table)
         if (deps.resolveGradleApiClass && workspace?.scriptClasspath && workspace.scriptClasspath.length > 0) {
           const extMatch = module?.groovyDsl?.extensions?.find((e) => e.name === word);
-          const targetFqn = extMatch?.typeFqn ?? CORE_GRADLE_DSL_API_FQNS[word];
+          const targetFqn = extMatch?.typeFqn;
           if (targetFqn) {
             const jarUri = await deps.resolveGradleApiClass(targetFqn, workspace.scriptClasspath);
             if (jarUri) {

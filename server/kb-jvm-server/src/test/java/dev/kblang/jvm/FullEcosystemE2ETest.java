@@ -3,7 +3,6 @@ package dev.kblang.jvm;
 import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
-import dev.kblang.api.rpc.RegisterLanguagePluginParams;
 import dev.kblang.api.rpc.ResolveJarEntryParams;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
 import org.eclipse.lsp4j.CodeAction;
@@ -81,7 +80,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Full-ecosystem end-to-end test suite exercising the real {@link KbJvmLanguageServer} with
- * ClassLoader-isolated {@code kb-semantic-core} (Java) and {@code kb-kotlin-core} (Kotlin) plugins
+ * built-in {@code kb-semantic-core} (Java) and {@code kb-kotlin-core} (Kotlin) language modules
  * against {@code test-fixtures/kb-ecosystem-fixture}.
  *
  * <p>Covers all leaf test IDs defined in {@code docs/e2e-test-matrix.md} (T1.* through T6.*).</p>
@@ -156,8 +155,8 @@ class FullEcosystemE2ETest {
 
     @Test
     @Order(1)
-    @DisplayName("T2.1 & T2.3: Real PluginClassLoader loaded both Java & Kotlin plugins and shares open document store")
-    void t2_pluginClassLoaderAndSharedDocuments() {
+    @DisplayName("T2.1 & T2.3: Built-in Java & Kotlin modules loaded in single JVM and share open document store")
+    void t2_builtinModulesAndSharedDocuments() {
         assertTrue(server.getRegistry().isPluginLoaded("java"), "Java plugin must be loaded");
         assertTrue(server.getRegistry().isPluginLoaded("kotlin"), "Kotlin plugin must be loaded after opening .kt");
         assertTrue(server.getDocumentStore().getOpenContent(multiStringJava.toUri()).isPresent());

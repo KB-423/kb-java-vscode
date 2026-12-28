@@ -2,7 +2,6 @@ package dev.kblang.jvm;
 
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.plugin.LanguagePlugin;
-import dev.kblang.api.rpc.RegisterLanguagePluginParams;
 import dev.kblang.api.rpc.RemoveWorkspaceParams;
 import dev.kblang.api.rpc.ResolveJarEntryParams;
 import dev.kblang.api.rpc.ResolveJarEntryResult;
@@ -85,6 +84,10 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
     private final PluginRegistry registry;
     private final UnifiedTextDocumentService textDocumentService;
     private final UnifiedWorkspaceService workspaceService;
+    private volatile Path configuredJavaHome;
+    private final Object jrtFsLock = new Object();
+    private FileSystem customJrtFs;
+    private Path customJrtFsHome;
     private volatile List<String> cachedJdkModules;
     private final Map<String, List<String>> cachedJdkModuleEntries = new ConcurrentHashMap<>();
     private final Map<String, String> cachedJdkClassKinds = new ConcurrentHashMap<>();
@@ -98,10 +101,131 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
         this.documentStore = new InMemoryDocumentStore();
         this.registry = new PluginRegistry(documentStore);
         this.textDocumentService = new UnifiedTextDocumentService(documentStore, registry);
-        this.workspaceService = new UnifiedWorkspaceService(registry);
+        this.workspaceService = new UnifiedWorkspaceService(registry, this::applyHostConfiguration);
         if (registerBuiltins) {
             registerBuiltinLanguageModules();
         }
+    }
+
+    private void applyHostConfiguration(Object settings) {
+        String javaHome = extractJavaHomeConfig(settings);
+        if (javaHome != null) {
+            setConfiguredJavaHome(javaHome);
+        }
+    }
+
+    public boolean setConfiguredJavaHome(String rawJavaHome) {
+        Path next = null;
+        if (rawJavaHome != null && !rawJavaHome.isBlank()) {
+            try {
+                Path candidate = Path.of(rawJavaHome.trim()).toAbsolutePath().normalize();
+                if (Files.isDirectory(candidate)) {
+                    next = candidate;
+                }
+            } catch (Exception e) {
+                System.err.println("[kb-jvm-server] Invalid kb.java.javaHome '" + rawJavaHome + "': " + e.getMessage());
+            }
+        }
+        if (java.util.Objects.equals(this.configuredJavaHome, next)) {
+            return false;
+        }
+        this.configuredJavaHome = next;
+        synchronized (jrtFsLock) {
+            if (customJrtFs != null) {
+                try {
+                    customJrtFs.close();
+                } catch (IOException ignored) {
+                }
+                customJrtFs = null;
+                customJrtFsHome = null;
+            }
+            cachedJdkModules = null;
+            cachedJdkModuleEntries.clear();
+            cachedJdkClassKinds.clear();
+        }
+        return true;
+    }
+
+    private static String extractJavaHomeConfig(Object settings) {
+        if (settings instanceof com.google.gson.JsonObject root) {
+            com.google.gson.JsonObject cur = root;
+            if (cur.has("kb") && cur.get("kb").isJsonObject()) cur = cur.getAsJsonObject("kb");
+            if (cur.has("java") && cur.get("java").isJsonObject()) cur = cur.getAsJsonObject("java");
+            if (cur.has("javaHome") && cur.get("javaHome").isJsonPrimitive()) {
+                return cur.get("javaHome").getAsString();
+            }
+        } else if (settings instanceof Map<?, ?> map) {
+            Object cur = map;
+            if (cur instanceof Map<?, ?> m && m.get("kb") instanceof Map<?, ?> kb) cur = kb;
+            if (cur instanceof Map<?, ?> m && m.get("java") instanceof Map<?, ?> java) cur = java;
+            if (cur instanceof Map<?, ?> m && m.get("javaHome") instanceof String s) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private Path resolveEffectiveJavaHome() {
+        Path custom = this.configuredJavaHome;
+        if (custom != null && Files.isDirectory(custom)) {
+            return custom;
+        }
+        String sysHome = System.getProperty("java.home", "");
+        return sysHome.isBlank() ? null : Path.of(sysHome).toAbsolutePath().normalize();
+    }
+
+    private FileSystem resolveJdkJrtFileSystem(Path effectiveHome) throws IOException {
+        Path sysHome = Path.of(System.getProperty("java.home", "")).toAbsolutePath().normalize();
+        if (effectiveHome == null || effectiveHome.equals(sysHome)) {
+            return FileSystems.getFileSystem(URI.create("jrt:/"));
+        }
+        synchronized (jrtFsLock) {
+            if (customJrtFs != null && effectiveHome.equals(customJrtFsHome) && customJrtFs.isOpen()) {
+                return customJrtFs;
+            }
+            if (customJrtFs != null) {
+                try {
+                    customJrtFs.close();
+                } catch (IOException ignored) {
+                }
+                customJrtFs = null;
+                customJrtFsHome = null;
+            }
+            if (!Files.isRegularFile(effectiveHome.resolve("lib/modules"))) {
+                return null;
+            }
+            customJrtFs = FileSystems.newFileSystem(
+                    URI.create("jrt:/"),
+                    Map.of("java.home", effectiveHome.toString())
+            );
+            customJrtFsHome = effectiveHome;
+            return customJrtFs;
+        }
+    }
+
+    private static String detectJdkVersion(Path effectiveHome) {
+        if (effectiveHome != null) {
+            Path releaseFile = effectiveHome.resolve("release");
+            if (Files.isRegularFile(releaseFile)) {
+                try {
+                    for (String line : Files.readAllLines(releaseFile, java.nio.charset.StandardCharsets.UTF_8)) {
+                        String trimmed = line.trim();
+                        if (trimmed.startsWith("JAVA_VERSION=")) {
+                            String val = trimmed.substring("JAVA_VERSION=".length()).trim();
+                            if (val.startsWith("\"") && val.endsWith("\"") && val.length() >= 2) {
+                                val = val.substring(1, val.length() - 1);
+                            }
+                            if (!val.isBlank()) {
+                                return val;
+                            }
+                        }
+                    }
+                } catch (IOException e) {
+                    System.err.println("[kb-jvm-server] Failed to read JDK release file " + releaseFile + ": " + e.getMessage());
+                }
+            }
+        }
+        return System.getProperty("java.specification.version", Runtime.version().toString());
     }
 
     private void registerBuiltinLanguageModules() {
@@ -161,11 +285,14 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
                 new SemanticTokensWithRegistrationOptions(UNIFIED_LEGEND, true));
         FileOperationPattern javaFilePattern = new FileOperationPattern("**/*.java");
         javaFilePattern.setMatches(FileOperationPatternKind.File);
+        FileOperationPattern ktFilePattern = new FileOperationPattern("**/*.kt");
+        ktFilePattern.setMatches(FileOperationPatternKind.File);
         FileOperationPattern folderPattern = new FileOperationPattern("**");
         folderPattern.setMatches(FileOperationPatternKind.Folder);
         FileOperationsServerCapabilities fileOps = new FileOperationsServerCapabilities();
         fileOps.setWillRename(new FileOperationOptions(List.of(
                 new FileOperationFilter(javaFilePattern, "file"),
+                new FileOperationFilter(ktFilePattern, "file"),
                 new FileOperationFilter(folderPattern, "file")
         )));
         WorkspaceServerCapabilities wsCaps = new WorkspaceServerCapabilities();
@@ -211,14 +338,6 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
         public void setSyncing(boolean syncing) {
             this.syncing = syncing;
         }
-    }
-
-    @JsonRequest("kb/registerLanguagePlugin")
-    public CompletableFuture<Boolean> registerLanguagePlugin(RegisterLanguagePluginParams params) {
-        return CompletableFuture.supplyAsync(() -> {
-            registry.register(params);
-            return Boolean.TRUE;
-        });
     }
 
     @JsonNotification("kb/updateWorkspace")
@@ -283,13 +402,28 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
     public CompletableFuture<Map<String, Object>> listJdkEntries(Map<String, Object> params) {
         return CompletableFuture.supplyAsync(() -> {
             Map<String, Object> result = new LinkedHashMap<>();
-            result.put("jdkVersion", System.getProperty("java.specification.version", Runtime.version().toString()));
-            result.put("javaHome", System.getProperty("java.home", ""));
+            Path effectiveHome = resolveEffectiveJavaHome();
+            result.put("jdkVersion", detectJdkVersion(effectiveHome));
+            result.put("javaHome", effectiveHome != null ? effectiveHome.toString() : "");
             String moduleName = null;
             if (params != null && params.get("module") instanceof String s && !s.isBlank()) {
                 moduleName = s.trim();
             }
-            FileSystem jrtFs = FileSystems.getFileSystem(URI.create("jrt:/"));
+            FileSystem jrtFs;
+            try {
+                jrtFs = resolveJdkJrtFileSystem(effectiveHome);
+            } catch (IOException e) {
+                throw new CompletionException(e);
+            }
+            if (jrtFs == null) {
+                if (moduleName == null) {
+                    result.put("modules", Collections.emptyList());
+                } else {
+                    result.put("module", moduleName);
+                    result.put("entries", Collections.emptyList());
+                }
+                return result;
+            }
             if (moduleName == null) {
                 List<String> modules = cachedJdkModules;
                 if (modules == null) {

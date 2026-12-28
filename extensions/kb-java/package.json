@@ -112,6 +112,11 @@
         "category": "KB Java"
       },
       {
+        "command": "kb.java.recheckWorkspace",
+        "title": "Recheck Workspace Diagnostics",
+        "category": "KB Java"
+      },
+      {
         "command": "kb.java.revealInJavaProjects",
         "title": "Locate in Java Projects",
         "category": "KB Java",
@@ -260,9 +265,9 @@
         },
         "kb.java.inlayHints.parameterNames": {
           "type": "string",
-          "enum": ["literals", "none"],
+          "enum": ["literals", "all", "none"],
           "default": "literals",
-          "description": "Enable/disable parameter name inlay hints for method and constructor calls."
+          "description": "Control parameter name inlay hints for Java, Kotlin, and Gradle KTS calls (literals: literals & class literals, all: all arguments with IDEA-style noise reduction, none: disabled)."
         },
         "kb.java.run.buildBeforeLaunch": {
           "type": "boolean",
@@ -379,11 +384,6 @@
                 "type": "boolean",
                 "default": true,
                 "description": "Compile the target module before launch and restart."
-              },
-              "runUsing": {
-                "type": "string",
-                "enum": ["ide", "gradle"],
-                "description": "Override how Gradle projects run/debug this configuration ('ide' launches directly, 'gradle' delegates to Gradle via init-script)."
               }
             }
           },
@@ -461,11 +461,6 @@
                 "type": "boolean",
                 "default": true,
                 "description": "Compile the target module before launch and restart."
-              },
-              "runUsing": {
-                "type": "string",
-                "enum": ["ide", "gradle"],
-                "description": "Override how Gradle projects run/debug this configuration ('ide' launches directly, 'gradle' delegates to Gradle via init-script)."
               }
             }
           },

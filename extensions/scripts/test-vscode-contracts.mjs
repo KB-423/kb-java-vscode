@@ -753,6 +753,242 @@ async function runExtensionContracts() {
       await mavenServer.close();
     }
 
+    // Extension Contract 6: Gradle IDE run/debug mode removed (always delegate to Gradle)
+    const gradlePkg = JSON.parse(
+      fs.readFileSync(path.join(extensionsRoot, 'kb-gradle', 'package.json'), 'utf8')
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        gradlePkg.contributes?.configuration?.properties ?? {},
+        'kb.gradle.runUsing'
+      ),
+      false,
+      'kb-gradle/package.json must not declare kb.gradle.runUsing'
+    );
+    const javaPkg = JSON.parse(
+      fs.readFileSync(path.join(extensionsRoot, 'kb-java', 'package.json'), 'utf8')
+    );
+    for (const debuggerType of ['kb-java', 'java']) {
+      const dbg = (javaPkg.contributes?.debuggers ?? []).find((d) => d.type === debuggerType);
+      assert.ok(dbg, `kb-java/package.json must declare debugger '${debuggerType}'`);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(
+          dbg.configurationAttributes?.launch?.properties ?? {},
+          'runUsing'
+        ),
+        false,
+        `Debugger '${debuggerType}' must not declare launch property runUsing`
+      );
+    }
+    console.log('[PASS] Extension Contract 6: Gradle IDE run/debug mode removed from manifests');
+
+    // Extension Contract 7: Gradle root project is the tree root (not duplicated as a child module)
+    {
+      const gTree = treeProviders.get('kbGradleProjects');
+      const aggRoot = path.join(tempDir, 'tq-voltage-gov');
+      const singleRoot = path.join(tempDir, 'single-gradle-app');
+      const hybridRoot = path.join(tempDir, 'hybrid-gradle-root');
+      const makeModule = (name, rootDir, overrides = {}) => ({
+        name,
+        rootDir,
+        sourceRoots: [],
+        testSourceRoots: [],
+        resourceRoots: [],
+        classpath: [],
+        sourceJars: [],
+        dependencies: [],
+        diagnostics: [],
+        tasks: [],
+        ...overrides,
+      });
+
+      gTree.setWorkspaces([
+        {
+          workspaceId: aggRoot,
+          projectRoot: aggRoot,
+          buildTool: 'gradle',
+          modules: [
+            makeModule('sgit-imessage', aggRoot, {
+              tasks: [{ name: 'clean', path: ':clean', group: 'build' }],
+            }),
+            makeModule('sgit-common', path.join(aggRoot, 'sgit-common'), {
+              tasks: [{ name: 'build', path: ':sgit-common:build', group: 'build' }],
+            }),
+            makeModule('sgit-system', path.join(aggRoot, 'sgit-system'), {
+              tasks: [{ name: 'build', path: ':sgit-system:build', group: 'build' }],
+            }),
+          ],
+        },
+        {
+          workspaceId: singleRoot,
+          projectRoot: singleRoot,
+          buildTool: 'gradle',
+          modules: [
+            makeModule('demo-app', singleRoot, {
+              sourceRoots: [path.join(singleRoot, 'src/main/java')],
+              dependencies: [{ groupId: 'org.slf4j', artifactId: 'slf4j-api', version: '2.0.16', scope: 'COMPILE', configurationName: 'compileClasspath' }],
+              tasks: [{ name: 'build', path: ':build', group: 'build' }],
+            }),
+          ],
+        },
+        {
+          workspaceId: hybridRoot,
+          projectRoot: hybridRoot,
+          buildTool: 'gradle',
+          modules: [
+            makeModule('hybrid-root', hybridRoot, {
+              sourceRoots: [path.join(hybridRoot, 'src/main/java')],
+              dependencies: [{ groupId: 'org.slf4j', artifactId: 'slf4j-api', version: '2.0.16', scope: 'COMPILE', configurationName: 'compileClasspath' }],
+              tasks: [{ name: 'build', path: ':build', group: 'build' }],
+            }),
+            makeModule('hybrid-sub', path.join(hybridRoot, 'hybrid-sub')),
+          ],
+        },
+      ]);
+
+      const wsNodes = gTree.getChildren();
+      assert.equal(wsNodes.length, 3);
+
+      // 7a: Multi-module aggregator (tq-voltage-gov -> sgit-imessage)
+      const aggItem = gTree.getTreeItem(wsNodes[0]);
+      assert.equal(aggItem.label, 'sgit-imessage', 'Root node label must use Gradle rootProject.name');
+      assert.equal(
+        aggItem.description,
+        'tq-voltage-gov',
+        'Root description must be root directory basename without Gradle label'
+      );
+      gTree.setOfflineMode(true);
+      assert.equal(
+        gTree.getTreeItem(wsNodes[0]).description,
+        'tq-voltage-gov · --offline',
+        'Offline Gradle root description must keep dirName and --offline flag without Gradle label'
+      );
+      gTree.setOfflineMode(false);
+      const aggChildren = gTree.getChildren(wsNodes[0]);
+      assert.deepEqual(
+        aggChildren.map((c) => c.kind),
+        ['tasksFolder', 'module', 'module'],
+        'Aggregator root must expose Tasks + submodules only (no empty deps/sources or duplicate root module)'
+      );
+      assert.equal(gTree.getTreeItem(aggChildren[0]).label, 'Tasks');
+      assert.deepEqual(
+        aggChildren.filter((c) => c.kind === 'module').map((c) => c.module.name),
+        ['sgit-common', 'sgit-system']
+      );
+
+      // 7b: Single-module project
+      const singleItem = gTree.getTreeItem(wsNodes[1]);
+      assert.equal(singleItem.label, 'demo-app');
+      assert.equal(singleItem.description, 'single-gradle-app');
+      const singleChildren = gTree.getChildren(wsNodes[1]);
+      assert.deepEqual(
+        singleChildren.map((c) => c.kind),
+        ['tasksFolder', 'depsFolder', 'sourcesFolder'],
+        'Single-module root must expose Tasks, Dependencies, Source Roots directly with zero child module nodes'
+      );
+
+      // 7c: Multi-module project whose root also has sources and dependencies
+      const hybridChildren = gTree.getChildren(wsNodes[2]);
+      assert.deepEqual(
+        hybridChildren.map((c) => c.kind),
+        ['tasksFolder', 'depsFolder', 'sourcesFolder', 'module'],
+        'Hybrid root must expose Tasks, Dependencies, Source Roots, and only subproject modules'
+      );
+      assert.equal(hybridChildren[3].module.name, 'hybrid-sub');
+    }
+    console.log('[PASS] Extension Contract 7: Gradle root project tree layout aligned with IDEA');
+
+    // Extension Contract 8: Maven root project tree layout aligned with IDEA (no Maven label, dirName description)
+    {
+      const mTree = treeProviders.get('kbMavenProjects');
+      const aggRoot = path.join(tempDir, 'my-maven-repo');
+      const singleRoot = path.join(tempDir, 'single-maven-dir');
+      const makeModule = (name, rootDir, overrides = {}) => ({
+        name,
+        rootDir,
+        sourceRoots: [],
+        testSourceRoots: [],
+        resourceRoots: [],
+        classpath: [],
+        sourceJars: [],
+        dependencies: [],
+        plugins: [],
+        tasks: [],
+        ...overrides,
+      });
+
+      mTree.setWorkspaces([
+        {
+          workspaceId: aggRoot,
+          projectRoot: aggRoot,
+          buildTool: 'maven',
+          modules: [
+            makeModule('sgit-parent', aggRoot, {
+              tasks: [{ name: 'clean', path: 'clean', group: 'lifecycle' }],
+            }),
+            makeModule('mod-api', path.join(aggRoot, 'mod-api')),
+            makeModule('mod-service', path.join(aggRoot, 'mod-service')),
+          ],
+        },
+        {
+          workspaceId: singleRoot,
+          projectRoot: singleRoot,
+          buildTool: 'maven',
+          modules: [
+            makeModule('single-artifact', singleRoot, {
+              sourceRoots: [path.join(singleRoot, 'src/main/java')],
+              dependencies: [{ groupId: 'org.slf4j', artifactId: 'slf4j-api', version: '2.0.16', scope: 'compile' }],
+              tasks: [{ name: 'compile', path: 'compile', group: 'lifecycle' }],
+            }),
+          ],
+        },
+      ]);
+
+      const wsNodes = mTree.getChildren();
+      assert.equal(wsNodes.length, 2);
+
+      // 8a: Multi-module Maven aggregator
+      const aggItem = mTree.getTreeItem(wsNodes[0]);
+      assert.equal(aggItem.label, 'sgit-parent', 'Maven root node label must use root module name');
+      assert.equal(
+        aggItem.description,
+        'my-maven-repo',
+        'Maven root description must be root directory basename without Maven label'
+      );
+      mTree.setOfflineMode(true);
+      mTree.setSkipTests(true);
+      assert.equal(
+        mTree.getTreeItem(wsNodes[0]).description,
+        'my-maven-repo · -o -DskipTests',
+        'Maven root description must keep dirName and flags without Maven label'
+      );
+      mTree.setOfflineMode(false);
+      mTree.setSkipTests(false);
+      const aggChildren = mTree.getChildren(wsNodes[0]);
+      assert.deepEqual(
+        aggChildren.map((c) => c.kind),
+        ['lifecycleFolder', 'module', 'module'],
+        'Maven aggregator root must expose Lifecycle + submodules only (no empty deps/sources or duplicate root module)'
+      );
+      assert.equal(mTree.getTreeItem(aggChildren[0]).label, 'Lifecycle');
+      assert.deepEqual(
+        aggChildren.filter((c) => c.kind === 'module').map((c) => c.module.name),
+        ['mod-api', 'mod-service']
+      );
+
+      // 8b: Single-module Maven project
+      const singleItem = mTree.getTreeItem(wsNodes[1]);
+      assert.equal(singleItem.label, 'single-artifact');
+      assert.equal(singleItem.description, 'single-maven-dir');
+      const singleChildren = mTree.getChildren(wsNodes[1]);
+      assert.deepEqual(
+        singleChildren.map((c) => c.kind),
+        ['lifecycleFolder', 'depsFolder', 'sourcesFolder'],
+        'Single-module Maven root must expose Lifecycle, Dependencies, Source Roots directly with zero child module nodes'
+      );
+    }
+    console.log('[PASS] Extension Contract 8: Maven root project tree layout aligned with IDEA');
+
     for (const d of [...javaCtx.subscriptions, ...gradleCtx.subscriptions, ...mavenCtx.subscriptions]) d.dispose?.();
     await gradleMod.deactivate();
     await mavenMod.deactivate();

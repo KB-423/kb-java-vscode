@@ -53,6 +53,7 @@ public class JarSourceResolver {
 
     private final WorkspaceIndex workspaceIndex;
     private volatile SharedDecompiler sharedDecompiler = VineflowerSharedDecompiler.defaultInstance();
+    private volatile Path configuredJavaHome;
     private static final int MAX_CACHE_ENTRIES = 2048;
     private final Set<String> sourceMissCache = ConcurrentHashMap.newKeySet();
     private final Map<String, Map<String, Range>> symbolRangeCache = new ConcurrentHashMap<>();
@@ -70,6 +71,11 @@ public class JarSourceResolver {
 
     public SharedDecompiler getSharedDecompiler() {
         return sharedDecompiler;
+    }
+
+    public void setConfiguredJavaHome(Path javaHome) {
+        this.configuredJavaHome = javaHome;
+        clearCache();
     }
 
     public void clearCache() {
@@ -157,13 +163,14 @@ public class JarSourceResolver {
         }
     }
 
-    private static String readJavapOutline(Path classFile) {
+    private String readJavapOutline(Path classFile) {
         try {
             String executable = System.getProperty("os.name", "")
                     .toLowerCase()
                     .contains("win") ? "javap.exe" : "javap";
-            Path javap = Path.of(System.getProperty("java.home"), "bin", executable);
-            if (!Files.isRegularFile(javap)) {
+            Path home = resolveEffectiveJavaHome();
+            Path javap = home != null ? home.resolve("bin").resolve(executable) : null;
+            if (javap == null || !Files.isRegularFile(javap)) {
                 return "";
             }
             Process process = new ProcessBuilder(
@@ -504,12 +511,20 @@ public class JarSourceResolver {
         }
     }
 
-    private static Optional<Path> findJdkSrcZip() {
-        String javaHome = System.getProperty("java.home");
-        if (javaHome == null) {
+    private Path resolveEffectiveJavaHome() {
+        Path custom = this.configuredJavaHome;
+        if (custom != null && Files.isDirectory(custom)) {
+            return custom;
+        }
+        String sysHome = System.getProperty("java.home");
+        return (sysHome != null && !sysHome.isBlank()) ? Path.of(sysHome) : null;
+    }
+
+    private Optional<Path> findJdkSrcZip() {
+        Path home = resolveEffectiveJavaHome();
+        if (home == null) {
             return Optional.empty();
         }
-        Path home = Path.of(javaHome);
         List<Path> candidates = List.of(
                 home.resolve("lib/src.zip"),
                 home.resolve("src.zip")

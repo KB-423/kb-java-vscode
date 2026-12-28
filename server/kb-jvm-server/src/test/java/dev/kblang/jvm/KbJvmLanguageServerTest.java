@@ -4,7 +4,6 @@ import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.plugin.HostServices;
 import dev.kblang.api.plugin.LanguagePlugin;
 import dev.kblang.api.plugin.VirtualJavaStub;
-import dev.kblang.api.rpc.RegisterLanguagePluginParams;
 import org.eclipse.lsp4j.DidChangeTextDocumentParams;
 import org.eclipse.lsp4j.DidOpenTextDocumentParams;
 import org.eclipse.lsp4j.InitializeParams;
@@ -21,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -40,14 +40,20 @@ class KbJvmLanguageServerTest {
         InitializeResult init = server.initialize(new InitializeParams()).get(5, TimeUnit.SECONDS);
         assertNotNull(init.getCapabilities());
 
-        RegisterLanguagePluginParams lazyKt = new RegisterLanguagePluginParams();
-        lazyKt.setPluginId("kotlin-lazy");
-        lazyKt.setPluginDir(tempDir.resolve("not-loaded-yet").toString());
-        lazyKt.setLanguages(List.of("kotlin"));
-        lazyKt.setExtensions(List.of(".kt", ".kts"));
-        lazyKt.setLazy(true);
-        assertTrue(server.registerLanguagePlugin(lazyKt).get(5, TimeUnit.SECONDS));
+        AtomicBoolean kotlinFactoryCalled = new AtomicBoolean(false);
+        server.getRegistry().registerBuiltin(
+                "kotlin-lazy",
+                Set.of("kotlin"),
+                Set.of(".kt", ".kts"),
+                Set.of(),
+                () -> {
+                    kotlinFactoryCalled.set(true);
+                    return new DummyPlugin("kotlin-lazy", Set.of("kotlin"), Set.of(".kt", ".kts"), new AtomicBoolean(), List.of());
+                },
+                true
+        );
         assertFalse(server.getRegistry().isPluginLoaded("kotlin-lazy"));
+        assertFalse(kotlinFactoryCalled.get());
 
         AtomicBoolean javaOpened = new AtomicBoolean(false);
         LanguagePlugin fakeJava = new DummyPlugin("java", Set.of("java"), Set.of(".java"), javaOpened, List.of());
@@ -121,6 +127,21 @@ class KbJvmLanguageServerTest {
         assertEquals("enum", kinds.get("java/time/Month.class"));
         assertEquals("abstractClass", kinds.get("java/lang/Number.class"));
         assertEquals("unknown", kinds.get("module-info.class"));
+
+        // Propagating kb.java.javaHome via didChangeConfiguration updates listJdkEntries javaHome & jdkVersion
+        Path fakeJdk = Files.createTempDirectory("kb-fake-jdk");
+        try {
+            Files.writeString(fakeJdk.resolve("release"), "JAVA_VERSION=\"17.0.12\"\n");
+            server.getWorkspaceService().didChangeConfiguration(new org.eclipse.lsp4j.DidChangeConfigurationParams(
+                    Map.of("kb", Map.of("java", Map.of("javaHome", fakeJdk.toString())))
+            ));
+            Map<String, Object> customRes = server.listJdkEntries(Map.of()).get(10, TimeUnit.SECONDS);
+            assertEquals(fakeJdk.toAbsolutePath().normalize().toString(), customRes.get("javaHome"));
+            assertEquals("17.0.12", customRes.get("jdkVersion"));
+        } finally {
+            Files.deleteIfExists(fakeJdk.resolve("release"));
+            Files.deleteIfExists(fakeJdk);
+        }
     }
 
     @Test

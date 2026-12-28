@@ -115,6 +115,101 @@ class GroupHRuntimeAndDebugSpecTest {
     }
 
     @Test
+    @DisplayName("H1b: CodeLens validates Java main() signature and emits Run/Debug Test lenses for JUnit classes & methods")
+    void h1b_codeLensValidatesMainSignatureAndEmitsJunitTestLenses(@TempDir Path tempDir) throws Exception {
+        Path mainSrcDir = Files.createDirectories(tempDir.resolve("src/main/java/demo"));
+        Path testSrcDir = Files.createDirectories(tempDir.resolve("src/test/java/demo"));
+        Path junitDir = Files.createDirectories(tempDir.resolve("src/test/java/org/junit/jupiter/api"));
+        Files.writeString(junitDir.resolve("Test.java"), """
+                package org.junit.jupiter.api;
+                public @interface Test {}
+                """);
+
+        Path fakeMainFile = mainSrcDir.resolve("NotAMain.java");
+        String fakeMainSrc = """
+                package demo;
+                public class NotAMain {
+                    public static int main(int x) { return x; }
+                    public static void main(String singleArg) {}
+                    private static void main(String[] args) {}
+                }
+                """;
+        Files.writeString(fakeMainFile, fakeMainSrc);
+
+        Path testFile = testSrcDir.resolve("SampleTest.java");
+        String testSrc = """
+                package demo;
+                import org.junit.jupiter.api.Test;
+                public class SampleTest {
+                    @Test
+                    void shouldPass() {}
+                    void helperMethod() {}
+                }
+                """;
+        Files.writeString(testFile, testSrc);
+
+        ModuleInfo mod = new ModuleInfo("demo", tempDir.toString());
+        mod.setGroupId("dev.kblang.grouph");
+        mod.setSourceRoots(List.of(tempDir.resolve("src/main/java").toString()));
+        mod.setTestSourceRoots(List.of(tempDir.resolve("src/test/java").toString()));
+        mod.setLanguages(List.of("java"));
+
+        String wsId = tempDir.toAbsolutePath().normalize().toString();
+        WorkspaceContext ctx = new WorkspaceContext(wsId, wsId, "maven");
+        ctx.setTargetJavaVersion("21");
+        ctx.setModules(List.of(mod));
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        server.updateWorkspace(ctx);
+        this.activeServer = server;
+
+        String fakeUri = fakeMainFile.toUri().toString();
+        server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(fakeUri, "java", 1, fakeMainSrc)
+        ));
+        List<? extends CodeLens> fakeLenses = server.getTextDocumentService().codeLens(
+                new CodeLensParams(new TextDocumentIdentifier(fakeUri))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(fakeLenses.isEmpty(),
+                "Invalid main() signatures (non-void, non-String[], private) must not emit CodeLens, got: " + fakeLenses);
+
+        String testUri = testFile.toUri().toString();
+        server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(testUri, "java", 1, testSrc)
+        ));
+        List<? extends CodeLens> testLenses = server.getTextDocumentService().codeLens(
+                new CodeLensParams(new TextDocumentIdentifier(testUri))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        assertTrue(testLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && "kb.java.runTest".equals(l.getCommand().getCommand())
+                        && l.getCommand().getArguments().size() == 2
+                        && "demo.SampleTest".equals(l.getCommand().getArguments().get(1))),
+                "Expected class-level kb.java.runTest CodeLens, got: " + testLenses);
+        assertTrue(testLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && "kb.java.debugTest".equals(l.getCommand().getCommand())
+                        && l.getCommand().getArguments().size() == 2
+                        && "demo.SampleTest".equals(l.getCommand().getArguments().get(1))),
+                "Expected class-level kb.java.debugTest CodeLens, got: " + testLenses);
+        assertTrue(testLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && "kb.java.runTest".equals(l.getCommand().getCommand())
+                        && l.getCommand().getArguments().size() == 3
+                        && "demo.SampleTest".equals(l.getCommand().getArguments().get(1))
+                        && "shouldPass".equals(l.getCommand().getArguments().get(2))),
+                "Expected method-level kb.java.runTest CodeLens, got: " + testLenses);
+        assertTrue(testLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && "kb.java.debugTest".equals(l.getCommand().getCommand())
+                        && l.getCommand().getArguments().size() == 3
+                        && "demo.SampleTest".equals(l.getCommand().getArguments().get(1))
+                        && "shouldPass".equals(l.getCommand().getArguments().get(2))),
+                "Expected method-level kb.java.debugTest CodeLens, got: " + testLenses);
+        assertFalse(testLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && l.getCommand().getArguments() != null
+                        && l.getCommand().getArguments().contains("helperMethod")),
+                "Non-@Test helperMethod must not emit test CodeLens");
+    }
+
+    @Test
     @DisplayName("H2: DAP session binds a live TCP port and parses JDK 8/17/21 version strings")
     void h2_dapSessionAndJdkVersionCompatibility(@TempDir Path tempDir) throws Exception {
         KbJavaLanguageServer server = new KbJavaLanguageServer();

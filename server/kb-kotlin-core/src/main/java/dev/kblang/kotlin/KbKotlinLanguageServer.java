@@ -8,6 +8,11 @@ import org.eclipse.lsp4j.CodeActionKind;
 import org.eclipse.lsp4j.CodeActionOptions;
 import org.eclipse.lsp4j.CodeLensOptions;
 import org.eclipse.lsp4j.CompletionOptions;
+import org.eclipse.lsp4j.FileOperationFilter;
+import org.eclipse.lsp4j.FileOperationOptions;
+import org.eclipse.lsp4j.FileOperationPattern;
+import org.eclipse.lsp4j.FileOperationPatternKind;
+import org.eclipse.lsp4j.FileOperationsServerCapabilities;
 import org.eclipse.lsp4j.InitializeParams;
 import org.eclipse.lsp4j.InitializeResult;
 import org.eclipse.lsp4j.RenameOptions;
@@ -15,6 +20,7 @@ import org.eclipse.lsp4j.SemanticTokensWithRegistrationOptions;
 import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.SignatureHelpOptions;
 import org.eclipse.lsp4j.TextDocumentSyncKind;
+import org.eclipse.lsp4j.WorkspaceServerCapabilities;
 import org.eclipse.lsp4j.jsonrpc.services.JsonNotification;
 import org.eclipse.lsp4j.jsonrpc.services.JsonRequest;
 import org.eclipse.lsp4j.services.LanguageClient;
@@ -67,12 +73,24 @@ public class KbKotlinLanguageServer implements LanguageServer, LanguageClientAwa
         capabilities.setDocumentSymbolProvider(true);
         capabilities.setDocumentFormattingProvider(true);
         capabilities.setDocumentRangeFormattingProvider(true);
-        capabilities.setCompletionProvider(new CompletionOptions(false, List.of(".", "@", ":")));
+        capabilities.setCompletionProvider(new CompletionOptions(false, List.of(".", "@", ":", "(")));
         capabilities.setSignatureHelpProvider(new SignatureHelpOptions(List.of("(", ",")));
         capabilities.setCodeActionProvider(new CodeActionOptions(
                 List.of(CodeActionKind.QuickFix, CodeActionKind.SourceOrganizeImports)));
         capabilities.setSemanticTokensProvider(
                 new SemanticTokensWithRegistrationOptions(KotlinCompilerEngine.SEMANTIC_LEGEND, true));
+        FileOperationPattern ktFilePattern = new FileOperationPattern("**/*.kt");
+        ktFilePattern.setMatches(FileOperationPatternKind.File);
+        FileOperationPattern folderPattern = new FileOperationPattern("**");
+        folderPattern.setMatches(FileOperationPatternKind.Folder);
+        FileOperationsServerCapabilities fileOps = new FileOperationsServerCapabilities();
+        fileOps.setWillRename(new FileOperationOptions(List.of(
+                new FileOperationFilter(ktFilePattern, "file"),
+                new FileOperationFilter(folderPattern, "file")
+        )));
+        WorkspaceServerCapabilities wsCaps = new WorkspaceServerCapabilities();
+        wsCaps.setFileOperations(fileOps);
+        capabilities.setWorkspace(wsCaps);
         return CompletableFuture.completedFuture(new InitializeResult(capabilities));
     }
 
@@ -145,6 +163,12 @@ public class KbKotlinLanguageServer implements LanguageServer, LanguageClientAwa
             engine.removeWorkspace(params.getWorkspaceId());
             textDocumentService.recheckOpenDocuments();
         }
+    }
+
+    @JsonNotification("kb/recheckWorkspace")
+    public void recheckWorkspace() {
+        engine.trimMemory();
+        textDocumentService.recheckOpenDocuments();
     }
 
     @JsonRequest("kb/resolveJarEntry")

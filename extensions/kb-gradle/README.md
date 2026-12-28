@@ -15,8 +15,8 @@ IntelliJ IDEA–style **Gradle** project analyzer, Groovy DSL IntelliSense, and 
   - Managed execution streams live logs to the `KB Gradle` Output channel without cluttering your terminal
 - **Gradle Groovy DSL & Version Catalog Support**
   - Syntax highlighting and completions for `build.gradle`, `settings.gradle`, `init.gradle`, and `libs.versions.toml`
-- **Flexible Run/Debug Delegation**
-  - Choose between fast direct IDE launch (`ide`) or Gradle `JavaExec` delegation (`gradle`) via `kb.gradle.runUsing`
+- **Gradle Run/Debug Delegation**
+  - Java and Kotlin `main()` classes in Gradle projects always run and debug via Gradle `JavaExec` delegation
 
 ## Requirements
 
@@ -34,7 +34,6 @@ IntelliJ IDEA–style **Gradle** project analyzer, Groovy DSL IntelliSense, and 
 | `kb.gradle.vmOptions` | `""` | JVM options for Gradle Daemon and task execution (e.g. `-Xmx2g`) |
 | `kb.gradle.offline` | `false` | Run Gradle import and tasks in offline mode (`--offline`) |
 | `kb.gradle.syncOnBuildFileChange` | `"manual"` | When to sync after build file edits (`manual`, `all`, `prompt`, `never`) |
-| `kb.gradle.runUsing` | `"ide"` | Run/debug Java `main()` via direct IDE launch (`ide`) or Gradle (`gradle`) |
 
 ## License
 

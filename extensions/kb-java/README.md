@@ -45,7 +45,7 @@ For automatic build-system import and IDEA-style tool windows, install the compa
 | `kb.java.javaHome` | `""` | Project JDK home for compilation and Run/Debug (supports JDK 8+) |
 | `kb.java.format.style` | `"idea"` | Java formatter preset: `idea`, `palantir`, `aosp`, or `google` |
 | `kb.java.format.fixImports` | `true` | Organize and sort imports during full-document formatting |
-| `kb.java.inlayHints.parameterNames` | `"literals"` | Parameter name inlay hints (`literals` or `none`) |
+| `kb.java.inlayHints.parameterNames` | `"literals"` | Parameter name inlay hints for Java, Kotlin & Gradle KTS (`literals`, `all`, or `none`) |
 | `kb.java.run.buildBeforeLaunch` | `true` | Incrementally compile target module before launching/restarting |
 | `kb.java.run.console` | `"internalConsole"` | Console for Run/Debug output (`internalConsole`, `integratedTerminal`, `externalTerminal`) |
 

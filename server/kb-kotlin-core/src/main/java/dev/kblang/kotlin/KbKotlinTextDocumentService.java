@@ -521,6 +521,17 @@ public class KbKotlinTextDocumentService implements TextDocumentService {
         }
     }
 
+    public void refreshInlayHints() {
+        LanguageClient c = this.client;
+        if (c == null) {
+            return;
+        }
+        try {
+            c.refreshInlayHints().exceptionally(ex -> null);
+        } catch (Exception ignored) {
+        }
+    }
+
     public void clearOpenDiagnostics() {
         for (ScheduledFuture<?> future : pendingDiagnostics.values()) {
             future.cancel(false);

@@ -2,16 +2,23 @@ package dev.kblang.kotlin.k2
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.util.Disposer
+import com.intellij.psi.PsiArrayType
 import com.intellij.psi.PsiClass
+import com.intellij.psi.PsiClassType
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiNameIdentifierOwner
+import com.intellij.psi.PsiPrimitiveType
 import com.intellij.psi.PsiRecursiveElementWalkingVisitor
+import com.intellij.psi.PsiType
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.LightVirtualFile
+import dev.kblang.api.inlay.BytecodeParameterNameParser
+import dev.kblang.api.inlay.ParameterHintPolicy
+import dev.kblang.api.inlay.SourceParameterNameParser
 import org.jetbrains.kotlin.analysis.api.KaExperimentalApi
 import org.jetbrains.kotlin.analysis.api.KaPlatformInterface
 import org.jetbrains.kotlin.analysis.api.KaSession
@@ -21,6 +28,7 @@ import org.jetbrains.kotlin.analysis.api.projectStructure.KaLibraryModule
 import org.jetbrains.kotlin.analysis.api.projectStructure.KaSourceModule
 import org.jetbrains.kotlin.analysis.api.renderer.declarations.impl.KaDeclarationRendererForSource
 import org.jetbrains.kotlin.analysis.api.renderer.types.impl.KaTypeRendererForSource
+import org.jetbrains.kotlin.analysis.api.resolution.successfulFunctionCallOrNull
 import org.jetbrains.kotlin.analysis.api.standalone.StandaloneAnalysisAPISession
 import org.jetbrains.kotlin.analysis.api.standalone.buildStandaloneAnalysisAPISession
 import org.jetbrains.kotlin.analysis.api.symbols.KaCallableSymbol
@@ -62,7 +70,9 @@ import org.jetbrains.kotlin.platform.jvm.JvmPlatforms
 import org.jetbrains.kotlin.psi.KtAnnotationEntry
 import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtClass
+import org.jetbrains.kotlin.psi.KtClassLiteralExpression
 import org.jetbrains.kotlin.psi.KtClassOrObject
+import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtElement
@@ -74,11 +84,14 @@ import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtParameter
+import org.jetbrains.kotlin.psi.KtParenthesizedExpression
+import org.jetbrains.kotlin.psi.KtPrefixExpression
 import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtPsiFactory
 import org.jetbrains.kotlin.psi.KtQualifiedExpression
 import org.jetbrains.kotlin.psi.KtReferenceExpression
 import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression
+import org.jetbrains.kotlin.psi.KtStringTemplateExpression
 import org.jetbrains.kotlin.psi.KtTypeParameter
 import org.jetbrains.kotlin.types.Variance
 import org.jetbrains.kotlin.scripting.compiler.plugin.definitions.CliScriptDefinitionProvider
@@ -94,7 +107,9 @@ import java.util.Optional
 class K2AnalysisFacade private constructor(
     private val disposable: Disposable,
     private val session: StandaloneAnalysisAPISession,
-    private val filesByPath: Map<Path, KtFile>
+    private val filesByPath: Map<Path, KtFile>,
+    private val effectiveJdkHome: Path,
+    private val sourceJars: List<Path>
 ) : AutoCloseable {
 
     private val sessionLock = Any()
@@ -111,8 +126,10 @@ class K2AnalysisFacade private constructor(
         private val psiLock = Any()
         private var sharedPsiDisposable: Disposable? = null
         private var sharedPsiFactory: KtPsiFactory? = null
-        private val SYNTHETIC_PARAM_NAME = Regex("^p\\d+$")
         private val jrtPackageModuleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val bytecodeParamNamesCache = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, List<String>>>()
+        private val sourceLoadedParamClasses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        private const val MAX_BYTECODE_PARAM_CACHE = 2048
 
         private fun createPathBoundVirtualFile(path: Path, content: String): LightVirtualFile {
             val normalizedPath = path.toAbsolutePath().normalize().toString().replace('\\', '/')
@@ -156,6 +173,7 @@ class K2AnalysisFacade private constructor(
                     k.toAbsolutePath().normalize() to v
                 }
 
+                val effectiveJdkHome = spec.jdkHome ?: Path.of(System.getProperty("java.home"))
                 val session = buildStandaloneAnalysisAPISession(projectDisposable = disposable) {
                     if (spec.scripts.isNotEmpty()) {
                         val scriptProvider = CliScriptDefinitionProvider()
@@ -170,7 +188,7 @@ class K2AnalysisFacade private constructor(
                     buildKtModuleProvider {
                         platform = jvmPlatform
 
-                        val jdkHome = spec.jdkHome ?: Path.of(System.getProperty("java.home"))
+                        val jdkHome = effectiveJdkHome
                         val jdkModule = addModule(buildKtSdkModule {
                             platform = jvmPlatform
                             libraryName = "JDK"
@@ -315,7 +333,7 @@ class K2AnalysisFacade private constructor(
                 }
                 filesByPath.putAll(scriptKtFiles)
 
-                return K2AnalysisFacade(disposable, session, filesByPath)
+                return K2AnalysisFacade(disposable, session, filesByPath, effectiveJdkHome, spec.sourceJars)
             } catch (t: Throwable) {
                 Disposer.dispose(disposable)
                 throw t
@@ -1104,7 +1122,7 @@ class K2AnalysisFacade private constructor(
      */
     @OptIn(KaExperimentalApi::class)
     fun collectInlayHints(filePath: Path, unsavedContent: String?): List<K2InlayHint> {
-        return collectInlayHints(filePath, unsavedContent, 0, Int.MAX_VALUE)
+        return collectInlayHints(filePath, unsavedContent, 0, Int.MAX_VALUE, ParameterHintPolicy.MODE_LITERALS)
     }
 
     @OptIn(KaExperimentalApi::class)
@@ -1114,35 +1132,32 @@ class K2AnalysisFacade private constructor(
         startOffset: Int,
         endOffset: Int
     ): List<K2InlayHint> {
+        return collectInlayHints(filePath, unsavedContent, startOffset, endOffset, ParameterHintPolicy.MODE_LITERALS)
+    }
+
+    @OptIn(KaExperimentalApi::class)
+    fun collectInlayHints(
+        filePath: Path,
+        unsavedContent: String?,
+        startOffset: Int,
+        endOffset: Int,
+        parameterNamesMode: String?
+    ): List<K2InlayHint> {
+        val normalizedMode = ParameterHintPolicy.normalizeMode(parameterNamesMode)
+        val parameterHintsEnabled = normalizedMode != ParameterHintPolicy.MODE_NONE
+        val literalsOnly = normalizedMode == ParameterHintPolicy.MODE_LITERALS
         return withAnalyzedFile(filePath, unsavedContent, emptyList()) { ktFile ->
             val hints = mutableListOf<K2InlayHint>()
+            val emittedParamOffsets = HashSet<Int>()
             ktFile.accept(object : PsiRecursiveElementWalkingVisitor() {
                 override fun visitElement(element: PsiElement) {
                     val tr = element.textRange
                     if (tr != null && (tr.endOffset < startOffset || tr.startOffset > endOffset)) {
                         return
                     }
-                    if (element is KtCallExpression) {
-                        val callee = element.calleeExpression as? KtReferenceExpression
-                        val fn = callee?.references
-                            ?.filterIsInstance<KtReference>()
-                            ?.firstNotNullOfOrNull { it.resolveToSymbol() as? KaFunctionSymbol }
-                        val argList = element.valueArgumentList
-                        if (fn != null && argList != null) {
-                            val params = fn.valueParameters
-                            val args = argList.arguments
-                            val count = minOf(params.size, args.size)
-                            for (i in 0 until count) {
-                                val arg = args[i]
-                                if (arg.isNamed()) continue
-                                val pName = params[i].name.asString()
-                                if (pName.isEmpty() || SYNTHETIC_PARAM_NAME.matches(pName)) continue
-                                val argExpr = arg.getArgumentExpression()
-                                if (argExpr is KtNameReferenceExpression && argExpr.getReferencedName() == pName) {
-                                    continue
-                                }
-                                hints.add(K2InlayHint(arg.textRange.startOffset, "$pName =", "PARAMETER"))
-                            }
+                    if (element is KtCallExpression && parameterHintsEnabled) {
+                        if (PsiTreeUtil.getParentOfType(element, KtAnnotationEntry::class.java, false) == null) {
+                            collectCallParameterHints(element, normalizedMode, literalsOnly, emittedParamOffsets, hints)
                         }
                     } else if (element is KtProperty
                         && element.hasInitializer()
@@ -1168,6 +1183,341 @@ class K2AnalysisFacade private constructor(
             })
             hints
         }
+    }
+
+    private fun KaSession.collectCallParameterHints(
+        element: KtCallExpression,
+        normalizedMode: String,
+        literalsOnly: Boolean,
+        emittedParamOffsets: MutableSet<Int>,
+        hints: MutableList<K2InlayHint>
+    ) {
+        val argList = element.valueArgumentList ?: return
+        val args = argList.arguments
+        if (args.isEmpty()) return
+
+        val resolvedCall = runCatching { element.resolveToCall()?.successfulFunctionCallOrNull() }.getOrNull()
+        if (resolvedCall != null) {
+            val fn = resolvedCall.signature.symbol
+            val params = fn.valueParameters
+            if (params.isEmpty()) return
+            val isConstructor = fn is KaConstructorSymbol
+            val methodName = (fn as? KaNamedFunctionSymbol)?.name?.asString() ?: ""
+            val argMapping = resolvedCall.valueArgumentMapping
+            var fallbackNamesLoaded = false
+            var fallbackNames: List<String>? = null
+            val seenVarargParams = HashSet<KaValueParameterSymbol>()
+
+            for (arg in args) {
+                if (arg.isNamed()) continue
+                val argExpr = arg.getArgumentExpression() ?: continue
+                if (literalsOnly && !isKotlinLiteralArgument(argExpr)) continue
+                val paramSig = argMapping[argExpr] ?: continue
+                val paramSym = paramSig.symbol
+                if (paramSym.isVararg && !seenVarargParams.add(paramSym)) {
+                    continue
+                }
+                var pName = paramSym.name.asString()
+                if (ParameterHintPolicy.isSyntheticParameterName(pName)) {
+                    if (!fallbackNamesLoaded) {
+                        fallbackNames = resolveJavaParameterNames(fn, params.size)
+                        fallbackNamesLoaded = true
+                    }
+                    val paramIdx = params.indexOf(paramSym)
+                    if (paramIdx >= 0 && fallbackNames != null && paramIdx < fallbackNames.size) {
+                        val recovered = fallbackNames[paramIdx]
+                        if (!recovered.isNullOrBlank()) {
+                            pName = recovered
+                        }
+                    }
+                }
+                if (ParameterHintPolicy.shouldSuppressForCall(normalizedMode, methodName, params.size, pName, isConstructor)) {
+                    continue
+                }
+                if (ParameterHintPolicy.isSameNameArgument(extractKotlinArgumentIdentifier(argExpr), pName)) {
+                    continue
+                }
+                val hintOffset = arg.textRange.startOffset
+                if (emittedParamOffsets.add(hintOffset)) {
+                    val label = if (paramSym.isVararg) "...$pName =" else "$pName ="
+                    hints.add(K2InlayHint(hintOffset, label, "PARAMETER"))
+                }
+            }
+            return
+        }
+
+        // Fallback for partially incomplete calls: only when no named arguments are mixed in
+        if (args.any { it.isNamed() }) return
+        val callee = element.calleeExpression as? KtReferenceExpression ?: return
+        val fn = callee.references
+            .filterIsInstance<KtReference>()
+            .firstNotNullOfOrNull { it.resolveToSymbol() as? KaFunctionSymbol } ?: return
+        val params = fn.valueParameters
+        if (params.isEmpty()) return
+        val isConstructor = fn is KaConstructorSymbol
+        val methodName = (fn as? KaNamedFunctionSymbol)?.name?.asString() ?: ""
+        var fallbackNamesLoaded = false
+        var fallbackNames: List<String>? = null
+        val count = minOf(params.size, args.size)
+        for (i in 0 until count) {
+            val arg = args[i]
+            val argExpr = arg.getArgumentExpression() ?: continue
+            if (literalsOnly && !isKotlinLiteralArgument(argExpr)) continue
+            var pName = params[i].name.asString()
+            if (ParameterHintPolicy.isSyntheticParameterName(pName)) {
+                if (!fallbackNamesLoaded) {
+                    fallbackNames = resolveJavaParameterNames(fn, params.size)
+                    fallbackNamesLoaded = true
+                }
+                if (fallbackNames != null && i < fallbackNames.size) {
+                    val recovered = fallbackNames[i]
+                    if (!recovered.isNullOrBlank()) {
+                        pName = recovered
+                    }
+                }
+            }
+            if (ParameterHintPolicy.shouldSuppressForCall(normalizedMode, methodName, params.size, pName, isConstructor)) {
+                continue
+            }
+            if (ParameterHintPolicy.isSameNameArgument(extractKotlinArgumentIdentifier(argExpr), pName)) {
+                continue
+            }
+            val hintOffset = arg.textRange.startOffset
+            if (emittedParamOffsets.add(hintOffset)) {
+                val label = if (params[i].isVararg) "...$pName =" else "$pName ="
+                hints.add(K2InlayHint(hintOffset, label, "PARAMETER"))
+            }
+        }
+    }
+
+    private fun resolveJavaParameterNames(fn: KaFunctionSymbol, expectedCount: Int): List<String>? {
+        val psiMethod = runCatching { fn.psi as? PsiMethod }.getOrNull() ?: return null
+        val vFile = runCatching {
+            psiMethod.containingClass?.containingFile?.virtualFile ?: psiMethod.containingFile?.virtualFile
+        }.getOrNull()
+        // Only trust PSI parameter names directly for real .java source files; compiled .class ClsParameterImpl
+        // fabricates placeholder names (e.g. `p`, `var1`, `x0`) when bytecode has no debug info.
+        if (vFile == null || !vFile.name.endsWith(".class")) {
+            val psiParams = psiMethod.parameterList.parameters
+            if (psiParams.size == expectedCount) {
+                val direct = psiParams.map { it.name }
+                if (direct.none { ParameterHintPolicy.isSyntheticParameterName(it) }) {
+                    return direct
+                }
+            }
+            return null
+        }
+        val cacheKey = vFile.path
+        if (bytecodeParamNamesCache.size > MAX_BYTECODE_PARAM_CACHE) {
+            bytecodeParamNamesCache.clear()
+            sourceLoadedParamClasses.clear()
+        }
+        val parsed = bytecodeParamNamesCache.computeIfAbsent(cacheKey) {
+            val map = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+            runCatching { BytecodeParameterNameParser.parse(vFile.contentsToByteArray()) }
+                .onSuccess { map.putAll(it) }
+                .onFailure { System.err.println("[kb-kotlin-k2] Bytecode parameter parse failed for $cacheKey: ${it.message}") }
+            map
+        }
+        val methodName = if (psiMethod.isConstructor) "<init>" else psiMethod.name
+        val paramDescPrefix = buildPsiMethodParamDescriptorPrefix(psiMethod)
+        val fromBytecode = BytecodeParameterNameParser.lookup(parsed, methodName, paramDescPrefix, expectedCount)
+        if (fromBytecode != null) {
+            return fromBytecode
+        }
+
+        // Interface abstract methods have no LocalVariableTable even when default/static methods on the same
+        // interface do: lazily load real -sources.jar / JDK src.zip (never decompile).
+        val simpleName = if (psiMethod.isConstructor) {
+            psiMethod.containingClass?.name ?: methodName
+        } else {
+            methodName
+        }
+        val typedSourceKey = buildPsiTypedSourceKey(simpleName, psiMethod)
+        parsed[typedSourceKey]?.let { if (it.size == expectedCount) return it }
+        parsed["$simpleName#$expectedCount"]?.let { if (it.size == expectedCount) return it }
+
+        if (sourceLoadedParamClasses.add(cacheKey)) {
+            val realSrc = readRealJavaSourceForVirtualClass(vFile.path)
+            if (realSrc != null) {
+                parsed.putAll(SourceParameterNameParser.parse(realSrc))
+            }
+            parsed[typedSourceKey]?.let { if (it.size == expectedCount) return it }
+            parsed["$simpleName#$expectedCount"]?.let { if (it.size == expectedCount) return it }
+        }
+        return null
+    }
+
+    private fun buildPsiTypedSourceKey(simpleName: String, method: PsiMethod): String {
+        val sb = StringBuilder(simpleName).append('(')
+        val params = method.parameterList.parameters
+        for (i in params.indices) {
+            if (i > 0) sb.append(',')
+            sb.append(SourceParameterNameParser.normalizeTypeName(params[i].type.presentableText))
+        }
+        sb.append(')')
+        return sb.toString()
+    }
+
+    private fun readRealJavaSourceForVirtualClass(vPath: String): String? {
+        val norm = vPath.replace('\\', '/')
+        val bang = norm.indexOf("!/")
+        if (bang <= 0) return null
+        val entryPath = norm.substring(bang + 2)
+        if (!entryPath.endsWith(".class")) return null
+
+        // Case 1: JDK jrt image (e.g. `.../lib/modules!/modules/java.base/java/util/List.class`)
+        val modulesMarker = "modules/"
+        if (entryPath.startsWith(modulesMarker)) {
+            val rest = entryPath.substring(modulesMarker.length)
+            val slash = rest.indexOf('/')
+            if (slash > 0) {
+                val modName = rest.substring(0, slash)
+                val relClass = rest.substring(slash + 1)
+                val relJava = toOuterJavaEntryPath(relClass)
+                val srcZip = listOf(
+                    effectiveJdkHome.resolve("lib/src.zip"),
+                    effectiveJdkHome.resolve("src.zip")
+                ).firstOrNull { Files.isRegularFile(it) } ?: return null
+                return readTextFromZip(srcZip, "$modName/$relJava") ?: readTextFromZip(srcZip, relJava)
+            }
+            return null
+        }
+
+        // Case 2: External JAR (`.../foo-1.0.jar!/com/example/Box.class`)
+        val jarPathStr = norm.substring(0, bang).removePrefix("jar://").removePrefix("file://")
+        val jarPath = runCatching { Path.of(jarPathStr).toAbsolutePath().normalize() }.getOrNull() ?: return null
+        val relJava = toOuterJavaEntryPath(entryPath)
+
+        // 2a. Companion `<name>-sources.jar` next to binary JAR
+        val fileName = jarPath.fileName?.toString()
+        if (fileName != null && fileName.endsWith(".jar")) {
+            val companion = jarPath.resolveSibling(fileName.removeSuffix(".jar") + "-sources.jar")
+            if (Files.isRegularFile(companion)) {
+                readTextFromZip(companion, relJava)?.let { return it }
+            }
+        }
+        // 2b. Attached workspace source JARs (e.g. Gradle cache hash directories)
+        for (sj in sourceJars) {
+            readTextFromZip(sj, relJava)?.let { return it }
+        }
+        return null
+    }
+
+    private fun toOuterJavaEntryPath(classEntryPath: String): String {
+        val withoutExt = classEntryPath.removeSuffix(".class")
+        val slash = withoutExt.lastIndexOf('/')
+        val dollar = withoutExt.indexOf('$', startIndex = (slash + 1).coerceAtLeast(0))
+        val outer = if (dollar > 0) withoutExt.substring(0, dollar) else withoutExt
+        return "$outer.java"
+    }
+
+    private fun readTextFromZip(zipPath: Path, entryPath: String): String? {
+        if (!Files.isRegularFile(zipPath)) return null
+        return runCatching {
+            java.util.jar.JarFile(zipPath.toFile()).use { jar ->
+                val entry = jar.getJarEntry(entryPath) ?: return@use null
+                jar.getInputStream(entry).use { it.readAllBytes().toString(java.nio.charset.StandardCharsets.UTF_8) }
+            }
+        }.onFailure {
+            System.err.println("[kb-kotlin-k2] Failed to read $entryPath from $zipPath: ${it.message}")
+        }.getOrNull()
+    }
+
+    private fun buildPsiMethodParamDescriptorPrefix(method: PsiMethod): String? {
+        val sb = StringBuilder("(")
+        for (p in method.parameterList.parameters) {
+            val desc = psiTypeToJvmDescriptor(p.type) ?: return null
+            sb.append(desc)
+        }
+        sb.append(')')
+        return sb.toString()
+    }
+
+    private fun psiTypeToJvmDescriptor(type: PsiType): String? {
+        return when (type) {
+            is PsiPrimitiveType -> when (type.canonicalText) {
+                "boolean" -> "Z"
+                "byte" -> "B"
+                "char" -> "C"
+                "short" -> "S"
+                "int" -> "I"
+                "long" -> "J"
+                "float" -> "F"
+                "double" -> "D"
+                "void" -> "V"
+                else -> null
+            }
+            is PsiArrayType -> {
+                val comp = psiTypeToJvmDescriptor(type.componentType) ?: return null
+                "[$comp"
+            }
+            is PsiClassType -> {
+                val resolved = runCatching { type.resolve() }.getOrNull()
+                if (resolved != null) {
+                    val binary = buildBinaryClassName(resolved) ?: return null
+                    "L${binary.replace('.', '/')};"
+                } else {
+                    val raw = type.rawType().canonicalText
+                    if (raw.isBlank() || raw.contains('<') || !raw.contains('.')) return null
+                    "L${raw.replace('.', '/')};"
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun buildBinaryClassName(cls: PsiClass): String? {
+        val containing = cls.containingClass
+        if (containing != null) {
+            val parent = buildBinaryClassName(containing) ?: return null
+            val name = cls.name ?: return null
+            return "$parent$$name"
+        }
+        return cls.qualifiedName
+    }
+
+    private fun isKotlinLiteralArgument(expr: KtExpression): Boolean {
+        val unwrapped = unwrapKotlinParens(expr)
+        if (unwrapped is KtConstantExpression) {
+            return true
+        }
+        if (unwrapped is KtStringTemplateExpression) {
+            return !unwrapped.hasInterpolation()
+        }
+        if (unwrapped is KtPrefixExpression) {
+            val base = unwrapped.baseExpression ?: return false
+            return isKotlinLiteralArgument(base)
+        }
+        if (unwrapped is KtClassLiteralExpression) {
+            return true
+        }
+        if (unwrapped is KtDotQualifiedExpression
+            && unwrapped.receiverExpression is KtClassLiteralExpression
+            && (unwrapped.selectorExpression as? KtNameReferenceExpression)?.getReferencedName() == "java"
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun extractKotlinArgumentIdentifier(expr: KtExpression): String? {
+        val unwrapped = unwrapKotlinParens(expr)
+        if (unwrapped is KtNameReferenceExpression) {
+            return unwrapped.getReferencedName()
+        }
+        if (unwrapped is KtQualifiedExpression && unwrapped.receiverExpression !is KtClassLiteralExpression) {
+            return (unwrapped.selectorExpression as? KtNameReferenceExpression)?.getReferencedName()
+        }
+        return null
+    }
+
+    private fun unwrapKotlinParens(expr: KtExpression): KtExpression {
+        var cur = expr
+        while (cur is KtParenthesizedExpression) {
+            cur = cur.expression ?: break
+        }
+        return cur
     }
 
     private fun classifyReferenceToken(sym: KaSymbol): Pair<Int, Int>? = when (sym) {

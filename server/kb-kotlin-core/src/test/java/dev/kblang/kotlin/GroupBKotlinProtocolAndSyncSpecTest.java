@@ -147,6 +147,66 @@ class GroupBKotlinProtocolAndSyncSpecTest {
         server.getTextDocumentService().didClose(new DidCloseTextDocumentParams(new TextDocumentIdentifier(uri)));
     }
 
+    @Test
+    @DisplayName("B6: KotlinLanguagePlugin.onRecheckWorkspace clears caches and republishes diagnostics for open Kotlin files")
+    void b6_recheckWorkspaceRepublishesOpenKotlinDiagnostics(@TempDir Path tempDir) throws Exception {
+        Path ktDir = Files.createDirectories(tempDir.resolve("src/main/kotlin/demo"));
+        Path ktFile = ktDir.resolve("BrokenRecheck.kt");
+        String src = "package demo\nfun broken(): Int = \"not-an-int\"\n";
+        Files.writeString(ktFile, src);
+        String uri = ktFile.toUri().toString();
+
+        KotlinLanguagePlugin plugin = new KotlinLanguagePlugin();
+        var recheckLatch = new java.util.concurrent.CountDownLatch(1);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var receivedAfterRecheck = new java.util.concurrent.atomic.AtomicReference<java.util.List<org.eclipse.lsp4j.Diagnostic>>();
+        var initialLatch = new java.util.concurrent.CountDownLatch(1);
+
+        ((org.eclipse.lsp4j.services.LanguageClientAware) plugin.languageServer()).connect(new LanguageClient() {
+            @Override public void telemetryEvent(Object object) {}
+            @Override public void showMessage(MessageParams messageParams) {}
+            @Override public CompletableFuture<MessageActionItem> showMessageRequest(ShowMessageRequestParams requestParams) {
+                return CompletableFuture.completedFuture(null);
+            }
+            @Override public void logMessage(MessageParams message) {}
+            @Override
+            public void publishDiagnostics(PublishDiagnosticsParams diagnostics) {
+                if (diagnostics != null && uri.equals(diagnostics.getUri())) {
+                    if (armed.get()) {
+                        receivedAfterRecheck.set(diagnostics.getDiagnostics());
+                        recheckLatch.countDown();
+                    } else {
+                        initialLatch.countDown();
+                    }
+                }
+            }
+        });
+
+        try {
+            WorkspaceContext ctx = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+            ModuleInfo mod = new ModuleInfo("app", tempDir.toString());
+            mod.setSourceRoots(java.util.List.of(tempDir.resolve("src/main/kotlin").toString()));
+            ctx.setModules(java.util.List.of(mod));
+            plugin.onWorkspaceUpdated(ctx);
+
+            plugin.languageServer().getTextDocumentService().didOpen(
+                    new DidOpenTextDocumentParams(new TextDocumentItem(uri, "kotlin", 1, src))
+            );
+            assertTrue(initialLatch.await(TIMEOUT_SEC, TimeUnit.SECONDS),
+                    "Expected initial diagnostics after didOpen");
+
+            armed.set(true);
+            plugin.onRecheckWorkspace();
+            assertTrue(recheckLatch.await(TIMEOUT_SEC, TimeUnit.SECONDS),
+                    "Expected onRecheckWorkspace() to republish diagnostics for open Kotlin file");
+            assertNotNull(receivedAfterRecheck.get());
+            assertFalse(receivedAfterRecheck.get().isEmpty(),
+                    "Expected non-empty diagnostics for broken Kotlin file after recheckWorkspace");
+        } finally {
+            plugin.close();
+        }
+    }
+
     private static final class NoopClient implements LanguageClient {
         @Override
         public void telemetryEvent(Object object) {

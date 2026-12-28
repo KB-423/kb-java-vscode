@@ -37,7 +37,7 @@ VS Code Extension Host（共 3 个扩展）
 
 | 维度 | 选型 | 说明 |
 | :--- | :--- | :--- |
-| **后端语言与编译目标** | **纯 Java（Java 21 LTS 字节码）** | 可运行于 JDK 21+（含 JDK 25），通过 `--release` / `classpath` 支持解析用户 Java 8 ~ 25 项目 |
+| **后端语言与编译目标** | **Java（`--release 17` 字节码）+ Kotlin（`kb-kotlin-k2`）** | 可运行于 JDK 17+（编辑 Java 21+ 项目建议使用 JDK 21+），通过 `--release` / `classpath` 支持解析用户 Java 8 ~ 25 项目 |
 | **Java 语义引擎** | **JDK Compiler Tree API / `nb-javac` 兼容接口** | 真实编译器级类型推导、注解与泛型解析；接口与 `nb-javac` 兼容 |
 | **LSP / RPC 框架** | **`org.eclipse.lsp4j` + `org.eclipse.lsp4j.jsonrpc`** | 三端统一 JSON-RPC 2.0，共用 `--stdio` / `--socket` 传输层 |
 | **反编译与源码解析** | **`sources.jar` / `src.zip` 优先 + `Vineflower`** | 第三方 JAR 缺失源码时由 Vineflower 实时反编译，通过 `kb-jar://` 展示 |
@@ -208,7 +208,7 @@ export interface KbWorkspaceBusApi {
   - 返回：`WorkspaceContext`
 - **Request `kb/health`**
   - 参数：`{}`
-  - 返回：`{ "status": "ok", "server": "kb-gradle-server | kb-maven-server", "version": "0.1.0" }`
+  - 返回：`{ "status": "ok", "server": "kb-gradle-server | kb-maven-server", "version": "0.2.0" }`
 
 ### 5.3 统一 Java/Kotlin 语言服务器协议（`kb-jvm-server`）
 在标准 LSP 3.17（`initialize`、`textDocument/didOpen`、`didChange`、`didSave`、`didClose`、`textDocument/definition`、`textDocument/publishDiagnostics` 等）基础上，扩展以下自定义消息：

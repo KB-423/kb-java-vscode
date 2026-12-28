@@ -7,14 +7,17 @@ import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.LineMap;
 import com.sun.source.tree.LiteralTree;
+import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.NewClassTree;
+import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.UnaryTree;
 import com.sun.source.util.SourcePositions;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import dev.kblang.api.cron.CronExpressionAnalyzer;
+import dev.kblang.api.inlay.ParameterHintPolicy;
 import org.eclipse.lsp4j.InlayHint;
 import org.eclipse.lsp4j.InlayHintKind;
 import org.eclipse.lsp4j.MarkupContent;
@@ -24,8 +27,8 @@ import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 
 import javax.lang.model.element.Element;
+import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
-import javax.lang.model.element.VariableElement;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.ZoneId;
@@ -44,9 +47,8 @@ public final class InlayHintProvider {
     }
 
     public static List<InlayHint> provide(JavaCompilerEngine engine, URI fileUri, Range requestedRange) {
-        if ("none".equalsIgnoreCase(engine.getInlayHintsParameterNames())) {
-            return List.of();
-        }
+        String paramMode = ParameterHintPolicy.normalizeMode(engine.getInlayHintsParameterNames());
+        boolean parameterHintsEnabled = !ParameterHintPolicy.MODE_NONE.equals(paramMode);
         URI normalized = Path.of(fileUri).toAbsolutePath().normalize().toUri();
         try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
             if (session == null) {
@@ -78,11 +80,11 @@ public final class InlayHintProvider {
             new TreePathScanner<Void, Void>() {
                 @Override
                 public Void visitMethodInvocation(MethodInvocationTree node, Void unused) {
-                    if (!isInsideAnnotation(getCurrentPath())) {
+                    if (parameterHintsEnabled && !isInsideAnnotation(getCurrentPath())) {
                         Element el = session.trees().getElement(getCurrentPath());
                         if (el instanceof ExecutableElement exec) {
                             addHintsForCall(engine, session, unit, sourceText, lm, positions, node, exec,
-                                    node.getArguments(), requestedRange, emittedPositions, hints);
+                                    node.getArguments(), paramMode, requestedRange, emittedPositions, hints);
                         }
                     }
                     return super.visitMethodInvocation(node, unused);
@@ -90,11 +92,11 @@ public final class InlayHintProvider {
 
                 @Override
                 public Void visitNewClass(NewClassTree node, Void unused) {
-                    if (!isInsideAnnotation(getCurrentPath())) {
+                    if (parameterHintsEnabled && !isInsideAnnotation(getCurrentPath())) {
                         Element el = session.trees().getElement(getCurrentPath());
                         if (el instanceof ExecutableElement exec) {
                             addHintsForCall(engine, session, unit, sourceText, lm, positions, node, exec,
-                                    node.getArguments(), requestedRange, emittedPositions, hints);
+                                    node.getArguments(), paramMode, requestedRange, emittedPositions, hints);
                         }
                     }
                     return super.visitNewClass(node, unused);
@@ -127,6 +129,7 @@ public final class InlayHintProvider {
             Tree callNode,
             ExecutableElement exec,
             List<? extends ExpressionTree> args,
+            String paramMode,
             Range requestedRange,
             Set<String> emittedPositions,
             List<InlayHint> out
@@ -136,17 +139,20 @@ public final class InlayHintProvider {
             return;
         }
         List<String> paramNames = engine.resolveParameterNames(session, exec);
+        boolean isConstructor = exec.getKind() == ElementKind.CONSTRUCTOR;
+        String methodName = isConstructor ? "" : exec.getSimpleName().toString();
+        boolean literalsOnly = ParameterHintPolicy.MODE_LITERALS.equals(paramMode);
         int count = Math.min(paramNames.size(), args.size());
         for (int i = 0; i < count; i++) {
             ExpressionTree arg = args.get(i);
-            if (!isLiteralArgument(arg)) {
+            if (literalsOnly && !isLiteralArgument(arg)) {
                 continue;
             }
             String paramName = paramNames.get(i);
-            if (paramName.isEmpty() || ClassParameterNameReader.isSyntheticArgName(paramName)) {
+            if (ParameterHintPolicy.shouldSuppressForCall(paramMode, methodName, paramNames.size(), paramName, isConstructor)) {
                 continue;
             }
-            if (arg instanceof IdentifierTree id && id.getName().toString().equals(paramName)) {
+            if (ParameterHintPolicy.isSameNameArgument(extractArgumentIdentifier(arg), paramName)) {
                 continue;
             }
             long start = positions.getStartPosition(unit, arg);
@@ -177,13 +183,37 @@ public final class InlayHintProvider {
     }
 
     private static boolean isLiteralArgument(ExpressionTree arg) {
-        if (arg instanceof LiteralTree) {
+        ExpressionTree unwrapped = unwrapParens(arg);
+        if (unwrapped instanceof LiteralTree) {
             return true;
         }
-        if (arg instanceof UnaryTree unary && unary.getExpression() instanceof LiteralTree) {
+        if (unwrapped instanceof UnaryTree unary && unwrapParens(unary.getExpression()) instanceof LiteralTree) {
+            return true;
+        }
+        // Class literal (e.g., SgitConsoleApplication.class)
+        if (unwrapped instanceof MemberSelectTree ms && ms.getIdentifier().contentEquals("class")) {
             return true;
         }
         return false;
+    }
+
+    private static String extractArgumentIdentifier(ExpressionTree arg) {
+        ExpressionTree unwrapped = unwrapParens(arg);
+        if (unwrapped instanceof IdentifierTree id) {
+            return id.getName().toString();
+        }
+        if (unwrapped instanceof MemberSelectTree ms && !ms.getIdentifier().contentEquals("class")) {
+            return ms.getIdentifier().toString();
+        }
+        return null;
+    }
+
+    private static ExpressionTree unwrapParens(ExpressionTree expr) {
+        ExpressionTree cur = expr;
+        while (cur instanceof ParenthesizedTree paren) {
+            cur = paren.getExpression();
+        }
+        return cur;
     }
 
     private static void addCronHintIfApplicable(

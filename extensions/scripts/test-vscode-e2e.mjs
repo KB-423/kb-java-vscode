@@ -404,6 +404,7 @@ async function verifyExtensionHostWiring() {
     javaApiRef = wsApi;
 
     assert(registeredCommands.has('kb.kotlin.runMain'), 'kb-java must register kb.kotlin.runMain command');
+    assert(registeredCommands.has('kb.kotlin.debugMain'), 'kb-java must register kb.kotlin.debugMain command');
     assert(registeredCommands.has('kb.java.runMain'), 'kb-java must register kb.java.runMain command');
     assert(registeredCommands.has('kb.java.debugMain'), 'kb-java must register kb.java.debugMain command');
 

@@ -17,6 +17,37 @@ import {
   resolveBackendLaunch,
 } from './backendRuntime';
 
+export interface MavenTestLaunchRequest {
+  projectRoot: string;
+  moduleRootDir?: string;
+  projectName?: string;
+  testClass: string;
+  testMethod?: string;
+  cwd?: string;
+  console?: string;
+  noDebug?: boolean;
+  name?: string;
+}
+
+export interface MavenTestLaunchPlan {
+  title: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  debugPort?: number;
+  initScriptPath?: string;
+  mainClass: string;
+  projectName?: string;
+  consoleMode: string;
+  noDebug: boolean;
+}
+
+export interface KbMavenExtensionApi {
+  readonly apiVersion: number;
+  prepareTestLaunch(request: MavenTestLaunchRequest): Promise<MavenTestLaunchPlan>;
+}
+
 interface MavenImportParams {
   rootDir: string;
   forceRefresh?: boolean;
@@ -649,7 +680,12 @@ async function executeCustomGoal(
   let targetRoot = workspaces[0].projectRoot;
   if (workspaces.length > 1) {
     const picked = await vscode.window.showQuickPick(
-      workspaces.map((w) => ({ label: path.basename(w.projectRoot), description: w.projectRoot, root: w.projectRoot })),
+      workspaces.map((w) => {
+        const rootKey = path.resolve(w.projectRoot);
+        const rootModule = w.modules.find((m) => m.rootDir && path.resolve(m.rootDir) === rootKey);
+        const label = rootModule?.name?.trim() || path.basename(w.projectRoot);
+        return { label, description: w.projectRoot, root: w.projectRoot };
+      }),
       { placeHolder: 'Select Maven project' }
     );
     if (!picked) {
@@ -1874,7 +1910,93 @@ function scheduleMavenSyncOrPrompt(
   }, debounceMs);
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
+function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        server.close(() => reject(new Error('Failed to allocate free debug port')));
+        return;
+      }
+      const port = addr.port;
+      server.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function prepareMavenTestLaunch(
+  req: MavenTestLaunchRequest,
+  treeProvider: MavenTreeProvider
+): Promise<MavenTestLaunchPlan> {
+  const cfg = getMavenConfig(vscode.Uri.file(req.projectRoot));
+  const exe = resolveMavenExecutable(req.projectRoot);
+  const simpleName = req.testClass.split('.').pop() ?? req.testClass;
+  const targetLabel = req.testMethod ? `${simpleName}#${req.testMethod}` : simpleName;
+  const noDebug = Boolean(req.noDebug);
+  const title = req.name || `${noDebug ? 'Run' : 'Debug'} ${targetLabel} (Maven Test)`;
+  const consoleMode =
+    req.console || vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
+
+  let debugPort: number | undefined;
+  if (!noDebug) {
+    debugPort = await allocateFreePort();
+  }
+
+  const testFilter = req.testMethod ? `${req.testClass}#${req.testMethod}` : req.testClass;
+  const args: string[] = ['test-compile', 'surefire:test', `-Dtest=${testFilter}`, '-DfailIfNoTests=false'];
+
+  const normRoot = path.resolve(req.projectRoot);
+  const normMod = req.moduleRootDir ? path.resolve(req.moduleRootDir) : normRoot;
+  if (normMod !== normRoot && normMod.startsWith(normRoot + path.sep)) {
+    const relModule = path.relative(normRoot, normMod).replace(/\\/g, '/');
+    if (relModule) {
+      args.push('-pl', relModule, '-am');
+    }
+  }
+
+  if (debugPort) {
+    args.push(
+      `-Dmaven.surefire.debug=-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:${debugPort}`
+    );
+  }
+
+  const settingsFile = cfg.get<string>('userSettingsFile', '').trim();
+  if (settingsFile) {
+    args.push('-s', settingsFile);
+  }
+  const localRepo = cfg.get<string>('localRepository', '').trim();
+  if (localRepo) {
+    args.push(`-Dmaven.repo.local=${localRepo}`);
+  }
+  if (treeProvider.isOfflineMode() || cfg.get<boolean>('offline', false)) {
+    args.push('-o');
+  }
+  const activeProfiles = cfg.get<string[]>('activeProfiles', []);
+  if (activeProfiles.length > 0) {
+    args.push('-P', activeProfiles.join(','));
+  }
+
+  const env = buildMavenEnv(req.projectRoot);
+  return {
+    title,
+    command: exe,
+    args,
+    cwd: req.projectRoot,
+    env: Object.fromEntries(
+      Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    ),
+    debugPort,
+    mainClass: req.testClass,
+    projectName: req.projectName,
+    consoleMode,
+    noDebug,
+  };
+}
+
+export async function activate(context: vscode.ExtensionContext): Promise<KbMavenExtensionApi> {
   const output = vscode.window.createOutputChannel('KB Maven');
   const treeProvider = new MavenTreeProvider(context.extensionPath);
   const treeView = vscode.window.createTreeView('kbMavenProjects', {
@@ -2209,6 +2331,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   } else {
     treeProvider.setWorkspaces([]);
   }
+  return {
+    apiVersion: 1,
+    prepareTestLaunch: (request) => prepareMavenTestLaunch(request, treeProvider),
+  };
 }
 
 export function deactivate(): void {

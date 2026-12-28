@@ -8,7 +8,7 @@
 
 ## 目录结构
 
-- `server/`：Gradle 多模块后端（JDK 8+ 目标项目支持，后端本身基于 Java 21 LTS）
+- `server/`：Gradle 多模块后端（支持 JDK 8+ 目标项目；后端以 `--release 17` 编译，可运行于 JDK 17+，编辑 Java 21+ 项目建议使用 JDK 21+ 运行时）
   - `kb-workspace-api`：共享契约（`WorkspaceContext`、`ModuleInfo`、`DependencyInfo`、`BuildAnalyzerRpc`、`WorkspaceSnapshotCache`）
   - `kb-jvm-server`：单 JVM 统一语言后端（静态集成 `kb-semantic-core` 与 `kb-kotlin-core`，Kotlin 引擎按需惰性初始化）
   - `kb-semantic-core`：Java 语义引擎（LSP4J + `javac` Compiler Tree API + Vineflower JAR 反编译 + DAP 调试）
@@ -100,11 +100,11 @@ code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `kb.backend.javaHome` | `string` | `""` | 仅用于启动 KB 后端的 JDK 21+ 目录，不影响项目编译/运行 JDK |
-| `kb.java.serverPath` | `string` | `"kb-java-server"` | 可选的外部 `kb-java-server` 覆盖路径；默认使用内置后端 |
+| `kb.backend.javaHome` | `string` | `""` | 仅用于启动 KB 后端的 JDK 17+ 目录（编辑 Java 21+ 项目建议使用 JDK 21+），不影响项目编译/运行 JDK |
+| `kb.java.serverPath` | `string` | `"kb-jvm-server"` | 可选的外部 `kb-jvm-server` 覆盖路径；默认使用内置统一后端 |
 | `kb.java.javaHome` | `string` | `""` | 项目 JDK 目录，用于增量编译、Run/Debug 和项目级兼容性；为空时使用 VS Code 进程的 JDK |
-| `kb.java.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-java-server --socket` 实例（`0` 表示使用 stdio） |
-| `kb.java.inlayHints.parameterNames` | `"literals" \| "none"` | `"literals"` | 方法与构造器调用的参数名 Inlay Hints 开关 |
+| `kb.java.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-jvm-server --socket` 实例（`0` 表示使用 stdio） |
+| `kb.java.inlayHints.parameterNames` | `"literals" \| "all" \| "none"` | `"literals"` | Java / Kotlin / Gradle KTS 方法与构造器调用的参数名 Inlay Hints 模式 |
 | `kb.java.run.buildBeforeLaunch` | `boolean` | `true` | 启动或重启前增量编译目标模块，确保断点与最新源码一致 |
 | `kb.java.run.console` | `"internalConsole" \| "integratedTerminal" \| "externalTerminal"` | `"internalConsole"` | Run/Debug 控制台位置 |
 
@@ -141,7 +141,6 @@ code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 | `kb.gradle.vmOptions` | `string` | `""` | Gradle Daemon 与任务执行的 JVM 参数（例如 `"-Xmx2g -Dfile.encoding=UTF-8"`） |
 | `kb.gradle.offline` | `boolean` | `false` | 离线模式（`--offline`），同时作用于导入与 Task 执行 |
 | `kb.gradle.serverPath` | `string` | `"kb-gradle-server"` | 可选的外部 `kb-gradle-server` 覆盖路径；默认使用内置后端 |
-| `kb.gradle.kotlinServerPath` | `string` | `"kb-kotlin-server"` | 可选的外部 `kb-kotlin-server` 覆盖路径；默认使用内置后端（用于 `.kt` 与 `.gradle.kts` LSP） |
 | `kb.gradle.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-gradle-server --socket` 实例（`0` 表示使用 stdio） |
 
 ### `.vscode/settings.json` 配置示例

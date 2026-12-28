@@ -567,7 +567,8 @@ public final class KbImportBuildAction implements BuildAction<KbImportBuildActio
         IdeaProject ideaProject;
         try {
             ideaProject = controller.findModel(IdeaProject.class);
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            System.err.println("[kb-gradle-server] IdeaProject model unavailable: " + e.getMessage());
             return null;
         }
         if (ideaProject == null) {

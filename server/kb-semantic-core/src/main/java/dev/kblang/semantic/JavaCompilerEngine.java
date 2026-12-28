@@ -170,7 +170,7 @@ public class JavaCompilerEngine {
     }
 
     public boolean setInlayHintsParameterNames(String mode) {
-        String normalized = (mode != null && "none".equalsIgnoreCase(mode.trim())) ? "none" : "literals";
+        String normalized = dev.kblang.api.inlay.ParameterHintPolicy.normalizeMode(mode);
         if (normalized.equals(this.inlayHintsParameterNames)) {
             return false;
         }
@@ -195,6 +195,7 @@ public class JavaCompilerEngine {
             return false;
         }
         this.configuredJavaHome = next;
+        jarSourceResolver.setConfiguredJavaHome(next);
         invalidateWorkspaceCache();
         return true;
     }

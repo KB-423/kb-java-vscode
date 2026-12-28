@@ -80,7 +80,7 @@
     "viewsWelcome": [
       {
         "view": "kbGradleProjects",
-        "contents": "No Gradle projects loaded.\n[Link Gradle Project](command:kb.gradle.linkProject)"
+        "contents": "No Gradle projects loaded.\n[Link Gradle Project](command:kb.gradle.linkProject)\n[Unignore Gradle Project](command:kb.gradle.unignoreProject)"
       }
     ],
     "commands": [
@@ -141,6 +141,46 @@
         }
       },
       {
+        "command": "kb.gradle.toggleSkipTests",
+        "title": "Toggle Skip Tests Mode (-x test)",
+        "icon": {
+          "light": "resources/icons/actions/light/hide.svg",
+          "dark": "resources/icons/actions/dark/hide.svg"
+        }
+      },
+      {
+        "command": "kb.gradle.downloadSources",
+        "title": "Download Sources",
+        "icon": {
+          "light": "resources/icons/actions/light/download.svg",
+          "dark": "resources/icons/actions/dark/download.svg"
+        }
+      },
+      {
+        "command": "kb.gradle.ignoreProject",
+        "title": "Ignore Gradle Project",
+        "icon": {
+          "light": "resources/icons/actions/light/hide.svg",
+          "dark": "resources/icons/actions/dark/hide.svg"
+        }
+      },
+      {
+        "command": "kb.gradle.unignoreProject",
+        "title": "Unignore Gradle Project...",
+        "icon": {
+          "light": "resources/icons/actions/light/showIgnored.svg",
+          "dark": "resources/icons/actions/dark/showIgnored.svg"
+        }
+      },
+      {
+        "command": "kb.gradle.collapseAll",
+        "title": "Collapse All",
+        "icon": {
+          "light": "resources/icons/actions/light/collapseAll.svg",
+          "dark": "resources/icons/actions/dark/collapseAll.svg"
+        }
+      },
+      {
         "command": "kb.gradle.openBuildFile",
         "title": "Open Build Script",
         "icon": {
@@ -183,6 +223,26 @@
           "command": "kb.gradle.linkProject",
           "when": "view == kbGradleProjects",
           "group": "navigation@5"
+        },
+        {
+          "command": "kb.gradle.downloadSources",
+          "when": "view == kbGradleProjects",
+          "group": "navigation@6"
+        },
+        {
+          "command": "kb.gradle.collapseAll",
+          "when": "view == kbGradleProjects",
+          "group": "navigation@7"
+        },
+        {
+          "command": "kb.gradle.toggleSkipTests",
+          "when": "view == kbGradleProjects",
+          "group": "1_options@1"
+        },
+        {
+          "command": "kb.gradle.unignoreProject",
+          "when": "view == kbGradleProjects",
+          "group": "1_options@2"
         }
       ],
       "view/item/context": [
@@ -200,6 +260,11 @@
           "command": "kb.gradle.openBuildFile",
           "when": "view == kbGradleProjects && (viewItem == gradleModule || viewItem == gradleWorkspace)",
           "group": "inline"
+        },
+        {
+          "command": "kb.gradle.ignoreProject",
+          "when": "view == kbGradleProjects && viewItem == gradleWorkspace",
+          "group": "2_project@1"
         }
       ]
     },
@@ -213,6 +278,14 @@
           },
           "default": [],
           "description": "List of Gradle project directories (relative to workspace root or absolute). When empty, only workspace roots are checked."
+        },
+        "kb.gradle.ignoredProjects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Gradle project directories ignored during import. Use the Unignore Gradle Project command to restore them."
         },
         "kb.gradle.javaHome": {
           "type": "string",
@@ -247,6 +320,11 @@
           "default": false,
           "description": "Run Gradle import and tasks in offline mode (--offline)."
         },
+        "kb.gradle.skipTests": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass -x test when running Gradle tasks from the tool window."
+        },
         "kb.gradle.syncOnBuildFileChange": {
           "type": "string",
           "enum": ["manual", "all", "prompt", "never"],
@@ -270,12 +348,6 @@
           "type": "boolean",
           "default": true,
           "description": "Clear the KB Gradle output channel before starting a project sync or task execution."
-        },
-        "kb.gradle.runUsing": {
-          "type": "string",
-          "enum": ["ide", "gradle"],
-          "default": "ide",
-          "description": "How to run and debug Java main() classes in Gradle projects: 'ide' launches directly with fast incremental javac (default), 'gradle' delegates to Gradle via a generated init-script JavaExec task."
         },
         "kb.gradle.serverPath": {
           "type": "string",

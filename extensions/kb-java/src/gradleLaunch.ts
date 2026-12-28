@@ -25,16 +25,47 @@ export interface GradleMainLaunchPlan {
   cwd: string;
   env: Record<string, string>;
   debugPort?: number;
-  initScriptPath: string;
+  initScriptPath?: string;
   mainClass: string;
   projectName?: string;
   consoleMode: string;
   noDebug: boolean;
 }
 
+export interface GradleTestLaunchRequest {
+  projectRoot: string;
+  moduleRootDir?: string;
+  projectName?: string;
+  testClass: string;
+  testMethod?: string;
+  testTaskPath?: string;
+  cwd?: string;
+  console?: string;
+  noDebug?: boolean;
+  name?: string;
+}
+
+export interface MavenTestLaunchRequest {
+  projectRoot: string;
+  moduleRootDir?: string;
+  projectName?: string;
+  testClass: string;
+  testMethod?: string;
+  cwd?: string;
+  console?: string;
+  noDebug?: boolean;
+  name?: string;
+}
+
 export interface KbGradleExtensionApi {
   readonly apiVersion: number;
   prepareMainLaunch(request: GradleMainLaunchRequest): Promise<GradleMainLaunchPlan>;
+  prepareTestLaunch?(request: GradleTestLaunchRequest): Promise<GradleMainLaunchPlan>;
+}
+
+export interface KbMavenExtensionApi {
+  readonly apiVersion: number;
+  prepareTestLaunch(request: MavenTestLaunchRequest): Promise<GradleMainLaunchPlan>;
 }
 
 function safeUnlink(filePath: string | undefined): void {

@@ -120,7 +120,7 @@
 ## 2. Kotlin LSP（后端 `kb-kotlin-core`，前端由统一 `kb-java` 插件承载）
 
 ### 2.1 运行时、惰性初始化与工作区模型
-* **进程内惰性初始化**：由 `kb.kotlin.lazyLoad`（默认 `true`）控制；纯 Java 工程下 Kotlin 分析引擎保持未初始化（零开销），打开 `.kt`/`.kts` 或混合模块请求 Kotlin Stub 时再在 `kb-jvm-server` 内部按需激活。
+* **进程内惰性初始化**：由 `kb-jvm-server` 内置默认启用（Kotlin 模块注册时固定 `lazy = true`，无需额外用户配置）；纯 Java 工程下 Kotlin 分析引擎保持未初始化（零开销），打开 `.kt`/`.kts` 或混合模块请求 Kotlin Stub 时再在 `kb-jvm-server` 内部按需激活。
 * **多模块与 Scope 隔离**：支持纯 Kotlin 多模块与 Java/Kotlin 混合多模块；严格隔离 `main`/`test` Scope 与无关兄弟模块。
 * **KSP 生成源码根**：自动将 `build/generated/ksp/...` 等生成源码目录纳入分析会话与符号索引。
 * **裸单文件降级**：无构建文件时打开独立 `.kt` 文件仍可提供基础语法诊断、大纲与标准库基础解析。
@@ -237,8 +237,6 @@
   * `gradleScriptIntellisense.ts` 提供块上下文感知（如 `plugins {}`、`dependencies {}`、`repositories {}`、`android {}`）的代码补全、悬浮文档与文档大纲。
 * **Kotlin DSL（`*.gradle.kts`）**：由 Gradle BSP 采集 `KbScriptClasspathModel` 并随 `WorkspaceContext` 推送至统一总线，交由 Kotlin LSP 提供完整类型检查、补全与源码跳转。
 
-### 4.6 任务执行、调试与 Run/Debug 双模式集成
+### 4.6 任务执行、调试与 Run/Debug 集成
 * **任务树与执行控制**：IDEA 风格展示项目/模块/分组任务树，支持 `Run Gradle Task`、`Debug Gradle Task`、`Execute Gradle Task...`、`Stop Running Gradle Build`、`Toggle Offline Mode` 与 `Open Build Script`。
-* **双模式运行/调试（`kb.gradle.runUsing`）**：
-  * **`ide` 模式（默认）**：基于增量 `javac` 快速编译并直接拼接 `runtimeClasspath` 拉起 JVM / DAP 调试器，启动延迟低。
-  * **`gradle` 模式**：通过动态生成的 init-script 注入 `JavaExec` 任务委托 Gradle 执行或挂载远程调试，完整复用 Gradle 运行时配置与环境变量。
+* **Run/Debug 委托 Gradle**：Gradle 项目的 Java/Kotlin `main()` 运行与调试统一通过动态生成的 init-script 注入 `JavaExec` 任务委托 Gradle 执行或挂载远程调试，完整复用 Gradle 运行时类路径、配置与环境变量。

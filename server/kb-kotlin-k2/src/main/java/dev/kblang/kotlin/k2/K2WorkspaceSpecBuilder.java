@@ -70,7 +70,18 @@ public final class K2WorkspaceSpecBuilder {
         }
 
         List<K2ModuleSpec> k2Modules = new ArrayList<>();
+        Set<Path> allSourceJars = new LinkedHashSet<>();
         for (ModuleInfo mod : rawModules) {
+            if (mod.getSourceJars() != null) {
+                for (String sj : mod.getSourceJars()) {
+                    if (sj != null && !sj.isBlank()) {
+                        Path p = Path.of(sj).toAbsolutePath().normalize();
+                        if (Files.isRegularFile(p)) {
+                            allSourceJars.add(p);
+                        }
+                    }
+                }
+            }
             String modName = mod.getName();
             if (modName == null || modName.isBlank()) continue;
 
@@ -115,7 +126,7 @@ public final class K2WorkspaceSpecBuilder {
             }
         }
 
-        return new K2WorkspaceSpec(jdkHome, k2Modules, k2Scripts, unsavedOverrides);
+        return new K2WorkspaceSpec(jdkHome, k2Modules, k2Scripts, unsavedOverrides, new ArrayList<>(allSourceJars));
     }
 
     private static List<String> resolveWorkspaceDeps(

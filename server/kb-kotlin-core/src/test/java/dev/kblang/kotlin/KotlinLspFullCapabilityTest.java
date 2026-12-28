@@ -450,6 +450,409 @@ class KotlinLspFullCapabilityTest {
         throw new AssertionError("Line containing '" + lineSubstring + "' not found");
     }
 
+    @Test
+    @DisplayName("05. Kotlin inlay hints: literals/all/none config sync, noise reduction, named args, and Java JAR LVT recovery")
+    void kotlinInlayHintsModesNoiseReductionNamedArgsAndJavaJarRecovery(@TempDir Path tempDir) throws Exception {
+        // 1. Compile a Java helper JAR with `-g` (LocalVariableTable, NO `-parameters`)
+        Path javaSrcDir = tempDir.resolve("java-lib-src/demo/jlib");
+        Files.createDirectories(javaSrcDir);
+        Path javaFile = javaSrcDir.resolve("SpringLike.java");
+        Files.writeString(javaFile, """
+                package demo.jlib;
+                public class SpringLike {
+                    public static void run(Class<?> primarySource, String[] args) {
+                        if (primarySource == null && args == null) {
+                            System.out.println();
+                        }
+                    }
+                }
+                """);
+        Path javaClassesDir = tempDir.resolve("java-lib-classes");
+        Files.createDirectories(javaClassesDir);
+        javax.tools.JavaCompiler javac = javax.tools.ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac);
+        assertEquals(0, javac.run(null, null, null, "-g", "-d", javaClassesDir.toString(), javaFile.toString()));
+
+        Path libJar = tempDir.resolve("spring-like.jar");
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(libJar))) {
+            Path cls = javaClassesDir.resolve("demo/jlib/SpringLike.class");
+            jos.putNextEntry(new java.util.jar.JarEntry("demo/jlib/SpringLike.class"));
+            jos.write(Files.readAllBytes(cls));
+            jos.closeEntry();
+        }
+
+        // 1b. Compile a generic Java interface JAR with BOTH a default method (has LVT) and an abstract method (no LVT)
+        // plus an attached -sources.jar to verify Kotlin lazy source parameter-name recovery.
+        Path ifaceSrcDir = tempDir.resolve("java-iface-src/demo/jlib");
+        Files.createDirectories(ifaceSrcDir);
+        Path ifaceFile = ifaceSrcDir.resolve("Box.java");
+        String ifaceSrc = """
+                package demo.jlib;
+                public interface Box<E> {
+                    boolean add(E element);
+                    default int sizeHint(int base) {
+                        return base + 1;
+                    }
+                }
+                """;
+        Files.writeString(ifaceFile, ifaceSrc);
+        Path ifaceClassesDir = tempDir.resolve("java-iface-classes");
+        Files.createDirectories(ifaceClassesDir);
+        assertEquals(0, javac.run(null, null, null, "-g", "-d", ifaceClassesDir.toString(), ifaceFile.toString()));
+
+        Path boxJar = tempDir.resolve("box-1.0.jar");
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(boxJar))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("demo/jlib/Box.class"));
+            jos.write(Files.readAllBytes(ifaceClassesDir.resolve("demo/jlib/Box.class")));
+            jos.closeEntry();
+        }
+        Path boxSourcesJar = tempDir.resolve("box-1.0-sources.jar");
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(boxSourcesJar))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("demo/jlib/Box.java"));
+            jos.write(ifaceSrc.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
+
+        // 2. Create Kotlin workspace referencing the Java JARs
+        Path projectRoot = tempDir.resolve("kt-inlay-proj");
+        Path ktSrcDir = projectRoot.resolve("src/main/kotlin/demo");
+        Files.createDirectories(ktSrcDir);
+        Path ktFile = ktSrcDir.resolve("InlaySample.kt");
+        String ktSrc = """
+                package demo
+
+                import demo.jlib.Box
+                import demo.jlib.SpringLike
+
+                fun configure(host: String = "localhost", port: Int = 8080, tls: Boolean = false) {}
+                fun includeModules(vararg projectPaths: String) {}
+
+                fun main() {
+                    println("启动成功")
+                }
+
+                fun demo(args: Array<String>, customArgs: Array<String>, box: Box<String>, item: String) {
+                    println("启动成功")
+                    configure("127.0.0.1", tls = true)
+                    includeModules("app", "core")
+                    SpringLike.run(String::class.java, args)
+                    SpringLike.run(String::class.java, customArgs)
+                    box.add(item)
+                    val cron = "0 */10 * * * *"
+                }
+                """;
+        Files.writeString(ktFile, ktSrc);
+
+        KbKotlinLanguageServer server = new KbKotlinLanguageServer();
+        RecordingClient client = new RecordingClient();
+        server.connect(client);
+
+        WorkspaceContext ctx = new WorkspaceContext("kt-inlay", projectRoot.toString(), "gradle");
+        ModuleInfo mod = new ModuleInfo("app", projectRoot.toString());
+        mod.setSourceRoots(List.of(projectRoot.resolve("src/main/kotlin").toString()));
+        mod.setLanguages(List.of("kotlin"));
+        mod.setClasspath(List.of(libJar.toString(), boxJar.toString()));
+        mod.setSourceJars(List.of(boxSourcesJar.toString()));
+        ctx.setModules(List.of(mod));
+        server.updateWorkspace(ctx);
+
+        String uri = ktFile.toUri().toString();
+        server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(uri, "kotlin", 1, ktSrc)
+        ));
+
+        Range fullRange = new Range(new Position(0, 0), new Position(25, 0));
+
+        // Default `literals` mode
+        List<InlayHint> literalsHints = server.getTextDocumentService().inlayHint(
+                new InlayHintParams(new TextDocumentIdentifier(uri), fullRange)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        int printlnLine = findPos(ktSrc, "println(\"启动成功\")", "println").getLine();
+        int configLine = findPos(ktSrc, "configure(\"127.0.0.1\"", "configure").getLine();
+        int runSameArgsLine = findPos(ktSrc, "SpringLike.run(String::class.java, args)", "SpringLike").getLine();
+        int runCustomArgsLine = findPos(ktSrc, "SpringLike.run(String::class.java, customArgs)", "SpringLike").getLine();
+        int cronLine = findPos(ktSrc, "val cron =", "cron").getLine();
+
+        assertTrue(literalsHints.stream().noneMatch(h -> h.getPosition().getLine() == printlnLine),
+                "println(\"启动成功\") must not emit parameter hint, got: " + literalsHints);
+
+        List<String> configLabels = literalsHints.stream()
+                .filter(h -> h.getPosition().getLine() == configLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("host ="), configLabels,
+                "Named arg `tls = true` must not misalign positional arg; all hints=" + literalsHints);
+
+        List<String> runSameLabels = literalsHints.stream()
+                .filter(h -> h.getPosition().getLine() == runSameArgsLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource ="), runSameLabels,
+                "Expected Java JAR LVT parameter name `primarySource =` for String::class.java");
+
+        List<String> runCustomLitLabels = literalsHints.stream()
+                .filter(h -> h.getPosition().getLine() == runCustomArgsLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource ="), runCustomLitLabels,
+                "Variable `customArgs` must not get parameter hint in literals mode");
+
+        // Switch to `all` mode via workspace/didChangeConfiguration
+        server.getWorkspaceService().didChangeConfiguration(new org.eclipse.lsp4j.DidChangeConfigurationParams(
+                Map.of("kb", Map.of("java", Map.of("inlayHints", Map.of("parameterNames", "all"))))
+        ));
+        List<InlayHint> allHints = server.getTextDocumentService().inlayHint(
+                new InlayHintParams(new TextDocumentIdentifier(uri), fullRange)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        List<String> runSameAllLabels = allHints.stream()
+                .filter(h -> h.getPosition().getLine() == runSameArgsLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource ="), runSameAllLabels,
+                "Same-name variable `args` must stay suppressed in all mode");
+
+        List<String> runCustomAllLabels = allHints.stream()
+                .filter(h -> h.getPosition().getLine() == runCustomArgsLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource =", "args ="), runCustomAllLabels,
+                "Expected both `primarySource =` and `args =` in all mode");
+
+        int boxAddLine = findPos(ktSrc, "box.add(item)", "box").getLine();
+        List<String> boxAddAllLabels = allHints.stream()
+                .filter(h -> h.getPosition().getLine() == boxAddLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("element ="), boxAddAllLabels,
+                "Kotlin call to Java generic interface Box.add(E element) must recover `element =` from -sources.jar in all mode");
+
+        // Verify CodeLens emits both Run and Debug commands on Kotlin fun main()
+        List<? extends CodeLens> mainLenses = server.getTextDocumentService().codeLens(
+                new CodeLensParams(new TextDocumentIdentifier(uri))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(mainLenses.stream().anyMatch(l -> l.getCommand() != null && "kb.kotlin.runMain".equals(l.getCommand().getCommand())),
+                "Expected kb.kotlin.runMain CodeLens on Kotlin main(), got: " + mainLenses);
+        assertTrue(mainLenses.stream().anyMatch(l -> l.getCommand() != null && "kb.kotlin.debugMain".equals(l.getCommand().getCommand())),
+                "Expected kb.kotlin.debugMain CodeLens on Kotlin main(), got: " + mainLenses);
+
+        // Verify CodeLens emits JUnit @Test class/method lenses and ignores non-top-level main()
+        Path ktTestFile = tempDir.resolve("src/main/kotlin/demo/SampleKtTest.kt");
+        String ktTestSrc = """
+                package demo
+
+                import org.junit.jupiter.api.Test
+
+                class SampleKtTest {
+                    @Test
+                    fun `should run kotlin test`() {}
+
+                    fun main(x: Int): Int = x
+                }
+                """;
+        Files.createDirectories(ktTestFile.getParent());
+        Files.writeString(ktTestFile, ktTestSrc);
+        String ktTestUri = ktTestFile.toUri().toString();
+        server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(ktTestUri, "kotlin", 1, ktTestSrc)
+        ));
+        List<? extends CodeLens> ktTestLenses = server.getTextDocumentService().codeLens(
+                new CodeLensParams(new TextDocumentIdentifier(ktTestUri))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertTrue(ktTestLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && "kb.java.runTest".equals(l.getCommand().getCommand())
+                        && l.getCommand().getArguments().size() == 2
+                        && "demo.SampleKtTest".equals(l.getCommand().getArguments().get(1))),
+                "Expected class-level kb.java.runTest CodeLens on Kotlin test class, got: " + ktTestLenses);
+        assertTrue(ktTestLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && "kb.java.runTest".equals(l.getCommand().getCommand())
+                        && l.getCommand().getArguments().size() == 3
+                        && "demo.SampleKtTest".equals(l.getCommand().getArguments().get(1))
+                        && "should run kotlin test".equals(l.getCommand().getArguments().get(2))),
+                "Expected method-level kb.java.runTest CodeLens on Kotlin @Test method, got: " + ktTestLenses);
+        assertTrue(ktTestLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && "kb.java.debugTest".equals(l.getCommand().getCommand())
+                        && l.getCommand().getArguments().size() == 3
+                        && "demo.SampleKtTest".equals(l.getCommand().getArguments().get(1))
+                        && "should run kotlin test".equals(l.getCommand().getArguments().get(2))),
+                "Expected method-level kb.java.debugTest CodeLens on Kotlin @Test method, got: " + ktTestLenses);
+        assertFalse(ktTestLenses.stream().anyMatch(l -> l.getCommand() != null
+                        && ("kb.kotlin.runMain".equals(l.getCommand().getCommand())
+                        || "kb.kotlin.debugMain".equals(l.getCommand().getCommand()))),
+                "Member fun main(x: Int): Int must not emit Kotlin main CodeLens");
+
+        // Verify kb.java.javaHome propagates to KotlinCompilerEngine via didChangeConfiguration
+        Path fakeJdk = tempDir.resolve("custom-jdk");
+        Files.createDirectories(fakeJdk);
+        server.getWorkspaceService().didChangeConfiguration(new org.eclipse.lsp4j.DidChangeConfigurationParams(
+                Map.of("kb", Map.of("java", Map.of("javaHome", fakeJdk.toString())))
+        ));
+        assertEquals(fakeJdk.toAbsolutePath().normalize(), server.getEngine().getConfiguredJavaHome(),
+                "Expected kb.java.javaHome to propagate to KotlinCompilerEngine");
+
+        // Switch to `none` mode via workspace/didChangeConfiguration
+        server.getWorkspaceService().didChangeConfiguration(new org.eclipse.lsp4j.DidChangeConfigurationParams(
+                Map.of("kb", Map.of("java", Map.of("inlayHints", Map.of("parameterNames", "none"))))
+        ));
+        List<InlayHint> noneHints = server.getTextDocumentService().inlayHint(
+                new InlayHintParams(new TextDocumentIdentifier(uri), fullRange)
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        assertTrue(noneHints.stream().noneMatch(h -> h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter),
+                "No Kotlin parameter hints should be emitted in none mode");
+        assertTrue(noneHints.stream().anyMatch(h -> h.getPosition().getLine() == cronLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Type),
+                "Inferred type hint on `val cron` must still be preserved in none mode");
+        assertTrue(noneHints.stream().anyMatch(h -> h.getPosition().getLine() == cronLine && h.getKind() == null),
+                "Cron inlay hint must still be preserved in none mode");
+
+        // Verify vararg call only emits a single `...projectPaths =` hint on the first vararg argument
+        int varargLine = findPos(ktSrc, "includeModules(\"app\", \"core\")", "includeModules").getLine();
+        List<String> varargLabels = literalsHints.stream()
+                .filter(h -> h.getPosition().getLine() == varargLine && h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("...projectPaths ="), varargLabels,
+                "Vararg call should emit a single `...projectPaths =` hint on the first argument");
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("06. Kotlin willRenameFiles updates package & imports across .kt/.java moves and formats multi-line Kotlin")
+    void kotlinWillRenameFilesAndMultiLineFormatting(@TempDir Path tempDir) throws Exception {
+        Path projectRoot = tempDir.resolve("kt-move-proj");
+        Path srcRoot = projectRoot.resolve("src/main/kotlin");
+        Path oldPkgDir = srcRoot.resolve("demo/oldpkg");
+        Path newPkgDir = srcRoot.resolve("demo/newpkg");
+        Path consumerDir = srcRoot.resolve("demo/app");
+        Files.createDirectories(oldPkgDir);
+        Files.createDirectories(newPkgDir);
+        Files.createDirectories(consumerDir);
+
+        Path movedKt = oldPkgDir.resolve("Helper.kt");
+        String movedKtSrc = """
+                package demo.oldpkg
+
+                class Helper {
+                    fun run() = Peer().tag()
+                }
+                """;
+        Files.writeString(movedKt, movedKtSrc);
+
+        Path siblingKt = oldPkgDir.resolve("Peer.kt");
+        String siblingKtSrc = """
+                package demo.oldpkg
+
+                class Peer {
+                    fun tag(): String = "ok"
+                    fun useHelper(): Helper = Helper()
+                }
+                """;
+        Files.writeString(siblingKt, siblingKtSrc);
+
+        Path consumerKt = consumerDir.resolve("Consumer.kt");
+        String consumerKtSrc = """
+                package demo.app
+
+                import demo.oldpkg.Helper
+
+                fun callHelper(h: Helper) {
+                    h.run()
+                }
+                """;
+        Files.writeString(consumerKt, consumerKtSrc);
+
+        KbKotlinLanguageServer server = new KbKotlinLanguageServer();
+        RecordingClient client = new RecordingClient();
+        server.connect(client);
+
+        WorkspaceContext ctx = new WorkspaceContext("kt-move", projectRoot.toString(), "gradle");
+        ModuleInfo mod = new ModuleInfo("app", projectRoot.toString());
+        mod.setSourceRoots(List.of(srcRoot.toString()));
+        mod.setLanguages(List.of("kotlin"));
+        ctx.setModules(List.of(mod));
+        server.updateWorkspace(ctx);
+
+        Path destKt = newPkgDir.resolve("Helper.kt");
+        WorkspaceEdit moveEdit = server.getWorkspaceService().willRenameFiles(
+                new org.eclipse.lsp4j.RenameFilesParams(List.of(
+                        new org.eclipse.lsp4j.FileRename(movedKt.toUri().toString(), destKt.toUri().toString())
+                ))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        assertNotNull(moveEdit, "Expected non-null WorkspaceEdit from Kotlin willRenameFiles");
+        Map<String, List<TextEdit>> changes = moveEdit.getChanges();
+        assertNotNull(changes);
+        assertTrue(changes.containsKey(movedKt.toUri().toString()), "Moved Helper.kt must be edited");
+        assertTrue(changes.get(movedKt.toUri().toString()).stream()
+                .anyMatch(e -> e.getNewText().contains("package demo.newpkg")),
+                "Moved Helper.kt must update package to demo.newpkg");
+        assertTrue(changes.get(movedKt.toUri().toString()).stream()
+                .anyMatch(e -> e.getNewText().contains("import demo.oldpkg.Peer")),
+                "Moved Helper.kt must import unmoved sibling Peer");
+
+        assertTrue(changes.containsKey(siblingKt.toUri().toString()), "Sibling Peer.kt must import moved Helper");
+        assertTrue(changes.get(siblingKt.toUri().toString()).stream()
+                .anyMatch(e -> e.getNewText().contains("import demo.newpkg.Helper")));
+
+        assertTrue(changes.containsKey(consumerKt.toUri().toString()), "Consumer.kt must update Helper import");
+        assertTrue(changes.get(consumerKt.toUri().toString()).stream()
+                .anyMatch(e -> e.getNewText().contains("import demo.newpkg.Helper")));
+
+        // Verify upgraded Kotlin multi-line formatter (parens, chained calls, KDoc)
+        Path fmtFile = consumerDir.resolve("Fmt.kt");
+        String messy = """
+                package demo.app
+                /**
+                * KDoc line
+                */
+                fun build(
+                a: String,
+                b: Int
+                ): String {
+                return listOf(
+                a,
+                b.toString()
+                )
+                .joinToString(",")
+                }
+                """;
+        Files.writeString(fmtFile, messy);
+        server.getTextDocumentService().didOpen(new DidOpenTextDocumentParams(
+                new TextDocumentItem(fmtFile.toUri().toString(), "kotlin", 1, messy)
+        ));
+        List<? extends TextEdit> fmtEdits = server.getTextDocumentService().formatting(
+                new DocumentFormattingParams(new TextDocumentIdentifier(fmtFile.toUri().toString()), new FormattingOptions(4, true))
+        ).get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        assertFalse(fmtEdits.isEmpty(), "Expected formatting edits for unindented Kotlin");
+        String formatted = applyTextEdits(messy, fmtEdits);
+        assertTrue(formatted.contains(" * KDoc line\n"), "Expected aligned KDoc star, got:\n" + formatted);
+        assertTrue(formatted.contains("    a: String,\n"), "Expected indented multi-line parameter, got:\n" + formatted);
+        assertTrue(formatted.contains("        a,\n"), "Expected nested paren indentation, got:\n" + formatted);
+        assertTrue(formatted.contains("        .joinToString(\",\")\n"), "Expected chained call continuation indent, got:\n" + formatted);
+
+        server.shutdown();
+    }
+
+    private static String applyTextEdits(String source, List<? extends TextEdit> edits) {
+        List<TextEdit> sorted = new java.util.ArrayList<>(edits);
+        sorted.sort((a, b) -> {
+            int lineCmp = Integer.compare(b.getRange().getStart().getLine(), a.getRange().getStart().getLine());
+            if (lineCmp != 0) return lineCmp;
+            return Integer.compare(b.getRange().getStart().getCharacter(), a.getRange().getStart().getCharacter());
+        });
+        String result = source;
+        for (TextEdit edit : sorted) {
+            int start = offsetAt(result, edit.getRange().getStart());
+            int end = offsetAt(result, edit.getRange().getEnd());
+            result = result.substring(0, start) + edit.getNewText() + result.substring(end);
+        }
+        return result;
+    }
+
+    private static int offsetAt(String text, Position pos) {
+        int line = 0;
+        int i = 0;
+        while (line < pos.getLine() && i < text.length()) {
+            if (text.charAt(i++) == '\n') line++;
+        }
+        return Math.min(text.length(), i + pos.getCharacter());
+    }
+
     private record Fixture(
             String workspaceId,
             KbKotlinLanguageServer server,

@@ -4,7 +4,6 @@ import dev.kblang.api.DependencyInfo;
 import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import dev.kblang.api.rpc.ImportProjectParams;
-import dev.kblang.api.rpc.RegisterLanguagePluginParams;
 import dev.kblang.gradle.GradleProjectImporter;
 import dev.kblang.maven.MavenProjectImporter;
 import org.eclipse.lsp4j.CodeLens;

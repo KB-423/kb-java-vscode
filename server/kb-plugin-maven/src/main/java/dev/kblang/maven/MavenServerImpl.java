@@ -52,7 +52,7 @@ public class MavenServerImpl implements BuildAnalyzerRpc {
     @Override
     public CompletableFuture<HealthResponse> health() {
         return CompletableFuture.completedFuture(
-                new HealthResponse("ok", "kb-maven-server", "0.1.0")
+                new HealthResponse("ok", "kb-maven-server", "0.2.0")
         );
     }
 }

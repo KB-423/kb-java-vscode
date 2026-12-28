@@ -31,7 +31,10 @@ import {
   GradleLaunchSessionAdapter,
   GradleMainLaunchPlan,
   GradleMainLaunchRequest,
+  GradleTestLaunchRequest,
   KbGradleExtensionApi,
+  KbMavenExtensionApi,
+  MavenTestLaunchRequest,
 } from './gradleLaunch';
 import { createWorkspaceBus } from './workspaceBus';
 
@@ -110,23 +113,8 @@ function updateStatusBar(): void {
       : 'KB Java Language Server is ready (waiting for Gradle/Maven context)';
 }
 
-function shouldDelegateToGradle(ws: WorkspaceContext | undefined, explicitRunUsing: unknown): boolean {
-  if (!ws || ws.buildTool !== 'gradle') {
-    return false;
-  }
-  const explicit = typeof explicitRunUsing === 'string' ? explicitRunUsing.trim().toLowerCase() : '';
-  if (explicit === 'ide') {
-    return false;
-  }
-  if (explicit === 'gradle') {
-    return true;
-  }
-  const globalMode = vscode.workspace
-    .getConfiguration('kb.gradle', vscode.Uri.file(ws.projectRoot))
-    .get<string>('runUsing', 'ide')
-    .trim()
-    .toLowerCase();
-  return globalMode === 'gradle';
+function shouldDelegateToGradle(ws: WorkspaceContext | undefined): boolean {
+  return ws?.buildTool === 'gradle';
 }
 
 const autoRenamingPaths = new Set<string>();
@@ -417,7 +405,7 @@ async function prepareGradleMainLaunch(
     vscode.extensions.getExtension<KbGradleExtensionApi>('kb423.kb-gradle');
   if (!gradleExt) {
     void vscode.window.showErrorMessage(
-      'KB Java: "runUsing: gradle" requires the KB Gradle extension (kb423.kb-gradle) to be installed.'
+      'KB Java: Running or debugging Gradle projects requires the KB Gradle extension (kb423.kb-gradle) to be installed.'
     );
     return undefined;
   }
@@ -456,6 +444,146 @@ async function delegateMainLaunchToGradle(
     },
     { noDebug: Boolean(req.noDebug) }
   );
+}
+
+function resolveGradleTestTaskPath(mod: ModuleInfo | undefined): string | undefined {
+  if (!mod?.tasks || mod.tasks.length === 0) {
+    return undefined;
+  }
+  const exact = mod.tasks.find((t) => t.name === 'test');
+  return exact?.path;
+}
+
+async function prepareGradleTestLaunch(
+  req: GradleTestLaunchRequest
+): Promise<GradleMainLaunchPlan | undefined> {
+  const gradleExt =
+    vscode.extensions.getExtension<KbGradleExtensionApi>('kb423.kb-gradle');
+  if (!gradleExt) {
+    void vscode.window.showErrorMessage(
+      'KB Java: Running or debugging Gradle tests requires the KB Gradle extension (kb423.kb-gradle) to be installed.'
+    );
+    return undefined;
+  }
+  const api = await gradleExt.activate();
+  if (!api || api.apiVersion < 1 || typeof api.prepareTestLaunch !== 'function') {
+    void vscode.window.showErrorMessage(
+      'KB Java: the installed KB Gradle extension does not support Gradle test launches. Update all KB extensions together.'
+    );
+    return undefined;
+  }
+  return api.prepareTestLaunch(req);
+}
+
+async function prepareMavenTestLaunch(
+  req: MavenTestLaunchRequest
+): Promise<GradleMainLaunchPlan | undefined> {
+  const mavenExt =
+    vscode.extensions.getExtension<KbMavenExtensionApi>('kb423.kb-maven');
+  if (!mavenExt) {
+    void vscode.window.showErrorMessage(
+      'KB Java: Running or debugging Maven tests requires the KB Maven extension (kb423.kb-maven) to be installed.'
+    );
+    return undefined;
+  }
+  const api = await mavenExt.activate();
+  if (!api || api.apiVersion < 1 || typeof api.prepareTestLaunch !== 'function') {
+    void vscode.window.showErrorMessage(
+      'KB Java: the installed KB Maven extension does not support Maven test launches. Update all KB extensions together.'
+    );
+    return undefined;
+  }
+  return api.prepareTestLaunch(req);
+}
+
+async function delegateTestLaunch(
+  ws: WorkspaceContext,
+  mod: ModuleInfo | undefined,
+  testClass: string,
+  testMethod: string | undefined,
+  noDebug: boolean
+): Promise<boolean> {
+  await vscode.workspace.saveAll(false);
+  const consoleMode = vscode.workspace
+    .getConfiguration('kb.java')
+    .get<string>('run.console', 'internalConsole');
+  const simpleName = testClass.split('.').pop() ?? testClass;
+  const targetLabel = testMethod ? `${simpleName}.${testMethod}` : simpleName;
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(mod?.rootDir || ws.projectRoot));
+
+  if (ws.buildTool === 'gradle') {
+    const req: GradleTestLaunchRequest = {
+      projectRoot: ws.projectRoot,
+      moduleRootDir: mod?.rootDir ?? ws.projectRoot,
+      projectName: mod?.name,
+      testClass,
+      testMethod,
+      testTaskPath: resolveGradleTestTaskPath(mod),
+      cwd: mod?.rootDir ?? ws.projectRoot,
+      console: consoleMode,
+      noDebug,
+      name: `${noDebug ? 'Run' : 'Debug'} ${targetLabel} (Gradle Test)`,
+    };
+    const plan = await prepareGradleTestLaunch(req);
+    if (!plan) {
+      return false;
+    }
+    return vscode.debug.startDebugging(
+      folder,
+      {
+        type: JAVA_DEBUG_TYPE,
+        name: req.name || plan.title,
+        request: 'launch',
+        mainClass: testClass,
+        projectName: mod?.name,
+        cwd: req.cwd || plan.cwd,
+        console: consoleMode,
+        __gradleTestRequest: req,
+        __gradleLaunchPlan: plan,
+        __preparedAt: Date.now(),
+      },
+      { noDebug }
+    );
+  }
+
+  if (ws.buildTool === 'maven') {
+    const req: MavenTestLaunchRequest = {
+      projectRoot: ws.projectRoot,
+      moduleRootDir: mod?.rootDir ?? ws.projectRoot,
+      projectName: mod?.name,
+      testClass,
+      testMethod,
+      cwd: ws.projectRoot,
+      console: consoleMode,
+      noDebug,
+      name: `${noDebug ? 'Run' : 'Debug'} ${targetLabel} (Maven Test)`,
+    };
+    const plan = await prepareMavenTestLaunch(req);
+    if (!plan) {
+      return false;
+    }
+    return vscode.debug.startDebugging(
+      folder,
+      {
+        type: JAVA_DEBUG_TYPE,
+        name: req.name || plan.title,
+        request: 'launch',
+        mainClass: testClass,
+        projectName: mod?.name,
+        cwd: req.cwd || plan.cwd,
+        console: consoleMode,
+        __mavenTestRequest: req,
+        __gradleLaunchPlan: plan,
+        __preparedAt: Date.now(),
+      },
+      { noDebug }
+    );
+  }
+
+  void vscode.window.showWarningMessage(
+    `KB Java: Unsupported build tool '${ws.buildTool}' for JUnit test execution.`
+  );
+  return false;
 }
 
 function createServerOptions(
@@ -561,7 +689,7 @@ function collectLaunchClassPaths(
     for (const classesDir of m.classesDirs ?? []) {
       outputCandidates.add(classesDir);
     }
-    if (ws.buildTool !== 'gradle' && m.rootDir) {
+    if (m.rootDir) {
       outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'java', 'main'));
       outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'kotlin', 'main'));
       outputCandidates.add(path.join(m.rootDir, 'target', 'classes'));
@@ -573,14 +701,10 @@ function collectLaunchClassPaths(
         addedOutput = true;
       }
     }
-    if (addedOutput) {
-      // Gradle exposes processed resources separately from authoritative classesDirs.
-      // For Maven, resources are already copied & filtered into target/classes; do NOT add raw src/main/resources
+    if (!addedOutput) {
+      // Maven resources are already copied & filtered into target/classes; do NOT add raw src/main/resources
       // alongside target/classes or MyBatis/Spring will scan duplicate XML/YAML resources.
-      if (ws.buildTool === 'gradle') {
-        addIfExists(m.resourcesDir);
-      }
-    } else {
+      // Gradle projects always delegate execution to Gradle directly.
       for (const r of m.resourceRoots ?? []) {
         addIfExists(r);
       }
@@ -723,7 +847,7 @@ async function compileModuleBeforeLaunch(
     }
   }
 
-  // 2. Cold fallback: run Maven/Gradle once to populate target/classes and filtered resources
+  // 2. Cold fallback: run Maven once to populate target/classes and filtered resources
   const projectRoot = path.resolve(ws.projectRoot);
   let cmd: string;
   let args: string[];
@@ -738,11 +862,6 @@ async function compileModuleBeforeLaunch(
     } else {
       args = ['compile', '-DskipTests'];
     }
-  } else if (ws.buildTool === 'gradle') {
-    const gradlew = path.join(projectRoot, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
-    cmd = fs.existsSync(gradlew) ? gradlew : 'gradle';
-    const isSubModule = mod && mod.rootDir && path.resolve(mod.rootDir) !== projectRoot;
-    args = isSubModule && mod ? [`:${mod.name}:classes`] : ['classes'];
   } else {
     return true;
   }
@@ -1036,7 +1155,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         return undefined;
       }
 
-      if (shouldDelegateToGradle(ws, config.runUsing)) {
+      if (shouldDelegateToGradle(ws)) {
         const consoleMode =
           typeof config.console === 'string' && config.console
             ? config.console
@@ -1086,26 +1205,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       }
 
       if (ws) {
-        if (ws.buildTool === 'gradle'
-          && mod
-          && mod.sourceRoots.length > 0
-          && (mod.classesDirs?.length ?? 0) === 0) {
-          const detail = (mod.diagnostics ?? [])
-            .filter((diagnostic) => diagnostic.code === 'UNRESOLVED_OUTPUT_DIR')
-            .map((diagnostic) => diagnostic.message)
-            .join('\n');
-          void vscode.window.showErrorMessage(
-            `KB Java: Gradle output classes directories are unresolved for module ${mod.name}.`
-              + (detail ? `\n${detail}` : '')
-              + '\nRun Gradle classes / refresh the Gradle project before launching.',
-            'Open KB Gradle'
-          ).then((action) => {
-            if (action === 'Open KB Gradle') {
-              void vscode.commands.executeCommand('kb.gradle.refreshWorkspace');
-            }
-          });
-          return undefined;
-        }
         if (!Array.isArray(config.classPaths) || config.classPaths.length === 0) {
           config.classPaths = collectLaunchClassPaths(
             ws,
@@ -1153,20 +1252,34 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       const gradleReq = session.configuration.__gradleLaunchRequest as
         | GradleMainLaunchRequest
         | undefined;
+      const gradleTestReq = session.configuration.__gradleTestRequest as
+        | GradleTestLaunchRequest
+        | undefined;
+      const mavenTestReq = session.configuration.__mavenTestRequest as
+        | MavenTestLaunchRequest
+        | undefined;
       let gradlePlan = session.configuration.__gradleLaunchPlan as
         | GradleMainLaunchPlan
         | undefined;
-      if (gradleReq) {
+      if (gradleReq || gradleTestReq || mavenTestReq) {
         const preparedAt = Number(session.configuration.__preparedAt ?? 0);
+        const initScriptOk =
+          !gradlePlan?.initScriptPath || fs.existsSync(gradlePlan.initScriptPath);
         const planStillFresh =
           Boolean(gradlePlan) &&
-          Boolean(gradlePlan?.initScriptPath && fs.existsSync(gradlePlan.initScriptPath)) &&
+          initScriptOk &&
           Date.now() - preparedAt < 2500;
         if (!planStillFresh) {
           // Restart (Ctrl+Shift+F5) can invoke createDebugAdapterDescriptor directly without
           // re-running resolveDebugConfigurationWithSubstitutedVariables: save & regenerate plan.
           await vscode.workspace.saveAll(false);
-          gradlePlan = await prepareGradleMainLaunch(gradleReq);
+          if (gradleReq) {
+            gradlePlan = await prepareGradleMainLaunch(gradleReq);
+          } else if (gradleTestReq) {
+            gradlePlan = await prepareGradleTestLaunch(gradleTestReq);
+          } else if (mavenTestReq) {
+            gradlePlan = await prepareMavenTestLaunch(mavenTestReq);
+          }
           if (!gradlePlan) {
             return undefined;
           }
@@ -1219,6 +1332,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       }
       return new vscode.DebugAdapterServer(port, '127.0.0.1');
     },
+  };
+
+  const resolveKotlinMainClass = (fsPath: string): { mainClass: string; simpleClass: string } => {
+    const sourceText = fs.existsSync(fsPath) ? fs.readFileSync(fsPath, 'utf8') : '';
+    const pkgMatch = /^\s*package\s+([A-Za-z0-9_.]+)/m.exec(sourceText);
+    const jvmNameMatch = /@file\s*:\s*JvmName\s*\(\s*"([^"]+)"\s*\)/.exec(sourceText);
+    const baseName = path.basename(fsPath, path.extname(fsPath));
+    const simpleClass = jvmNameMatch
+      ? jvmNameMatch[1]
+      : `${baseName.replace(/[^A-Za-z0-9_]/g, '_').replace(/^./, (c) => c.toUpperCase())}Kt`;
+    const mainClass = pkgMatch ? `${pkgMatch[1]}.${simpleClass}` : simpleClass;
+    return { mainClass, simpleClass };
   };
 
   context.subscriptions.push(
@@ -1402,7 +1527,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         return;
       }
 
-      if (shouldDelegateToGradle(ws, undefined)) {
+      if (shouldDelegateToGradle(ws)) {
         await delegateMainLaunchToGradle({
           projectRoot: ws.projectRoot,
           moduleRootDir: mod?.rootDir ?? ws.projectRoot,
@@ -1441,7 +1566,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         .getConfiguration('kb.java')
         .get<string>('run.console', 'internalConsole');
 
-      if (shouldDelegateToGradle(ws, undefined)) {
+      if (shouldDelegateToGradle(ws)) {
         await delegateMainLaunchToGradle({
           projectRoot: ws!.projectRoot,
           moduleRootDir: mod?.rootDir ?? ws!.projectRoot,
@@ -1467,17 +1592,41 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         __fileUri: fileUri,
       });
     }),
+    vscode.commands.registerCommand(
+      'kb.java.runTest',
+      async (fileUri: string, testClass: string, testMethod?: string) => {
+        const fsPath = vscode.Uri.parse(fileUri).fsPath;
+        const { ws, mod } = findWorkspaceAndModule(fsPath, undefined, testClass);
+        if (!ws) {
+          void vscode.window.showWarningMessage(
+            `KB Java: Running JUnit tests requires a synced Maven or Gradle project (${path.basename(fsPath)}).`
+          );
+          return;
+        }
+        await delegateTestLaunch(ws, mod, testClass, testMethod, true);
+      }
+    ),
+    vscode.commands.registerCommand(
+      'kb.java.debugTest',
+      async (fileUri: string, testClass: string, testMethod?: string) => {
+        const fsPath = vscode.Uri.parse(fileUri).fsPath;
+        const { ws, mod } = findWorkspaceAndModule(fsPath, undefined, testClass);
+        if (!ws) {
+          void vscode.window.showWarningMessage(
+            `KB Java: Debugging JUnit tests requires a synced Maven or Gradle project (${path.basename(fsPath)}).`
+          );
+          return;
+        }
+        await delegateTestLaunch(ws, mod, testClass, testMethod, false);
+      }
+    ),
     vscode.commands.registerCommand('kb.kotlin.runMain', async (fileUri: string) => {
       const targetUri = vscode.Uri.parse(fileUri);
       const fsPath = targetUri.fsPath;
-      const sourceText = fs.existsSync(fsPath) ? fs.readFileSync(fsPath, 'utf8') : '';
-      const pkgMatch = /^\s*package\s+([A-Za-z0-9_.]+)/m.exec(sourceText);
-      const jvmNameMatch = /@file\s*:\s*JvmName\s*\(\s*"([^"]+)"\s*\)/.exec(sourceText);
-      const baseName = path.basename(fsPath, path.extname(fsPath));
-      const simpleClass = jvmNameMatch
-        ? jvmNameMatch[1]
-        : `${baseName.replace(/[^A-Za-z0-9_]/g, '_').replace(/^./, (c) => c.toUpperCase())}Kt`;
-      const mainClass = pkgMatch ? `${pkgMatch[1]}.${simpleClass}` : simpleClass;
+      const { mainClass, simpleClass } = resolveKotlinMainClass(fsPath);
+      const consoleMode = vscode.workspace
+        .getConfiguration('kb.java')
+        .get<string>('run.console', 'internalConsole');
 
       // If this .kt file belongs to a synced workspace module, launch via the project launch pipeline
       const owningWs = Array.from(pendingWorkspaces.values()).find((ws) => {
@@ -1486,14 +1635,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         return normFile === normRoot || normFile.startsWith(normRoot + path.sep);
       });
       if (owningWs) {
+        const { mod } = findWorkspaceAndModule(fsPath, undefined, mainClass);
+        if (shouldDelegateToGradle(owningWs)) {
+          await delegateMainLaunchToGradle({
+            projectRoot: owningWs.projectRoot,
+            moduleRootDir: mod?.rootDir ?? owningWs.projectRoot,
+            projectName: mod?.name,
+            mainClass,
+            isTestSource: isTestSourcePath(fsPath, mod),
+            cwd: mod?.rootDir ?? owningWs.projectRoot,
+            console: consoleMode,
+            noDebug: true,
+            name: `Run ${simpleClass} (Gradle)`,
+          });
+          return;
+        }
         const folder = vscode.workspace.getWorkspaceFolder(targetUri);
         const launched = await vscode.debug.startDebugging(
           folder,
           {
-            type: 'kb-java',
+            type: JAVA_DEBUG_TYPE,
             request: 'launch',
             name: `Run ${simpleClass}`,
             mainClass,
+            projectName: mod?.name,
+            cwd: mod?.rootDir ?? owningWs.projectRoot,
+            console: consoleMode,
             __fileUri: fileUri,
           },
           { noDebug: true }
@@ -1503,44 +1670,115 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         }
       }
 
-      // Standalone .kt fallback: invoke kotlinc & java directly without a shell (cross-platform, no injection)
+      // Standalone .kt fallback: invoke kotlinc & java safely across platforms (handles Windows .bat via ComSpec)
       clearOutputIfConfigured(outputChannel);
       outputChannel.show(true);
       outputChannel.appendLine(`\n[KB Kotlin] Compiling & running standalone ${fsPath}...`);
       const tmpJar = path.join(os.tmpdir(), `kb_kt_run_${process.pid}_${Date.now()}.jar`);
+      const cleanupTmpJar = (): void => {
+        try {
+          if (fs.existsSync(tmpJar)) {
+            fs.unlinkSync(tmpJar);
+          }
+        } catch {
+          // ignore cleanup errors
+        }
+      };
       const kotlincCmd = process.platform === 'win32' ? 'kotlinc.bat' : 'kotlinc';
       const javaCmd = process.platform === 'win32' ? 'java.exe' : 'java';
-      const compiler = cp.spawn(kotlincCmd, [fsPath, '-include-runtime', '-d', tmpJar], {
-        cwd: path.dirname(fsPath),
-        env: process.env,
-      });
+      let compiler: cp.ChildProcess;
+      try {
+        compiler = spawnCrossPlatform(kotlincCmd, [fsPath, '-include-runtime', '-d', tmpJar], {
+          cwd: path.dirname(fsPath),
+          env: process.env,
+        });
+      } catch (err) {
+        cleanupTmpJar();
+        outputChannel.appendLine(`\n[KB Kotlin] Failed to start ${kotlincCmd}: ${String(err)}`);
+        return;
+      }
       compiler.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
       compiler.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
       compiler.on('error', (err) => {
+        cleanupTmpJar();
         outputChannel.appendLine(`\n[KB Kotlin] Failed to start ${kotlincCmd}: ${err.message}`);
       });
       compiler.on('close', (compileCode) => {
         if (compileCode !== 0) {
+          cleanupTmpJar();
           outputChannel.appendLine(`\n[KB Kotlin] Compilation failed with code ${compileCode}`);
           return;
         }
-        const runner = cp.spawn(javaCmd, ['-jar', tmpJar], {
-          cwd: path.dirname(fsPath),
-          env: process.env,
-        });
+        let runner: cp.ChildProcess;
+        try {
+          runner = spawnCrossPlatform(javaCmd, ['-jar', tmpJar], {
+            cwd: path.dirname(fsPath),
+            env: process.env,
+          });
+        } catch (err) {
+          cleanupTmpJar();
+          outputChannel.appendLine(`\n[KB Kotlin] Failed to start ${javaCmd}: ${String(err)}`);
+          return;
+        }
         runner.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
         runner.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
-        runner.on('error', (err) => outputChannel.appendLine(`\n[KB Kotlin] Failed to start java: ${err.message}`));
+        runner.on('error', (err) => {
+          cleanupTmpJar();
+          outputChannel.appendLine(`\n[KB Kotlin] Failed to start java: ${err.message}`);
+        });
         runner.on('close', (code, signal) => {
-          try {
-            fs.unlinkSync(tmpJar);
-          } catch {
-            // ignore cleanup errors
-          }
+          cleanupTmpJar();
           outputChannel.appendLine(
             `\n[KB Kotlin] Finished${code !== null ? ` with code ${code}` : ''}${signal ? ` (signal ${signal})` : ''}`
           );
         });
+      });
+    }),
+    vscode.commands.registerCommand('kb.kotlin.debugMain', async (fileUri: string) => {
+      const targetUri = vscode.Uri.parse(fileUri);
+      const fsPath = targetUri.fsPath;
+      const { mainClass, simpleClass } = resolveKotlinMainClass(fsPath);
+      const { ws, mod } = findWorkspaceAndModule(fsPath, undefined, mainClass);
+      const folder = vscode.workspace.getWorkspaceFolder(targetUri);
+      const consoleMode = vscode.workspace
+        .getConfiguration('kb.java')
+        .get<string>('run.console', 'internalConsole');
+
+      if (shouldDelegateToGradle(ws)) {
+        await delegateMainLaunchToGradle({
+          projectRoot: ws!.projectRoot,
+          moduleRootDir: mod?.rootDir ?? ws!.projectRoot,
+          projectName: mod?.name,
+          mainClass,
+          isTestSource: isTestSourcePath(fsPath, mod),
+          cwd: mod?.rootDir ?? ws!.projectRoot,
+          console: consoleMode,
+          noDebug: false,
+          name: `Debug ${simpleClass} (Gradle)`,
+        });
+        return;
+      }
+
+      if (!ws) {
+        const action = await vscode.window.showWarningMessage(
+          `KB Kotlin: Direct debugging is not supported for standalone .kt files (${path.basename(fsPath)}). Use a Gradle project for Kotlin debugging, or run this file without debugging.`,
+          'Run Without Debugging'
+        );
+        if (action === 'Run Without Debugging') {
+          await vscode.commands.executeCommand('kb.kotlin.runMain', fileUri);
+        }
+        return;
+      }
+
+      await vscode.debug.startDebugging(folder, {
+        type: JAVA_DEBUG_TYPE,
+        request: 'launch',
+        name: `Debug ${simpleClass}`,
+        mainClass,
+        projectName: mod?.name,
+        cwd: mod?.rootDir ?? ws?.projectRoot ?? path.dirname(fsPath),
+        console: consoleMode,
+        __fileUri: fileUri,
       });
     }),
     ...JAVA_DEBUG_TYPES.flatMap((debugType) => [

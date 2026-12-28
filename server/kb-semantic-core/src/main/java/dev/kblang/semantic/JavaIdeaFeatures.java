@@ -33,12 +33,17 @@ import org.eclipse.lsp4j.SelectionRange;
 import org.eclipse.lsp4j.SymbolKind;
 import org.eclipse.lsp4j.TypeHierarchyItem;
 
+import javax.lang.model.element.AnnotationMirror;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
+import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
+import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileObject;
@@ -48,9 +53,11 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Implements IDEA-parity Java LSP features: {@code documentHighlight}, {@code selectionRange},
@@ -552,6 +559,23 @@ public final class JavaIdeaFeatures {
         }
     }
 
+    private static final Set<String> JUNIT_TEST_ANNOTATION_FQNS = Set.of(
+            "org.junit.jupiter.api.Test",
+            "org.junit.jupiter.params.ParameterizedTest",
+            "org.junit.jupiter.api.RepeatedTest",
+            "org.junit.jupiter.api.TestFactory",
+            "org.junit.jupiter.api.TestTemplate",
+            "org.junit.Test"
+    );
+
+    private static final Set<String> JUNIT_TEST_ANNOTATION_SIMPLE_NAMES = Set.of(
+            "Test",
+            "ParameterizedTest",
+            "RepeatedTest",
+            "TestFactory",
+            "TestTemplate"
+    );
+
     public static List<CodeLens> codeLens(JavaCompilerEngine engine, URI fileUri) {
         URI normalized = JavaCompilerEngine.normalizeUriPublic(fileUri);
         try (JavaCompilerEngine.AnalysisSession session = engine.openSession(normalized)) {
@@ -560,32 +584,194 @@ public final class JavaIdeaFeatures {
             if (unit == null) return List.of();
             LineMap lm = unit.getLineMap();
             List<CodeLens> lenses = new ArrayList<>();
+            Map<TypeElement, ClassTree> classTrees = new LinkedHashMap<>();
+            Set<TypeElement> testClasses = new LinkedHashSet<>();
+
+            boolean hasNonJunitTestImport = hasConflictingTestAnnotationImport(unit);
 
             new TreePathScanner<Void, Void>() {
+                @Override
+                public Void visitClass(ClassTree node, Void unused) {
+                    Element el = session.trees().getElement(getCurrentPath());
+                    if (el instanceof TypeElement typeEl) {
+                        classTrees.put(typeEl, node);
+                    }
+                    return super.visitClass(node, unused);
+                }
+
                 @Override
                 public Void visitMethod(MethodTree node, Void unused) {
                     Element el = session.trees().getElement(getCurrentPath());
                     if (el instanceof ExecutableElement exec
-                            && "main".equals(exec.getSimpleName().toString())
-                            && exec.getModifiers().contains(Modifier.PUBLIC)
-                            && exec.getModifiers().contains(Modifier.STATIC)
                             && exec.getEnclosingElement() instanceof TypeElement owner) {
-                        Range r = JavaCompilerEngine.toRangePublic(unit, node, session.positions(), lm);
-                        Command runCmd = new Command("$(play) Run", "kb.java.runMain",
-                                List.of(normalized.toString(), owner.getQualifiedName().toString()));
-                        Command debugCmd = new Command("$(debug-alt) Debug", "kb.java.debugMain",
-                                List.of(normalized.toString(), owner.getQualifiedName().toString()));
-                        lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
-                        lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
+                        if (isJavaMainMethod(exec, owner)) {
+                            Range r = JavaCompilerEngine.toRangePublic(unit, node, session.positions(), lm);
+                            String ownerName = resolveBinaryClassName(session, owner);
+                            Command runCmd = new Command("$(play) Run", "kb.java.runMain",
+                                    List.of(normalized.toString(), ownerName));
+                            Command debugCmd = new Command("$(debug-alt) Debug", "kb.java.debugMain",
+                                    List.of(normalized.toString(), ownerName));
+                            lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
+                            lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
+                        } else if (isJunitTestMethod(exec, node, owner, hasNonJunitTestImport)) {
+                            Range r = JavaCompilerEngine.toRangePublic(unit, node, session.positions(), lm);
+                            String ownerName = resolveBinaryClassName(session, owner);
+                            String methodName = exec.getSimpleName().toString();
+                            Command runCmd = new Command("$(play) Run Test", "kb.java.runTest",
+                                    List.of(normalized.toString(), ownerName, methodName));
+                            Command debugCmd = new Command("$(debug-alt) Debug Test", "kb.java.debugTest",
+                                    List.of(normalized.toString(), ownerName, methodName));
+                            lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
+                            lenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
+                            markTestClassAndEnclosing(owner, testClasses);
+                        }
                     }
                     return super.visitMethod(node, unused);
                 }
             }.scan(unit, null);
 
+            List<CodeLens> classLenses = new ArrayList<>();
+            for (TypeElement testClass : testClasses) {
+                ClassTree node = classTrees.get(testClass);
+                if (node == null || !isRunnableTestClass(testClass)) {
+                    continue;
+                }
+                Range r = JavaCompilerEngine.toRangePublic(unit, node, session.positions(), lm);
+                String className = resolveBinaryClassName(session, testClass);
+                Command runCmd = new Command("$(play) Run Tests", "kb.java.runTest",
+                        List.of(normalized.toString(), className));
+                Command debugCmd = new Command("$(debug-alt) Debug Tests", "kb.java.debugTest",
+                        List.of(normalized.toString(), className));
+                classLenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), runCmd, null));
+                classLenses.add(new CodeLens(new Range(r.getStart(), r.getStart()), debugCmd, null));
+            }
+            if (!classLenses.isEmpty()) {
+                classLenses.addAll(lenses);
+                return classLenses;
+            }
+
             return lenses;
         } catch (Exception e) {
             return List.of();
         }
+    }
+
+    private static String resolveBinaryClassName(JavaCompilerEngine.AnalysisSession session, TypeElement owner) {
+        try {
+            return session.elements().getBinaryName(owner).toString();
+        } catch (Exception ignored) {
+            return owner.getQualifiedName().toString();
+        }
+    }
+
+    private static boolean isJavaMainMethod(ExecutableElement exec, TypeElement owner) {
+        if (!"main".equals(exec.getSimpleName().toString())) {
+            return false;
+        }
+        if (exec.getReturnType() == null || exec.getReturnType().getKind() != TypeKind.VOID) {
+            return false;
+        }
+        if (!exec.getTypeParameters().isEmpty()) {
+            return false;
+        }
+        Set<Modifier> mods = exec.getModifiers();
+        if (mods.contains(Modifier.PRIVATE) || mods.contains(Modifier.ABSTRACT)) {
+            return false;
+        }
+
+        List<? extends VariableElement> params = exec.getParameters();
+        boolean hasStringArrayParam = params.size() == 1 && isStringArrayType(params.get(0).asType());
+        boolean hasNoParams = params.isEmpty();
+        if (!hasStringArrayParam && !hasNoParams) {
+            return false;
+        }
+
+        if (mods.contains(Modifier.STATIC)) {
+            if (mods.contains(Modifier.PUBLIC) && hasStringArrayParam) {
+                return true;
+            }
+            return owner.getKind() == ElementKind.CLASS && !owner.getModifiers().contains(Modifier.ABSTRACT);
+        }
+
+        // Java 21+ instance main method (JEP 445 / 463 / 477 / 495 / 512)
+        return owner.getKind() == ElementKind.CLASS
+                && owner.getNestingKind() == NestingKind.TOP_LEVEL
+                && !owner.getModifiers().contains(Modifier.ABSTRACT);
+    }
+
+    private static boolean isStringArrayType(TypeMirror mirror) {
+        if (!(mirror instanceof ArrayType arr)) {
+            return false;
+        }
+        TypeMirror comp = arr.getComponentType();
+        if (comp instanceof DeclaredType dt && dt.asElement() instanceof TypeElement te) {
+            return "java.lang.String".equals(te.getQualifiedName().toString());
+        }
+        return false;
+    }
+
+    private static boolean isRunnableTestClass(TypeElement type) {
+        return type.getKind() == ElementKind.CLASS && !type.getModifiers().contains(Modifier.ABSTRACT);
+    }
+
+    private static void markTestClassAndEnclosing(TypeElement owner, Set<TypeElement> testClasses) {
+        TypeElement cur = owner;
+        while (cur != null) {
+            if (isRunnableTestClass(cur)) {
+                testClasses.add(cur);
+            }
+            Element enc = cur.getEnclosingElement();
+            cur = enc instanceof TypeElement te ? te : null;
+        }
+    }
+
+    private static boolean hasConflictingTestAnnotationImport(CompilationUnitTree unit) {
+        for (ImportTree imp : unit.getImports()) {
+            if (imp.isStatic()) continue;
+            String qid = imp.getQualifiedIdentifier().toString();
+            if (qid.endsWith(".Test") && !JUNIT_TEST_ANNOTATION_FQNS.contains(qid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isJunitTestMethod(
+            ExecutableElement exec,
+            MethodTree node,
+            TypeElement owner,
+            boolean hasConflictingTestImport
+    ) {
+        if (!isRunnableTestClass(owner)) {
+            return false;
+        }
+        Set<Modifier> mods = exec.getModifiers();
+        if (mods.contains(Modifier.PRIVATE) || mods.contains(Modifier.STATIC) || mods.contains(Modifier.ABSTRACT)) {
+            return false;
+        }
+        for (AnnotationMirror am : exec.getAnnotationMirrors()) {
+            DeclaredType at = am.getAnnotationType();
+            if (at != null && at.asElement() instanceof TypeElement te) {
+                String fqn = te.getQualifiedName().toString();
+                if (JUNIT_TEST_ANNOTATION_FQNS.contains(fqn)) {
+                    return true;
+                }
+                if (te.asType().getKind() == TypeKind.ERROR
+                        && !hasConflictingTestImport
+                        && JUNIT_TEST_ANNOTATION_SIMPLE_NAMES.contains(te.getSimpleName().toString())) {
+                    return true;
+                }
+            }
+        }
+        if (node.getModifiers() != null && !hasConflictingTestImport) {
+            for (var ann : node.getModifiers().getAnnotations()) {
+                String raw = ann.getAnnotationType().toString();
+                if (JUNIT_TEST_ANNOTATION_FQNS.contains(raw)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void addFold(

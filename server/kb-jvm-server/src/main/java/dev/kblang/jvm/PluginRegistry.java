@@ -10,7 +10,6 @@ import dev.kblang.api.plugin.SharedDecompiler;
 import dev.kblang.api.plugin.SharedJarIndex;
 import dev.kblang.api.plugin.VineflowerSharedDecompiler;
 import dev.kblang.api.plugin.VirtualJavaStub;
-import dev.kblang.api.rpc.RegisterLanguagePluginParams;
 import org.eclipse.lsp4j.DidOpenTextDocumentParams;
 import org.eclipse.lsp4j.InitializeParams;
 import org.eclipse.lsp4j.Location;
@@ -18,11 +17,7 @@ import org.eclipse.lsp4j.TextDocumentItem;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageClientAware;
 
-import java.io.IOException;
 import java.net.URI;
-import java.net.URL;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
@@ -30,13 +25,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Supplier;
-import java.util.stream.Stream;
 
 /**
  * Manages built-in Java &amp; Kotlin language modules (with lazy in-process initialization),
@@ -46,19 +39,14 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
 
     private static final class RegisteredPlugin {
         final String id;
-        final Path pluginDir;
-        final String mainClass;
         final Set<String> languages;
         final Set<String> extensions;
         final Set<String> uriSchemes;
         final Supplier<LanguagePlugin> factory;
-        volatile PluginClassLoader classLoader;
         volatile LanguagePlugin instance;
 
         RegisteredPlugin(
                 String id,
-                Path pluginDir,
-                String mainClass,
                 Set<String> languages,
                 Set<String> extensions,
                 Set<String> uriSchemes,
@@ -66,8 +54,6 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
                 LanguagePlugin preloaded
         ) {
             this.id = id;
-            this.pluginDir = pluginDir;
-            this.mainClass = mainClass;
             this.languages = languages;
             this.extensions = extensions;
             this.uriSchemes = uriSchemes;
@@ -121,8 +107,6 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
     public void registerInProcess(LanguagePlugin plugin) {
         RegisteredPlugin rp = new RegisteredPlugin(
                 plugin.id(),
-                null,
-                plugin.getClass().getName(),
                 new LinkedHashSet<>(plugin.supportedLanguageIds()),
                 new LinkedHashSet<>(plugin.supportedExtensions()),
                 new LinkedHashSet<>(plugin.supportedUriSchemes()),
@@ -152,12 +136,6 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
             } catch (Exception ignored) {
             }
         }
-        if (previous.classLoader != null) {
-            try {
-                previous.classLoader.close();
-            } catch (IOException ignored) {
-            }
-        }
     }
 
     public void registerBuiltin(
@@ -180,41 +158,10 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
         for (String s : uriSchemes) {
             if (s != null && !s.isBlank()) schemes.add(s.toLowerCase(Locale.ROOT));
         }
-        RegisteredPlugin rp = new RegisteredPlugin(id, null, null, langs, exts, schemes, factory, null);
+        RegisteredPlugin rp = new RegisteredPlugin(id, langs, exts, schemes, factory, null);
         RegisteredPlugin previous = plugins.put(id, rp);
         closePreviousPlugin(previous);
         if (!lazy) {
-            ensureLoaded(rp);
-        }
-    }
-
-    public void register(RegisterLanguagePluginParams params) {
-        if (params == null || params.getPluginId() == null || params.getPluginId().isBlank()) {
-            throw new IllegalArgumentException("pluginId is required");
-        }
-        Path dir = params.getPluginDir() != null && !params.getPluginDir().isBlank()
-                ? Path.of(params.getPluginDir()).toAbsolutePath().normalize()
-                : null;
-        Set<String> langs = new LinkedHashSet<>();
-        for (String l : params.getLanguages()) {
-            if (l != null && !l.isBlank()) langs.add(l.toLowerCase(Locale.ROOT));
-        }
-        Set<String> exts = new LinkedHashSet<>();
-        for (String e : params.getExtensions()) {
-            if (e != null && !e.isBlank()) exts.add(e.toLowerCase(Locale.ROOT));
-        }
-        Set<String> schemes = new LinkedHashSet<>();
-        for (String s : params.getUriSchemes()) {
-            if (s != null && !s.isBlank()) schemes.add(s.toLowerCase(Locale.ROOT));
-        }
-        RegisteredPlugin rp = new RegisteredPlugin(
-                params.getPluginId(), dir, params.getMainClass(), langs, exts, schemes, null, null
-        );
-        RegisteredPlugin previous = plugins.put(rp.id, rp);
-        closePreviousPlugin(previous);
-        System.err.println("[kb-jvm-server] Registered plugin '" + rp.id + "' (lazy=" + params.isLazy()
-                + ", langs=" + langs + ", exts=" + exts + ")");
-        if (!params.isLazy()) {
             ensureLoaded(rp);
         }
     }
@@ -357,12 +304,6 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
                     System.err.println("[kb-jvm-server] close error for " + rp.id + ": " + e.getMessage());
                 }
             }
-            if (rp.classLoader != null) {
-                try {
-                    rp.classLoader.close();
-                } catch (IOException ignored) {
-                }
-            }
         }
         for (ExecutorService exec : executors.values()) {
             exec.shutdownNow();
@@ -380,42 +321,25 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
             if (rp.instance != null) {
                 return rp.instance;
             }
-            PluginClassLoader loader = null;
+            if (rp.factory == null) {
+                return null;
+            }
             LanguagePlugin loaded = null;
             try {
                 long t0 = System.nanoTime();
-                if (rp.factory != null) {
-                    loaded = rp.factory.get();
-                    initializeLoadedPlugin(loaded);
-                    rp.instance = loaded;
-                    long ms = (System.nanoTime() - t0) / 1_000_000;
-                    System.err.println("[kb-jvm-server] Initialized built-in module '" + rp.id + "' in " + ms + "ms");
-                    return loaded;
-                }
-                URL[] urls = collectJarUrls(rp.pluginDir);
-                loader = new PluginClassLoader(
-                        "kb-plugin-" + rp.id, urls, PluginRegistry.class.getClassLoader()
-                );
-                loaded = instantiatePlugin(loader, rp.mainClass);
+                loaded = rp.factory.get();
                 initializeLoadedPlugin(loaded);
-                rp.classLoader = loader;
                 rp.instance = loaded;
                 long ms = (System.nanoTime() - t0) / 1_000_000;
-                System.err.println("[kb-jvm-server] Loaded plugin '" + rp.id + "' in " + ms + "ms (" + urls.length + " JARs)");
+                System.err.println("[kb-jvm-server] Initialized built-in module '" + rp.id + "' in " + ms + "ms");
                 return loaded;
             } catch (Exception e) {
-                System.err.println("[kb-jvm-server] Failed to load plugin '" + rp.id + "': " + e.getMessage());
+                System.err.println("[kb-jvm-server] Failed to initialize built-in module '" + rp.id + "': " + e.getMessage());
                 e.printStackTrace(System.err);
                 if (loaded != null) {
                     try {
                         loaded.close();
                     } catch (Exception ignored) {
-                    }
-                }
-                if (loader != null) {
-                    try {
-                        loader.close();
-                    } catch (IOException ignored) {
                     }
                 }
                 return null;
@@ -449,36 +373,6 @@ public final class PluginRegistry implements HostServices, CrossLanguageBridge {
                 );
             }
         }
-    }
-
-    private static URL[] collectJarUrls(Path pluginDir) throws IOException {
-        if (pluginDir == null || !Files.isDirectory(pluginDir)) {
-            throw new IOException("Plugin directory not found: " + pluginDir);
-        }
-        Path libDir = Files.isDirectory(pluginDir.resolve("lib")) ? pluginDir.resolve("lib") : pluginDir;
-        try (Stream<Path> stream = Files.list(libDir)) {
-            List<URL> urls = new ArrayList<>();
-            stream.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().endsWith(".jar"))
-                    .forEach(p -> {
-                        try {
-                            urls.add(p.toUri().toURL());
-                        } catch (Exception ignored) {
-                        }
-                    });
-            return urls.toArray(URL[]::new);
-        }
-    }
-
-    private static LanguagePlugin instantiatePlugin(ClassLoader loader, String explicitClass) throws Exception {
-        if (explicitClass != null && !explicitClass.isBlank()) {
-            Class<?> clazz = Class.forName(explicitClass, true, loader);
-            return (LanguagePlugin) clazz.getDeclaredConstructor().newInstance();
-        }
-        ServiceLoader<LanguagePlugin> sl = ServiceLoader.load(LanguagePlugin.class, loader);
-        return sl.findFirst().orElseThrow(
-                () -> new IllegalStateException("No LanguagePlugin provider found via ServiceLoader")
-        );
     }
 
     @Override

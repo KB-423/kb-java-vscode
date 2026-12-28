@@ -32,6 +32,18 @@ export type GradleNode =
   | { kind: 'sourcesFolder'; module: ModuleInfo }
   | { kind: 'sourceRoot'; dirPath: string; isTest: boolean };
 
+function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function findRootModule(context: WorkspaceContext): ModuleInfo | undefined {
+  const rootKey = normalizePathKey(context.projectRoot);
+  return context.modules.find(
+    (m) => Boolean(m.rootDir) && normalizePathKey(m.rootDir) === rootKey
+  );
+}
+
 function dependencyKey(dep: DependencyInfo): string {
   return [dep.groupId, dep.artifactId, dep.version, dep.jarPath ?? ''].join(':');
 }
@@ -238,8 +250,11 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
   getTreeItem(element: GradleNode): vscode.TreeItem {
     switch (element.kind) {
       case 'workspace': {
+        const rootModule = findRootModule(element.context);
+        const dirName = path.basename(element.context.projectRoot);
+        const label = rootModule?.name?.trim() || dirName;
         const item = new vscode.TreeItem(
-          path.basename(element.context.projectRoot),
+          label,
           vscode.TreeItemCollapsibleState.Expanded
         );
         if (element.context.stale) {
@@ -262,7 +277,7 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
             new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'))
           );
         } else {
-          item.description = this.offlineMode ? 'Gradle (--offline)' : 'Gradle';
+          item.description = this.offlineMode ? `${dirName} · --offline` : dirName;
           item.tooltip = element.context.projectRoot;
           item.iconPath = this.customIcon('gradle', new vscode.ThemeIcon('project'));
         }
@@ -307,8 +322,7 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
         return item;
       }
       case 'tasksFolder': {
-        const label = element.isRoot ? 'Tasks (Global)' : 'Tasks';
-        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
+        const item = new vscode.TreeItem('Tasks', vscode.TreeItemCollapsibleState.Collapsed);
         item.description = `${this.countTasksForFolder(element)}`;
         item.iconPath = this.customIcon('taskGroup', new vscode.ThemeIcon('checklist'));
         return item;
@@ -424,10 +438,15 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
     }
     switch (element.kind) {
       case 'workspace': {
-        const rootNorm = path.resolve(element.context.projectRoot);
-        const rootModule =
-          element.context.modules.find((m) => path.resolve(m.rootDir) === rootNorm) ??
-          element.context.modules[0];
+        const rootModule = findRootModule(element.context);
+        const subModules = rootModule
+          ? element.context.modules.filter((m) => m !== rootModule)
+          : element.context.modules;
+        const taskSourceModule = rootModule ?? element.context.modules[0];
+        const hasAnyTasks = Boolean(
+          (taskSourceModule?.tasks?.length ?? 0) > 0 ||
+          element.context.modules.some((m) => (m.tasks?.length ?? 0) > 0)
+        );
         const children: GradleNode[] = [];
         if (element.context.stale && element.context.modules.length === 0) {
           children.push({
@@ -435,15 +454,31 @@ export class GradleTreeProvider implements vscode.TreeDataProvider<GradleNode> {
             context: element.context,
           });
         }
-        if (rootModule && rootModule.tasks && rootModule.tasks.length > 0) {
+        if (taskSourceModule && hasAnyTasks) {
           children.push({
             kind: 'tasksFolder',
             context: element.context,
-            module: rootModule,
+            module: taskSourceModule,
             isRoot: true,
           });
         }
-        for (const module of element.context.modules) {
+        if (rootModule) {
+          const isSingleModule = subModules.length === 0;
+          if (
+            isSingleModule ||
+            dependencyCount(rootModule) > 0 ||
+            (rootModule.diagnostics?.length ?? 0) > 0
+          ) {
+            children.push({ kind: 'depsFolder', module: rootModule });
+          }
+          if (
+            isSingleModule ||
+            rootModule.sourceRoots.length + rootModule.testSourceRoots.length > 0
+          ) {
+            children.push({ kind: 'sourcesFolder', module: rootModule });
+          }
+        }
+        for (const module of subModules) {
           children.push({ kind: 'module', context: element.context, module });
         }
         return children;

@@ -630,8 +630,9 @@ final class GroovyScriptAnalyzer {
                     found = true;
                     return uri;
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
                 readFailed = true;
+                System.err.println("[kb-gradle-server] Failed to inspect JAR " + jarPath + " for " + internalPath + ": " + e.getMessage());
             }
             if (!found && !readFailed) {
                 RESOLVED_API_CACHE.put(cacheKey, "");

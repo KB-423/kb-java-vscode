@@ -1,11 +1,14 @@
 import groovy.json.JsonOutput
 import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
+import org.gradle.api.artifacts.component.ComponentIdentifier
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.artifacts.result.UnresolvedDependencyResult
 import org.gradle.api.tasks.SourceSet
 import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.jvm.JvmLibrary
+import org.gradle.language.base.artifact.SourcesArtifact
 import org.gradle.tooling.provider.model.ToolingModelBuilder
 import org.gradle.tooling.provider.model.ToolingModelBuilderRegistry
 
@@ -178,6 +181,8 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
             project.extensions.findByName('android') != null
 
         def configurationsOut = []
+        boolean shouldDownloadSources = Boolean.parseBoolean(String.valueOf(project.findProperty('kb.downloadSources') ?: 'false'))
+        Set<ComponentIdentifier> resolvedModules = shouldDownloadSources ? new LinkedHashSet<>() : null
         project.configurations.each { Configuration configuration ->
             if (!configuration.canBeResolved) {
                 return
@@ -200,8 +205,20 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
             configurationsOut << resolveConfiguration(
                 configuration,
                 binding?.sourceSet,
-                binding?.role ?: 'CUSTOM'
+                binding?.role ?: 'CUSTOM',
+                resolvedModules
             )
+        }
+
+        if (shouldDownloadSources && resolvedModules != null && !resolvedModules.isEmpty()) {
+            try {
+                project.dependencies.createArtifactResolutionQuery()
+                    .forComponents(resolvedModules)
+                    .withArtifacts(JvmLibrary, SourcesArtifact)
+                    .execute()
+            } catch (Exception e) {
+                System.err.println("[kb-gradle-server] SourcesArtifact download failed for ${project.path}: ${e.message}")
+            }
         }
 
         def payload = [
@@ -308,7 +325,8 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
     private static Map resolveConfiguration(
         Configuration configuration,
         String sourceSet,
-        String role
+        String role,
+        Set<ComponentIdentifier> resolvedModules
     ) {
         def entries = []
         def unresolved = []
@@ -344,6 +362,9 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
                         version: component.version,
                         file: artifact.file?.absolutePath
                     ]
+                    if (resolvedModules != null) {
+                        resolvedModules.add(component)
+                    }
                 } else {
                     entries << [
                         kind: 'FILE',

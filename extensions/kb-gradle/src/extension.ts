@@ -23,15 +23,18 @@ import {
   GradleMainLaunchPlan,
   GradleMainLaunchRequest,
   GradleRunnerHelpers,
+  GradleTestLaunchRequest,
   killProcessTree,
   launchMainWithGradle,
   prepareMainLaunch,
+  prepareTestLaunch,
   registerGradleInlineRunAdapter,
 } from './gradleRunner';
 
 export interface KbGradleExtensionApi {
   readonly apiVersion: number;
   prepareMainLaunch(request: GradleMainLaunchRequest): Promise<GradleMainLaunchPlan>;
+  prepareTestLaunch(request: GradleTestLaunchRequest): Promise<GradleMainLaunchPlan>;
 }
 
 interface GradleImportParams {
@@ -43,6 +46,7 @@ interface GradleImportParams {
   vmOptions?: string;
   properties?: Record<string, string>;
   offline?: boolean;
+  downloadSources?: boolean;
 }
 
 const GRADLE_FILES = ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'];
@@ -73,12 +77,14 @@ let gradleImportInFlight: Promise<void> | undefined;
 let pendingGradleImportOptions: {
   forceRefresh?: boolean;
   syncOnline?: boolean;
+  downloadSources?: boolean;
   targetDirs: Set<string> | null;
 } | undefined;
 let syncPromptVisible = false;
 let staleToastVisible = false;
 const GRADLE_CONFIG_KEYS = [
   'kb.gradle.projectPaths',
+  'kb.gradle.ignoredProjects',
   'kb.gradle.javaHome',
   'kb.gradle.gradleHome',
   'kb.gradle.gradleUserHome',
@@ -395,10 +401,30 @@ function moduleLanguages(module: WorkspaceContext['modules'][number]): ModuleLan
   return languages.length > 0 ? languages : ['java'];
 }
 
+function resolveIgnoredProjectDirs(): Set<string> {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  const cfg = getGradleConfig();
+  const rawList = cfg.get<string[]>('ignoredProjects', []);
+  const ignored = new Set<string>();
+  for (const raw of rawList ?? []) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (path.isAbsolute(trimmed)) {
+      ignored.add(normalizeForCompare(trimmed));
+    } else {
+      for (const folder of folders) {
+        ignored.add(normalizeForCompare(path.resolve(folder.uri.fsPath, trimmed)));
+      }
+    }
+  }
+  return ignored;
+}
+
 function resolveConfiguredProjectDirs(): string[] {
   const folders = vscode.workspace.workspaceFolders ?? [];
   const cfg = getGradleConfig();
   const configuredPaths = cfg.get<string[]>('projectPaths', []);
+  const ignoredDirs = resolveIgnoredProjectDirs();
   const resolved = new Set<string>();
 
   if (configuredPaths && configuredPaths.length > 0) {
@@ -408,13 +434,14 @@ function resolveConfiguredProjectDirs(): string[] {
         continue;
       }
       if (path.isAbsolute(trimmed)) {
-        if (isGradleFolder(trimmed)) {
-          resolved.add(path.resolve(trimmed));
+        const abs = path.resolve(trimmed);
+        if (isGradleFolder(abs) && !ignoredDirs.has(normalizeForCompare(abs))) {
+          resolved.add(abs);
         }
       } else {
         for (const folder of folders) {
           const candidate = path.resolve(folder.uri.fsPath, trimmed);
-          if (isGradleFolder(candidate)) {
+          if (isGradleFolder(candidate) && !ignoredDirs.has(normalizeForCompare(candidate))) {
             resolved.add(candidate);
           }
         }
@@ -424,8 +451,9 @@ function resolveConfiguredProjectDirs(): string[] {
   }
 
   for (const folder of folders) {
-    if (isGradleFolder(folder.uri.fsPath)) {
-      resolved.add(path.resolve(folder.uri.fsPath));
+    const abs = path.resolve(folder.uri.fsPath);
+    if (isGradleFolder(abs) && !ignoredDirs.has(normalizeForCompare(abs))) {
+      resolved.add(abs);
     }
   }
   return Array.from(resolved);
@@ -663,6 +691,12 @@ function runGradleCommand(
   if (treeProvider.isOfflineMode() || cfg.get<boolean>('offline', false)) {
     args.push('--offline');
   }
+  const hasExplicitSkipOrTestTask =
+    taskArgs.includes('-x') ||
+    taskArgs.some((t) => /(?:^|:)(?:test|check|connectedAndroidTest)$/i.test(t));
+  if (cfg.get<boolean>('skipTests', false) && !hasExplicitSkipOrTestTask) {
+    args.push('-x', 'test');
+  }
 
   clearOutputIfConfigured(output);
   output.show(true);
@@ -733,7 +767,12 @@ async function executeCustomTask(
   let targetRoot = workspaces[0].projectRoot;
   if (workspaces.length > 1) {
     const picked = await vscode.window.showQuickPick(
-      workspaces.map((w) => ({ label: path.basename(w.projectRoot), description: w.projectRoot, root: w.projectRoot })),
+      workspaces.map((w) => {
+        const rootKey = path.resolve(w.projectRoot);
+        const rootModule = w.modules.find((m) => m.rootDir && path.resolve(m.rootDir) === rootKey);
+        const label = rootModule?.name?.trim() || path.basename(w.projectRoot);
+        return { label, description: w.projectRoot, root: w.projectRoot };
+      }),
       { placeHolder: 'Select Gradle project' }
     );
     if (!picked) {
@@ -840,11 +879,58 @@ function createFailedWorkspaceFallback(dir: string, errMsg: string): WorkspaceCo
   };
 }
 
+async function ignoreGradleProject(
+  node: GradleNode | undefined,
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: GradleTreeProvider
+): Promise<void> {
+  if (!node || node.kind !== 'workspace') {
+    return;
+  }
+  const targetDir = path.resolve(node.context.projectRoot);
+  const cfg = getGradleConfig();
+  const current = cfg.get<string[]>('ignoredProjects', []);
+  const next = Array.from(new Set([...(current ?? []), targetDir]));
+  await cfg.update('ignoredProjects', next, vscode.ConfigurationTarget.Workspace);
+  output.appendLine(`[KB Gradle] Ignored project: ${targetDir}`);
+  void vscode.window.showInformationMessage(`KB Gradle: Ignored ${path.basename(targetDir)}`);
+  await importAllGradleFolders(context, output, treeProvider);
+}
+
+async function unignoreGradleProject(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  treeProvider: GradleTreeProvider
+): Promise<void> {
+  const cfg = getGradleConfig();
+  const current = cfg.get<string[]>('ignoredProjects', []);
+  if (!current || current.length === 0) {
+    void vscode.window.showInformationMessage('KB Gradle: No ignored Gradle projects.');
+    return;
+  }
+  const picked = await vscode.window.showQuickPick(
+    current.map((entry) => ({
+      label: path.basename(entry) || entry,
+      description: entry,
+      raw: entry,
+    })),
+    { placeHolder: 'Select Gradle project to unignore' }
+  );
+  if (!picked) {
+    return;
+  }
+  const next = current.filter((entry) => entry !== picked.raw);
+  await cfg.update('ignoredProjects', next, vscode.ConfigurationTarget.Workspace);
+  output.appendLine(`[KB Gradle] Unignored project: ${picked.raw}`);
+  await importAllGradleFolders(context, output, treeProvider, { forceRefresh: true });
+}
+
 async function importAllGradleFolders(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   treeProvider: GradleTreeProvider,
-  options: { forceRefresh?: boolean; syncOnline?: boolean; targetDirs?: string[] } = {}
+  options: { forceRefresh?: boolean; syncOnline?: boolean; downloadSources?: boolean; targetDirs?: string[] } = {}
 ): Promise<void> {
   const incomingTargets =
     options.targetDirs && options.targetDirs.length > 0
@@ -862,6 +948,7 @@ async function importAllGradleFolders(
     pendingGradleImportOptions = {
       forceRefresh: Boolean(pendingGradleImportOptions?.forceRefresh || options.forceRefresh),
       syncOnline: Boolean(pendingGradleImportOptions?.syncOnline || options.syncOnline),
+      downloadSources: Boolean(pendingGradleImportOptions?.downloadSources || options.downloadSources),
       targetDirs: mergedTargets,
     };
     return gradleImportInFlight;
@@ -875,6 +962,7 @@ async function importAllGradleFolders(
       await importAllGradleFolders(context, output, treeProvider, {
         forceRefresh: next.forceRefresh,
         syncOnline: next.syncOnline,
+        downloadSources: next.downloadSources,
         targetDirs: next.targetDirs ? Array.from(next.targetDirs) : undefined,
       });
     }
@@ -886,7 +974,7 @@ async function runGradleImportOnce(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   treeProvider: GradleTreeProvider,
-  options: { forceRefresh?: boolean; syncOnline?: boolean; targetDirs?: string[] } = {}
+  options: { forceRefresh?: boolean; syncOnline?: boolean; downloadSources?: boolean; targetDirs?: string[] } = {}
 ): Promise<void> {
   if (options.forceRefresh === true) {
     output.show(true);
@@ -1011,6 +1099,7 @@ async function runGradleImportOnce(
           vmOptions: vmOptions || undefined,
           properties: Object.keys(properties).length > 0 ? properties : undefined,
           offline,
+          downloadSources: options.downloadSources ?? false,
         };
         output.appendLine(`Importing Gradle project: ${dir}`);
         const wsCtx = await conn.sendRequest<WorkspaceContext>('kb/importProject', params);
@@ -1381,6 +1470,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
         `KB Gradle: Offline mode (--offline) ${next ? 'enabled' : 'disabled'}`
       );
     }),
+    vscode.commands.registerCommand('kb.gradle.toggleSkipTests', async () => {
+      const cfg = getGradleConfig();
+      const next = !cfg.get<boolean>('skipTests', false);
+      output.appendLine(`\n[KB Gradle] Toggle skipTests -> ${next}`);
+      await cfg.update('skipTests', next, vscode.ConfigurationTarget.Workspace);
+      void vscode.window.showInformationMessage(
+        `KB Gradle: Skip tests (-x test) ${next ? 'enabled' : 'disabled'}`
+      );
+    }),
+    vscode.commands.registerCommand('kb.gradle.downloadSources', () =>
+      importAllGradleFolders(context, output, treeProvider, {
+        forceRefresh: true,
+        syncOnline: true,
+        downloadSources: true,
+      })
+    ),
+    vscode.commands.registerCommand('kb.gradle.ignoreProject', (node: GradleNode) =>
+      ignoreGradleProject(node, context, output, treeProvider)
+    ),
+    vscode.commands.registerCommand('kb.gradle.unignoreProject', () =>
+      unignoreGradleProject(context, output, treeProvider)
+    ),
+    vscode.commands.registerCommand('kb.gradle.collapseAll', async () => {
+      try {
+        await vscode.commands.executeCommand(
+          'workbench.actions.treeView.kbGradleProjects.collapseAll'
+        );
+      } catch {
+        // ignore if view not visible
+      }
+    }),
     vscode.commands.registerCommand('kb.gradle.openBuildFile', (node: GradleNode) =>
       openBuildFile(node)
     ),
@@ -1535,6 +1655,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
   return {
     apiVersion: 1,
     prepareMainLaunch: (request) => prepareMainLaunch(request, runnerHelpers),
+    prepareTestLaunch: (request) => prepareTestLaunch(request, runnerHelpers),
   };
 }
 

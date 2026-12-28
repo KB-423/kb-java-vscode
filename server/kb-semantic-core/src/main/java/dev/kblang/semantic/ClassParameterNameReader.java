@@ -6,6 +6,10 @@ import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.TreeScanner;
 
+import dev.kblang.api.inlay.BytecodeParameterNameParser;
+import dev.kblang.api.inlay.ParameterHintPolicy;
+import dev.kblang.api.inlay.SourceParameterNameParser;
+
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
@@ -55,9 +59,11 @@ final class ClassParameterNameReader {
 
     private static final int MAX_CLASS_CACHE = 2048;
     private final Map<String, Map<String, List<String>>> classCache = new ConcurrentHashMap<>();
+    private final Set<String> sourceLoadedClasses = ConcurrentHashMap.newKeySet();
 
     void clearCache() {
         classCache.clear();
+        sourceLoadedClasses.clear();
     }
 
     /**
@@ -92,12 +98,10 @@ final class ClassParameterNameReader {
         String binaryName = session.elements().getBinaryName(owner).toString();
         if (classCache.size() > MAX_CLASS_CACHE) {
             classCache.clear();
+            sourceLoadedClasses.clear();
         }
         Map<String, List<String>> methodMap = classCache.computeIfAbsent(binaryName,
-                bn -> loadParameterNamesForClass(session, jarSourceResolver, owner, bn));
-        if (methodMap.isEmpty()) {
-            return defaults;
-        }
+                bn -> loadBytecodeParameterNamesForClass(session, owner, bn));
 
         String methodName = exec.getKind() == ElementKind.CONSTRUCTOR
                 ? "<init>"
@@ -105,11 +109,28 @@ final class ClassParameterNameReader {
         String desc = toJvmDescriptor(exec, session.types(), session.elements());
         List<String> found = methodMap.get(methodName + desc);
         if (found == null) {
-            // Fallback key used by source-based extraction: simpleName#paramCount
             String simpleName = exec.getKind() == ElementKind.CONSTRUCTOR
                     ? owner.getSimpleName().toString()
                     : methodName;
-            found = methodMap.get(simpleName + "#" + params.size());
+            String typedSourceKey = buildTypedSourceKey(simpleName, params, session.types());
+            found = methodMap.get(typedSourceKey);
+            if (found == null) {
+                found = methodMap.get(simpleName + "#" + params.size());
+            }
+            // Interface abstract methods (e.g. List.add, Map.put) have no LocalVariableTable even when
+            // default/static methods on the same interface do: lazily load real -sources.jar / src.zip.
+            if (found == null && jarSourceResolver != null && sourceLoadedClasses.add(binaryName)) {
+                try {
+                    Optional<String> src = readRealSourceIfAvailable(session, jarSourceResolver, owner, binaryName);
+                    src.ifPresent(content -> methodMap.putAll(parseSourceParameterNames(content)));
+                } catch (Exception e) {
+                    System.err.println("[kb-java-server] Failed to read source parameter names for " + binaryName + ": " + e.getMessage());
+                }
+                found = methodMap.get(typedSourceKey);
+                if (found == null) {
+                    found = methodMap.get(simpleName + "#" + params.size());
+                }
+            }
         }
         if (found != null && found.size() == params.size()) {
             List<String> merged = new ArrayList<>(params.size());
@@ -123,36 +144,22 @@ final class ClassParameterNameReader {
     }
 
     static boolean isSyntheticArgName(String name) {
-        if (name == null || !name.startsWith("arg") || name.length() <= 3) {
-            return false;
-        }
-        for (int i = 3; i < name.length(); i++) {
-            if (!Character.isDigit(name.charAt(i))) {
-                return false;
-            }
-        }
-        return true;
+        return ParameterHintPolicy.isSyntheticParameterName(name);
     }
 
-    private Map<String, List<String>> loadParameterNamesForClass(
+    private Map<String, List<String>> loadBytecodeParameterNamesForClass(
             JavaCompilerEngine.AnalysisSession session,
-            JarSourceResolver jarSourceResolver,
             TypeElement owner,
             String binaryName
     ) {
-        Map<String, List<String>> result = new HashMap<>();
+        Map<String, List<String>> result = new ConcurrentHashMap<>();
         try {
-            // 1. Fast path: read bytecode LocalVariableTable / MethodParameters directly (<0.2ms)
             byte[] classBytes = readClassBytes(session, owner, binaryName);
             if (classBytes != null) {
                 result.putAll(parseBytecodeParameterNames(classBytes));
             }
-            // 2. Fallback: if bytecode had no debug info (e.g. compiled with -g:none), check real -sources.jar / src.zip
-            if (result.isEmpty() && jarSourceResolver != null) {
-                Optional<String> src = readRealSourceIfAvailable(session, jarSourceResolver, owner, binaryName);
-                src.ifPresent(content -> result.putAll(parseSourceParameterNames(content)));
-            }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            System.err.println("[kb-java-server] Failed to parse bytecode parameter names for " + binaryName + ": " + e.getMessage());
         }
         return result;
     }
@@ -232,261 +239,35 @@ final class ClassParameterNameReader {
      * {@code Code -> LocalVariableTable}. Key format: {@code methodName + descriptor}.
      */
     static Map<String, List<String>> parseBytecodeParameterNames(byte[] classBytes) throws IOException {
-        Map<String, List<String>> out = new HashMap<>();
-        DataInputStream in = new DataInputStream(new ByteArrayInputStream(classBytes));
-        if (in.readInt() != 0xCAFEBABE) {
-            return out;
-        }
-        in.readUnsignedShort(); // minor
-        in.readUnsignedShort(); // major
-
-        int cpCount = in.readUnsignedShort();
-        String[] utf8 = new String[cpCount];
-        for (int i = 1; i < cpCount; i++) {
-            int tag = in.readUnsignedByte();
-            switch (tag) {
-                case 1 -> utf8[i] = in.readUTF();
-                case 3, 4 -> in.skipBytes(4);
-                case 5, 6 -> {
-                    in.skipBytes(8);
-                    i++; // 8-byte constants occupy 2 CP slots
-                }
-                case 7, 8, 16, 19, 20 -> in.skipBytes(2);
-                case 9, 10, 11, 12, 17, 18 -> in.skipBytes(4);
-                case 15 -> in.skipBytes(3);
-                default -> {
-                    return out; // unknown constant pool tag
-                }
-            }
-        }
-
-        in.readUnsignedShort(); // access_flags
-        in.readUnsignedShort(); // this_class
-        in.readUnsignedShort(); // super_class
-
-        int interfacesCount = in.readUnsignedShort();
-        in.skipBytes(interfacesCount * 2);
-
-        int fieldsCount = in.readUnsignedShort();
-        for (int i = 0; i < fieldsCount; i++) {
-            in.skipBytes(6); // access, name, descriptor
-            skipAttributes(in);
-        }
-
-        int methodsCount = in.readUnsignedShort();
-        for (int i = 0; i < methodsCount; i++) {
-            int access = in.readUnsignedShort();
-            String name = utf8[in.readUnsignedShort()];
-            String desc = utf8[in.readUnsignedShort()];
-            int attrCount = in.readUnsignedShort();
-
-            boolean isStatic = (access & ACC_STATIC) != 0;
-            int[] paramSlots = computeParameterSlots(desc, isStatic);
-            String[] fromMethodParams = null;
-            String[] fromLvt = null;
-
-            for (int a = 0; a < attrCount; a++) {
-                String attrName = utf8[in.readUnsignedShort()];
-                int attrLen = in.readInt();
-                if ("MethodParameters".equals(attrName) && paramSlots.length > 0) {
-                    int count = in.readUnsignedByte();
-                    String[] names = new String[count];
-                    for (int p = 0; p < count; p++) {
-                        int nameIdx = in.readUnsignedShort();
-                        in.readUnsignedShort(); // param access flags
-                        if (nameIdx > 0 && nameIdx < utf8.length) {
-                            names[p] = utf8[nameIdx];
-                        }
-                    }
-                    if (count == paramSlots.length) {
-                        fromMethodParams = names;
-                    }
-                } else if ("Code".equals(attrName) && paramSlots.length > 0) {
-                    fromLvt = parseCodeAttributeForLvt(in, attrLen, utf8, paramSlots);
-                } else {
-                    skipFully(in, attrLen);
-                }
-            }
-
-            if (paramSlots.length > 0 && name != null && desc != null) {
-                String[] chosen = hasAnyValidName(fromMethodParams) ? fromMethodParams
-                        : (hasAnyValidName(fromLvt) ? fromLvt : null);
-                if (chosen != null) {
-                    List<String> list = new ArrayList<>(chosen.length);
-                    for (String n : chosen) {
-                        list.add(n);
-                    }
-                    out.put(name + desc, list);
-                }
-            }
-        }
-        return out;
-    }
-
-    private static String[] parseCodeAttributeForLvt(
-            DataInputStream in,
-            int attrLen,
-            String[] utf8,
-            int[] paramSlots
-    ) throws IOException {
-        byte[] buf = in.readNBytes(attrLen);
-        DataInputStream codeIn = new DataInputStream(new ByteArrayInputStream(buf));
-        codeIn.skipBytes(4); // max_stack, max_locals
-        int codeLen = codeIn.readInt();
-        skipFully(codeIn, codeLen);
-        int exLen = codeIn.readUnsignedShort();
-        skipFully(codeIn, exLen * 8);
-
-        int subAttrCount = codeIn.readUnsignedShort();
-        String[] result = new String[paramSlots.length];
-        int[] bestStartPc = new int[paramSlots.length];
-        java.util.Arrays.fill(bestStartPc, Integer.MAX_VALUE);
-
-        Map<Integer, Integer> slotToParamIdx = new HashMap<>();
-        for (int i = 0; i < paramSlots.length; i++) {
-            slotToParamIdx.put(paramSlots[i], i);
-        }
-
-        for (int s = 0; s < subAttrCount; s++) {
-            String subName = utf8[codeIn.readUnsignedShort()];
-            int subLen = codeIn.readInt();
-            if ("LocalVariableTable".equals(subName)) {
-                int lvtCount = codeIn.readUnsignedShort();
-                for (int j = 0; j < lvtCount; j++) {
-                    int startPc = codeIn.readUnsignedShort();
-                    codeIn.readUnsignedShort(); // length
-                    int nameIdx = codeIn.readUnsignedShort();
-                    codeIn.readUnsignedShort(); // descriptor
-                    int slot = codeIn.readUnsignedShort();
-                    Integer paramIdx = slotToParamIdx.get(slot);
-                    if (paramIdx != null && startPc < bestStartPc[paramIdx]
-                            && nameIdx > 0 && nameIdx < utf8.length) {
-                        String varName = utf8[nameIdx];
-                        if (varName != null && !varName.isBlank() && !"this".equals(varName)) {
-                            result[paramIdx] = varName;
-                            bestStartPc[paramIdx] = startPc;
-                        }
-                    }
-                }
-            } else {
-                skipFully(codeIn, subLen);
-            }
-        }
-        return result;
-    }
-
-    private static int[] computeParameterSlots(String descriptor, boolean isStatic) {
-        if (descriptor == null || !descriptor.startsWith("(")) {
-            return new int[0];
-        }
-        int end = descriptor.indexOf(')');
-        if (end <= 1) {
-            return new int[0];
-        }
-        List<Integer> slots = new ArrayList<>();
-        int slot = isStatic ? 0 : 1;
-        int i = 1;
-        while (i < end) {
-            char c = descriptor.charAt(i);
-            slots.add(slot);
-            if (c == 'J' || c == 'D') {
-                slot += 2;
-                i++;
-            } else if (c == 'L') {
-                int semi = descriptor.indexOf(';', i);
-                if (semi < 0 || semi >= end) {
-                    break;
-                }
-                slot++;
-                i = semi + 1;
-            } else if (c == '[') {
-                while (i < end && descriptor.charAt(i) == '[') {
-                    i++;
-                }
-                if (i < end && descriptor.charAt(i) == 'L') {
-                    int semi = descriptor.indexOf(';', i);
-                    if (semi < 0 || semi >= end) {
-                        break;
-                    }
-                    i = semi + 1;
-                } else {
-                    i++;
-                }
-                slot++;
-            } else {
-                slot++;
-                i++;
-            }
-        }
-        int[] arr = new int[slots.size()];
-        for (int k = 0; k < slots.size(); k++) {
-            arr[k] = slots.get(k);
-        }
-        return arr;
-    }
-
-    private static boolean hasAnyValidName(String[] names) {
-        if (names == null) return false;
-        for (String n : names) {
-            if (n != null && !n.isBlank()) return true;
-        }
-        return false;
-    }
-
-    private static void skipAttributes(DataInputStream in) throws IOException {
-        int attrCount = in.readUnsignedShort();
-        for (int i = 0; i < attrCount; i++) {
-            in.readUnsignedShort(); // name index
-            int len = in.readInt();
-            skipFully(in, len);
-        }
-    }
-
-    private static void skipFully(DataInputStream in, int n) throws IOException {
-        int remaining = n;
-        while (remaining > 0) {
-            int skipped = in.skipBytes(remaining);
-            if (skipped <= 0) {
-                break;
-            }
-            remaining -= skipped;
-        }
+        return BytecodeParameterNameParser.parse(classBytes);
     }
 
     private static Map<String, List<String>> parseSourceParameterNames(String sourceContent) {
-        Map<String, List<String>> map = new HashMap<>();
-        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        if (compiler == null || sourceContent == null || sourceContent.isBlank()) {
-            return map;
+        return SourceParameterNameParser.parse(sourceContent);
+    }
+
+    private static String buildTypedSourceKey(String simpleName, List<? extends VariableElement> params, Types types) {
+        StringBuilder sb = new StringBuilder(simpleName).append('(');
+        for (int i = 0; i < params.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(normalizeMirrorSimpleName(params.get(i).asType(), types));
         }
-        JavaFileObject fileObj = new SimpleJavaFileObject(
-                URI.create("string:///ParamNames.java"), JavaFileObject.Kind.SOURCE) {
-            @Override
-            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
-                return sourceContent;
-            }
-        };
-        try {
-            JavacTask task = (JavacTask) compiler.getTask(null, null, d -> {}, List.of(), null, List.of(fileObj));
-            for (CompilationUnitTree unit : task.parse()) {
-                new TreeScanner<Void, Void>() {
-                    @Override
-                    public Void visitMethod(MethodTree node, Void unused) {
-                        List<? extends VariableTree> params = node.getParameters();
-                        if (!params.isEmpty()) {
-                            List<String> names = new ArrayList<>(params.size());
-                            for (VariableTree vt : params) {
-                                names.add(vt.getName().toString());
-                            }
-                            map.putIfAbsent(node.getName().toString() + "#" + params.size(), names);
-                        }
-                        return super.visitMethod(node, unused);
-                    }
-                }.scan(unit, null);
-            }
-        } catch (Exception ignored) {
+        sb.append(')');
+        return sb.toString();
+    }
+
+    private static String normalizeMirrorSimpleName(TypeMirror type, Types types) {
+        if (type == null) return "";
+        if (type.getKind().isPrimitive()) {
+            return type.toString();
         }
-        return map;
+        if (type instanceof ArrayType at) {
+            return normalizeMirrorSimpleName(at.getComponentType(), types) + "[]";
+        }
+        if (type instanceof DeclaredType dt && dt.asElement() instanceof TypeElement te) {
+            return te.getSimpleName().toString();
+        }
+        return SourceParameterNameParser.normalizeTypeName(type.toString());
     }
 
     private static String toJvmDescriptor(ExecutableElement exec, Types types, Elements elements) {

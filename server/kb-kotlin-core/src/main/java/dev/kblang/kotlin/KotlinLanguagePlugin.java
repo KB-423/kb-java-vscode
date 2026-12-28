@@ -95,7 +95,7 @@ public final class KotlinLanguagePlugin implements LanguagePlugin {
 
     @Override
     public void onRecheckWorkspace() {
-        server.getEngine().trimMemory();
+        server.recheckWorkspace();
     }
 
     @Override

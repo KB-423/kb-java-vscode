@@ -80,7 +80,18 @@ try {
     return originalLoad.call(this, request, parent, isMain);
   };
 
-  const { prepareMainLaunch } = nodeRequire(bundledFile);
+  const { prepareMainLaunch, prepareTestLaunch } = nodeRequire(bundledFile);
+  const runnerHelpers = {
+    resolveGradleExecutable: () => 'gradlew',
+    buildGradleEnv: () => ({ JAVA_HOME: '/opt/jdk-21', PATH: '/usr/bin' }),
+    buildGradleBaseArgs: () => ['--console=plain', '-x', 'test'],
+    output: {
+      append() {},
+      appendLine() {},
+      show() {},
+    },
+    isOffline: () => false,
+  };
   const plan = await prepareMainLaunch(
     {
       projectRoot: path.join(tempDir, 'project'),
@@ -90,17 +101,7 @@ try {
       noDebug: false,
       name: 'Debug App (Gradle)',
     },
-    {
-      resolveGradleExecutable: () => 'gradlew',
-      buildGradleEnv: () => ({ JAVA_HOME: '/opt/jdk-21', PATH: '/usr/bin' }),
-      buildGradleBaseArgs: () => ['--console=plain'],
-      output: {
-        append() {},
-        appendLine() {},
-        show() {},
-      },
-      isOffline: () => false,
-    }
+    runnerHelpers
   );
 
   if (!plan.debugPort || plan.debugPort <= 0) {
@@ -117,6 +118,34 @@ try {
   }
   fs.unlinkSync(plan.initScriptPath);
   console.log('[test] Gradle launch plan generated successfully');
+
+  const testPlan = await prepareTestLaunch(
+    {
+      projectRoot: path.join(tempDir, 'project'),
+      moduleRootDir: path.join(tempDir, 'project', 'mod-a'),
+      projectName: 'mod-a',
+      testClass: 'demo.SampleTest',
+      testMethod: 'shouldPass',
+      testTaskPath: ':mod-a:test',
+      noDebug: false,
+    },
+    runnerHelpers
+  );
+  if (!testPlan.debugPort || testPlan.debugPort <= 0) {
+    throw new Error('Gradle test launch plan did not allocate a JDWP port');
+  }
+  if (testPlan.args[0] !== ':mod-a:test' || !testPlan.args.includes('--tests') || !testPlan.args.includes('demo.SampleTest.shouldPass')) {
+    throw new Error(`Unexpected Gradle test args: ${testPlan.args.join(' ')}`);
+  }
+  if (testPlan.args.includes('-x')) {
+    throw new Error('Gradle test launch plan must strip -x test from base args');
+  }
+  const testInitContent = fs.readFileSync(testPlan.initScriptPath, 'utf8');
+  if (!testInitContent.includes(`address=127.0.0.1:${testPlan.debugPort}`)) {
+    throw new Error('Gradle test init script missing JDWP debug port');
+  }
+  fs.unlinkSync(testPlan.initScriptPath);
+  console.log('[test] Gradle test launch plan generated successfully');
 
   const { GradleLaunchSessionAdapter } = nodeRequire(adapterBundleFile);
   const events = [];

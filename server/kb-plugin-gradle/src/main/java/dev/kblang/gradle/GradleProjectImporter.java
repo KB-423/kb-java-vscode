@@ -236,6 +236,9 @@ public class GradleProjectImporter implements ProjectImporter {
         if (offline) {
             arguments.add("--offline");
         }
+        if (params != null && params.isDownloadSources()) {
+            arguments.add("-Pkb.downloadSources=true");
+        }
         appendGradleProperties(arguments, params);
         executer.withArguments(arguments);
         executer.setStandardOutput(System.err);
@@ -1186,7 +1189,8 @@ public class GradleProjectImporter implements ProjectImporter {
                     stream.filter(Files::isRegularFile)
                             .filter(path -> path.getFileName().toString().endsWith(".jar"))
                             .forEach(path -> jars.add(path.toAbsolutePath().normalize().toString()));
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    System.err.println("[kb-gradle-server] Failed to scan Gradle lib dir " + libDir + ": " + e.getMessage());
                 }
             }
         }
@@ -1208,7 +1212,8 @@ public class GradleProjectImporter implements ProjectImporter {
                             .filter(path -> path.getParent() != null
                                     && "lib".equals(path.getParent().getFileName().toString()))
                             .forEach(path -> jars.add(path.toAbsolutePath().normalize().toString()));
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    System.err.println("[kb-gradle-server] Failed to scan Gradle wrapper dists " + distributions + ": " + e.getMessage());
                 }
             }
         }
@@ -1295,7 +1300,8 @@ public class GradleProjectImporter implements ProjectImporter {
                     return candidate;
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            System.err.println("[kb-gradle-server] Failed to read local.properties at " + localProps + ": " + e.getMessage());
         }
         return null;
     }
@@ -1440,7 +1446,8 @@ public class GradleProjectImporter implements ProjectImporter {
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            System.err.println("[kb-gradle-server] Failed to read gradle-wrapper.properties at " + properties + ": " + e.getMessage());
         }
         return null;
     }

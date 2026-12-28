@@ -168,7 +168,8 @@ final class MavenWorkerClient implements MavenLifecycleProvider {
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            System.err.println("[kb-maven-server] Failed to locate maven-worker classpath: " + e.getMessage());
         }
         return null;
     }
@@ -180,7 +181,8 @@ final class MavenWorkerClient implements MavenLifecycleProvider {
         try (var files = Files.list(directory)) {
             return files.anyMatch(path -> Files.isRegularFile(path)
                     && path.getFileName().toString().endsWith(".jar"));
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            System.err.println("[kb-maven-server] Failed to list directory " + directory + ": " + e.getMessage());
             return false;
         }
     }
@@ -218,7 +220,8 @@ final class MavenWorkerModel {
                     if (Path.of(project.moduleRoot).toAbsolutePath().normalize().equals(normalized)) {
                         return project;
                     }
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    System.err.println("[kb-maven-server] Invalid worker moduleRoot '" + project.moduleRoot + "': " + e.getMessage());
                 }
             }
         }

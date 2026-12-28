@@ -34,6 +34,19 @@ export interface GradleMainLaunchPlan {
   noDebug: boolean;
 }
 
+export interface GradleTestLaunchRequest {
+  projectRoot: string;
+  moduleRootDir?: string;
+  projectName?: string;
+  testClass: string;
+  testMethod?: string;
+  testTaskPath?: string;
+  cwd?: string;
+  console?: string;
+  noDebug?: boolean;
+  name?: string;
+}
+
 export interface GradleTaskDebugRequest {
   projectRoot: string;
   moduleRootDir: string;
@@ -277,6 +290,34 @@ export function buildMainExecInitScript(opts: {
   }
 
   lines.push('        }');
+  lines.push('      }');
+  lines.push('    }');
+  lines.push('  }');
+  lines.push('}');
+  return lines.join('\n') + '\n';
+}
+
+export function buildTestExecInitScript(opts: {
+  moduleDir: string;
+  debugPort?: number;
+}): string {
+  const lines: string[] = [
+    'allprojects {',
+    '  afterEvaluate { proj ->',
+    `    if (proj.projectDir.canonicalFile == new File('${escapeGroovyString(opts.moduleDir)}').canonicalFile) {`,
+    '      proj.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { t ->',
+    '        t.outputs.upToDateWhen { false }',
+    '        t.testLogging {',
+    "          events 'passed', 'skipped', 'failed', 'standardOut', 'standardError'",
+    '          exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL',
+    '          showStandardStreams = true',
+    '        }',
+  ];
+  if (opts.debugPort && opts.debugPort > 0) {
+    lines.push(
+      `        t.jvmArgs('-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:${opts.debugPort}')`
+    );
+  }
   lines.push('      }');
   lines.push('    }');
   lines.push('  }');
@@ -721,6 +762,65 @@ export async function prepareMainLaunch(
     debugPort,
     initScriptPath,
     mainClass: req.mainClass,
+    projectName: req.projectName,
+    consoleMode,
+    noDebug,
+  };
+}
+
+function stripSkipTestArgs(baseArgs: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < baseArgs.length; i++) {
+    if (baseArgs[i] === '-x' && baseArgs[i + 1] === 'test') {
+      i++;
+      continue;
+    }
+    out.push(baseArgs[i]);
+  }
+  return out;
+}
+
+export async function prepareTestLaunch(
+  req: GradleTestLaunchRequest,
+  helpers: GradleRunnerHelpers
+): Promise<GradleMainLaunchPlan> {
+  const moduleDir = req.moduleRootDir || req.projectRoot;
+  const simpleName = req.testClass.split('.').pop() ?? req.testClass;
+  const targetLabel = req.testMethod ? `${simpleName}.${req.testMethod}` : simpleName;
+  const noDebug = Boolean(req.noDebug);
+  const title = req.name || `${noDebug ? 'Run' : 'Debug'} ${targetLabel} (Gradle Test)`;
+  const consoleMode =
+    req.console || vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
+
+  let debugPort: number | undefined;
+  if (!noDebug) {
+    debugPort = await allocateFreePort();
+  }
+
+  const initScriptContent = buildTestExecInitScript({
+    moduleDir,
+    debugPort,
+  });
+  const initScriptPath = writeTempInitScript('kb-gradle-test', initScriptContent);
+
+  const taskPath = (req.testTaskPath && req.testTaskPath.trim()) || 'test';
+  const testFilter = req.testMethod ? `${req.testClass}.${req.testMethod}` : req.testClass;
+  const exe = helpers.resolveGradleExecutable(req.projectRoot);
+  const baseArgs = stripSkipTestArgs(helpers.buildGradleBaseArgs(helpers.isOffline()));
+  const args = [taskPath, '--tests', testFilter, '--init-script', initScriptPath, ...baseArgs];
+  const env = helpers.buildGradleEnv();
+
+  return {
+    title,
+    command: exe,
+    args,
+    cwd: req.projectRoot,
+    env: Object.fromEntries(
+      Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    ),
+    debugPort,
+    initScriptPath,
+    mainClass: req.testClass,
     projectName: req.projectName,
     consoleMode,
     noDebug,

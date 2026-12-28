@@ -82,6 +82,18 @@ const BASIC_PHASES = new Set([
   'site',
 ]);
 
+function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function findRootModule(context: WorkspaceContext): ModuleInfo | undefined {
+  const rootKey = normalizePathKey(context.projectRoot);
+  return context.modules.find(
+    (m) => Boolean(m.rootDir) && normalizePathKey(m.rootDir) === rootKey
+  );
+}
+
 function pluginGoals(plugin: PluginInfo): PluginGoalInfo[] {
   const goals = new Map<string, PluginGoalInfo>();
   for (const goal of plugin.goals ?? []) {
@@ -276,8 +288,11 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
   getTreeItem(element: MavenNode): vscode.TreeItem {
     switch (element.kind) {
       case 'workspace': {
+        const rootModule = findRootModule(element.context);
+        const dirName = path.basename(element.context.projectRoot);
+        const label = rootModule?.name?.trim() || dirName;
         const item = new vscode.TreeItem(
-          path.basename(element.context.projectRoot),
+          label,
           vscode.TreeItemCollapsibleState.Expanded
         );
         if (element.context.stale) {
@@ -303,7 +318,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
           const flags: string[] = [];
           if (this.offlineMode) flags.push('-o');
           if (this.skipTests) flags.push('-DskipTests');
-          item.description = flags.length > 0 ? `Maven (${flags.join(' ')})` : 'Maven';
+          item.description = flags.length > 0 ? `${dirName} · ${flags.join(' ')}` : dirName;
           item.tooltip = element.context.effectiveLocalRepository
             ? `${element.context.projectRoot}\nRepo: ${element.context.effectiveLocalRepository}`
             : element.context.projectRoot;
@@ -390,8 +405,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         return item;
       }
       case 'lifecycleFolder': {
-        const label = element.isRoot ? 'Lifecycle (Global)' : 'Lifecycle';
-        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
+        const item = new vscode.TreeItem('Lifecycle', vscode.TreeItemCollapsibleState.Collapsed);
         const tasks = element.module.tasks ?? [];
         const visibleCount = this.showBasicPhases()
           ? tasks.filter((task) => BASIC_PHASES.has(task.name)).length
@@ -429,7 +443,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
       case 'pluginsFolder': {
         const count = element.module.plugins?.length ?? 0;
         const item = new vscode.TreeItem(
-          element.isRoot ? 'Plugins (Global)' : 'Plugins',
+          'Plugins',
           vscode.TreeItemCollapsibleState.Collapsed
         );
         item.description = `${count}`;
@@ -610,10 +624,11 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
     }
     switch (element.kind) {
       case 'workspace': {
-        const rootNorm = path.resolve(element.context.projectRoot);
-        const rootModule =
-          element.context.modules.find((m) => path.resolve(m.rootDir) === rootNorm) ??
-          element.context.modules[0];
+        const rootModule = findRootModule(element.context);
+        const subModules = rootModule
+          ? element.context.modules.filter((m) => m !== rootModule)
+          : element.context.modules;
+        const taskSourceModule = rootModule ?? element.context.modules[0];
         const children: MavenNode[] = [];
         if (element.context.stale && element.context.modules.length === 0) {
           children.push({ kind: 'syncWarning', context: element.context });
@@ -621,18 +636,18 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         if ((element.context.availableProfiles?.length ?? 0) > 0) {
           children.push({ kind: 'profilesFolder', context: element.context });
         }
-        if (rootModule) {
+        if (taskSourceModule) {
           children.push({
             kind: 'lifecycleFolder',
             context: element.context,
-            module: rootModule,
+            module: taskSourceModule,
             isRoot: true,
           });
-          if ((rootModule.plugins?.length ?? 0) > 0) {
+          if ((taskSourceModule.plugins?.length ?? 0) > 0) {
             children.push({
               kind: 'pluginsFolder',
               context: element.context,
-              module: rootModule,
+              module: taskSourceModule,
               isRoot: true,
             });
           }
@@ -640,10 +655,26 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
         if ((element.context.repositories?.length ?? 0) > 0) {
           children.push({ kind: 'repositoriesFolder', context: element.context });
         }
+        if (rootModule) {
+          const isSingleModule = subModules.length === 0;
+          if (
+            isSingleModule ||
+            (rootModule.dependencies?.length ?? 0) > 0 ||
+            rootModule.classpath.length > 0
+          ) {
+            children.push({ kind: 'depsFolder', module: rootModule });
+          }
+          if (
+            isSingleModule ||
+            rootModule.sourceRoots.length + rootModule.testSourceRoots.length > 0
+          ) {
+            children.push({ kind: 'sourcesFolder', module: rootModule });
+          }
+        }
         if (this.groupModulesByDirectory()) {
           const root = path.resolve(element.context.projectRoot);
           const groups = new Map<string, ModuleInfo[]>();
-          for (const module of element.context.modules) {
+          for (const module of subModules) {
             const relative = path.relative(root, path.resolve(module.rootDir));
             const parent = relative && !relative.startsWith('..')
               ? path.dirname(relative)
@@ -667,7 +698,7 @@ export class MavenTreeProvider implements vscode.TreeDataProvider<MavenNode> {
             });
           }
         } else {
-          for (const module of element.context.modules) {
+          for (const module of subModules) {
             children.push({ kind: 'module', context: element.context, module });
           }
         }

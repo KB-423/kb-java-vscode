@@ -317,6 +317,125 @@ class SemanticTokensAndPerformanceTest {
     }
 
     @Test
+    void javaInlayHintsSupportClassLiteralsAllModeNoiseReductionAndKeepCronInNoneMode(@TempDir Path tempDir) throws Exception {
+        // Build a real interface JAR with BOTH a default method (has LVT) and an abstract generic method (no LVT),
+        // plus an attached -sources.jar, to verify lazy source-based parameter recovery without hardcoded fallbacks.
+        Path ifaceSrcDir = tempDir.resolve("iface-src/demo/iface");
+        Files.createDirectories(ifaceSrcDir);
+        Path ifaceFile = ifaceSrcDir.resolve("Box.java");
+        String ifaceSrc = """
+                package demo.iface;
+                public interface Box<E> {
+                    boolean add(E element);
+                    default int sizeHint(int base) {
+                        return base + 1;
+                    }
+                }
+                """;
+        Files.writeString(ifaceFile, ifaceSrc);
+        Path ifaceClassesDir = tempDir.resolve("iface-classes");
+        Files.createDirectories(ifaceClassesDir);
+        JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(javac);
+        assertEquals(0, javac.run(null, null, null, "-g", "-d", ifaceClassesDir.toString(), ifaceFile.toString()));
+
+        Path boxJar = tempDir.resolve("box-1.0.jar");
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(boxJar))) {
+            jos.putNextEntry(new JarEntry("demo/iface/Box.class"));
+            jos.write(Files.readAllBytes(ifaceClassesDir.resolve("demo/iface/Box.class")));
+            jos.closeEntry();
+        }
+        Path boxSourcesJar = tempDir.resolve("box-1.0-sources.jar");
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(boxSourcesJar))) {
+            jos.putNextEntry(new JarEntry("demo/iface/Box.java"));
+            jos.write(ifaceSrc.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
+
+        Path projectRoot = tempDir.resolve("inlay-modes");
+        Path srcDir = projectRoot.resolve("src/main/java/demo");
+        Files.createDirectories(srcDir);
+
+        Path file = srcDir.resolve("App.java");
+        String source = """
+                package demo;
+                import demo.iface.Box;
+                public class App {
+                    static void launch(Class<?> primarySource, String[] args) {}
+                    void setTitle(String title) {}
+                    public static void main(String[] args) {
+                        launch(App.class, args);
+                        String[] extra = args;
+                        launch(App.class, extra);
+                        System.out.println("启动成功");
+                        new App().setTitle("demo");
+                        String cron = "0 */10 * * * *";
+                        Box<String> box = e -> true;
+                        String item = "hello";
+                        box.add(item);
+                    }
+                }
+                """;
+        Files.writeString(file, source);
+
+        KbJavaLanguageServer server = new KbJavaLanguageServer();
+        WorkspaceContext ctx = new WorkspaceContext(projectRoot.toString(), projectRoot.toString(), "maven");
+        ctx.setTargetJavaVersion("21");
+        ModuleInfo module = new ModuleInfo("inlay-modes", projectRoot.toString());
+        module.setSourceRoots(List.of(projectRoot.resolve("src/main/java").toString()));
+        module.setClasspath(List.of(boxJar.toString()));
+        module.setSourceJars(List.of(boxSourcesJar.toString()));
+        ctx.setModules(List.of(module));
+        server.updateWorkspace(ctx);
+
+        Range fullRange = new Range(new Position(0, 0), new Position(25, 0));
+        int lineLaunchSame = 6;
+        int lineLaunchExtra = 8;
+        int linePrintln = 9;
+        int lineSetter = 10;
+        int lineCron = 11;
+        int lineBoxAdd = 14;
+
+        // 1. Default `literals` mode: App.class gets `primarySource:`, `println` & `setTitle` suppressed
+        List<InlayHint> literalsHints = InlayHintProvider.provide(server.getCompilerEngine(), file.toUri(), fullRange);
+        List<String> line5 = literalsHints.stream().filter(h -> h.getPosition().getLine() == lineLaunchSame)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource:"), line5, "Class literal should receive parameter hint in literals mode");
+        List<String> line7 = literalsHints.stream().filter(h -> h.getPosition().getLine() == lineLaunchExtra)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource:"), line7, "Variable `extra` should not get hint in literals mode");
+        assertTrue(literalsHints.stream().noneMatch(h -> h.getPosition().getLine() == linePrintln),
+                "System.out.println(\"启动成功\") must not emit noisy `x:` hint in literals mode");
+        assertTrue(literalsHints.stream().noneMatch(h -> h.getPosition().getLine() == lineSetter),
+                "Single-arg setter setTitle(\"demo\") must be suppressed in literals mode");
+        assertTrue(literalsHints.stream().anyMatch(h -> h.getPosition().getLine() == lineCron),
+                "Cron hint should be emitted");
+
+        // 2. `all` mode: `extra` gets `args:`, same-name `args` stays suppressed, and `Box.add(item)` resolves param name from -sources.jar
+        assertTrue(server.getCompilerEngine().setInlayHintsParameterNames("all"));
+        List<InlayHint> allHints = InlayHintProvider.provide(server.getCompilerEngine(), file.toUri(), fullRange);
+        List<String> allLine5 = allHints.stream().filter(h -> h.getPosition().getLine() == lineLaunchSame)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource:"), allLine5, "Same-name variable `args` must stay suppressed in all mode");
+        List<String> allLine7 = allHints.stream().filter(h -> h.getPosition().getLine() == lineLaunchExtra)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("primarySource:", "args:"), allLine7, "Distinct variable `extra` should get `args:` in all mode");
+        List<String> allBoxAdd = allHints.stream().filter(h -> h.getPosition().getLine() == lineBoxAdd)
+                .map(h -> h.getLabel().getLeft()).toList();
+        assertEquals(List.of("element:"), allBoxAdd, "Generic interface abstract method Box.add(E element) must resolve `element:` from -sources.jar in all mode");
+
+        // 3. `none` mode: no parameter hints, but Cron hint still present
+        assertTrue(server.getCompilerEngine().setInlayHintsParameterNames("none"));
+        List<InlayHint> noneHints = InlayHintProvider.provide(server.getCompilerEngine(), file.toUri(), fullRange);
+        assertTrue(noneHints.stream().noneMatch(h -> h.getKind() == org.eclipse.lsp4j.InlayHintKind.Parameter),
+                "No parameter hints should be emitted in none mode");
+        assertTrue(noneHints.stream().anyMatch(h -> h.getPosition().getLine() == lineCron),
+                "Cron inlay hint must still be preserved in none mode");
+
+        server.shutdown();
+    }
+
+    @Test
     void virtualJarDocumentsSupportSemanticTokensHoverDefinitionAndOutline(@TempDir Path tempDir) throws Exception {
         Path libSrcDir = tempDir.resolve("lib-src/com/vdoc");
         Files.createDirectories(libSrcDir);
