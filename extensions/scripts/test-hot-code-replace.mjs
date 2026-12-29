@@ -109,8 +109,11 @@ try {
 
   const { HotCodeReplaceManager } = nodeRequire(bundleFile);
   const projectRoot = path.join(tempDir, 'demo-proj');
-  const javaFile = path.join(projectRoot, 'src', 'main', 'java', 'demo', 'App.java');
-  const ktFile = path.join(projectRoot, 'src', 'main', 'kotlin', 'demo', 'App.kt');
+  const appRoot = path.join(projectRoot, 'app');
+  const coreRoot = path.join(projectRoot, 'core');
+  const javaFile = path.join(appRoot, 'src', 'main', 'java', 'demo', 'App.java');
+  const coreJavaFile = path.join(coreRoot, 'src', 'main', 'java', 'demo', 'CoreParser.java');
+  const ktFile = path.join(appRoot, 'src', 'main', 'kotlin', 'demo', 'App.kt');
   const ws = {
     workspaceId: projectRoot,
     projectRoot,
@@ -118,19 +121,30 @@ try {
     modules: [
       {
         name: 'app',
-        rootDir: projectRoot,
-        sourceRoots: [path.join(projectRoot, 'src', 'main', 'java')],
+        rootDir: appRoot,
+        sourceRoots: [path.join(appRoot, 'src', 'main', 'java')],
         testSourceRoots: [],
         resourceRoots: [],
         classpath: [],
         sourceJars: [],
         tasks: [{ name: 'classes', path: ':app:classes' }],
       },
+      {
+        name: 'core',
+        rootDir: coreRoot,
+        sourceRoots: [path.join(coreRoot, 'src', 'main', 'java')],
+        testSourceRoots: [],
+        resourceRoots: [],
+        classpath: [],
+        sourceJars: [],
+        tasks: [{ name: 'classes', path: ':core:classes' }],
+      },
     ],
   };
 
   const serverRequests = [];
   const gradleCompileRequests = [];
+  const mavenCompileRequests = [];
   let nextCompileResult = {
     success: true,
     needsFullBuild: false,
@@ -141,6 +155,7 @@ try {
     updatedClassFiles: [path.join(projectRoot, 'build', 'classes', 'java', 'main', 'demo', 'App.class')],
   };
   let nextGradleCompileResult = { success: true, durationMs: 80, errors: [] };
+  let nextMavenCompileResult = { success: true, durationMs: 120, errors: [] };
 
   const mgr = new HotCodeReplaceManager({
     outputChannel: { appendLine() {}, append() {}, show() {}, dispose() {} },
@@ -154,6 +169,10 @@ try {
     compileGradleForHotReload: async (req) => {
       gradleCompileRequests.push(req);
       return nextGradleCompileResult;
+    },
+    compileMavenForHotReload: async (req) => {
+      mavenCompileRequests.push(req);
+      return nextMavenCompileResult;
     },
   });
   mgr.register({ subscriptions: [] });
@@ -216,12 +235,13 @@ try {
   activeDebugSession = parentSession;
   assert.equal(contextValues.get('kb.java.hasDebugSession'), true);
 
-  // 4. Auto mode: save .java -> debounced compile + redefineClasses + refreshFrames + info popup
+  // 4. Auto mode: save .java in Gradle project -> delegates to compileGradleForHotReload + redefineClasses + refreshFrames + info popup
   configOverrides['kb.java.debug.hotCodeReplace'] = 'auto';
   mgr.onDidSaveDocument({ uri: { scheme: 'file', fsPath: javaFile } });
   await waitMs(500);
-  assert.equal(serverRequests.length, 1);
-  assert.equal(serverRequests[0].method, 'kb/compileWorkspace');
+  assert.equal(serverRequests.length, 0, 'Gradle .java HCR must not bypass Gradle via kb/compileWorkspace');
+  assert.equal(gradleCompileRequests.length, 1);
+  assert.deepEqual(gradleCompileRequests[0].tasks, [':app:classes']);
   assert.deepEqual(
     customRequests.map((r) => r.cmd),
     ['redefineClasses', 'refreshFrames']
@@ -229,38 +249,46 @@ try {
   assert.equal(infoPopups.length, 1, 'Successful HCR must show info popup');
   assert.ok(infoPopups[0].includes('Reloaded 1 class(es)'));
 
+  // 4a. Multi-module Gradle: save .java in sibling core module -> compiles both :core:classes and :app:classes
+  nextRedefineResponse = { changedClasses: ['demo.CoreParser'] };
+  infoPopups.length = 0;
+  mgr.onDidSaveDocument({ uri: { scheme: 'file', fsPath: coreJavaFile } });
+  await waitMs(500);
+  assert.equal(gradleCompileRequests.length, 2);
+  assert.deepEqual(gradleCompileRequests[1].tasks, [':core:classes', ':app:classes']);
+  assert.equal(infoPopups.length, 1);
+  assert.ok(infoPopups[0].includes('CoreParser'));
+
   // 4b. Kotlin .kt change in Gradle project -> delegates to compileGradleForHotReload & pops info
   // (Executed before manual restart tests so it runs outside restart's 3s auto-trigger suppression window)
   nextRedefineResponse = { changedClasses: ['demo.AppKt'] };
   infoPopups.length = 0;
   mgr.onDidSaveDocument({ uri: { scheme: 'file', fsPath: ktFile } });
   await waitMs(500);
-  assert.equal(gradleCompileRequests.length, 1);
-  assert.deepEqual(gradleCompileRequests[0].tasks, [':app:classes']);
+  assert.equal(gradleCompileRequests.length, 3);
+  assert.deepEqual(gradleCompileRequests[2].tasks, [':app:classes']);
   assert.equal(infoPopups.length, 1);
   assert.ok(infoPopups[0].includes('AppKt'));
 
   // 5. Never mode: saving does nothing; manual shows disabled warning
   configOverrides['kb.java.debug.hotCodeReplace'] = 'never';
   serverRequests.length = 0;
+  gradleCompileRequests.length = 0;
   customRequests.length = 0;
   mgr.onDidSaveDocument({ uri: { scheme: 'file', fsPath: javaFile } });
   await waitMs(500);
   assert.equal(serverRequests.length, 0);
+  assert.equal(gradleCompileRequests.length, 0);
   await mgr.triggerManual();
   assert.equal(warningPopups.length, 1);
   assert.ok(warningPopups[0].includes('disabled'));
 
-  // 6. Compile failure -> error popup shown, redefineClasses NOT called
+  // 6. Compile failure (Gradle) -> error popup shown, redefineClasses NOT called
   configOverrides['kb.java.debug.hotCodeReplace'] = 'manual';
-  nextCompileResult = {
+  nextGradleCompileResult = {
     success: false,
-    needsFullBuild: false,
-    compiledFiles: 1,
-    copiedResources: 0,
     durationMs: 12,
     errors: ['App.java:10: cannot find symbol'],
-    updatedClassFiles: [],
   };
   nextErrorPopupChoice = undefined;
   await mgr.triggerManual();
@@ -269,14 +297,10 @@ try {
   assert.ok(errorPopups[0].msg.includes('cannot find symbol'));
 
   // 7. Schema change failure in prompt mode -> error popup with Restart -> restarts PARENT session
-  nextCompileResult = {
+  nextGradleCompileResult = {
     success: true,
-    needsFullBuild: false,
-    compiledFiles: 1,
-    copiedResources: 0,
     durationMs: 15,
     errors: [],
-    updatedClassFiles: [path.join(projectRoot, 'build', 'classes', 'java', 'main', 'demo', 'App.class')],
   };
   nextRedefineResponse = {
     changedClasses: [],
@@ -297,6 +321,71 @@ try {
   await mgr.triggerManual();
   assert.equal(errorPopups.length, 3, 'Restart-on-failure mode must still show error popup');
   assert.deepEqual(stoppedSessions, ['gradle-parent', 'gradle-parent']);
+
+  // 8b. Maven IDE-launched session uses kb/compileWorkspace for .java HCR
+  ws.buildTool = 'maven';
+  serverRequests.length = 0;
+  gradleCompileRequests.length = 0;
+  mavenCompileRequests.length = 0;
+  customRequests.length = 0;
+  infoPopups.length = 0;
+  nextRedefineResponse = { changedClasses: ['demo.App'] };
+  await mgr.triggerManual();
+  assert.equal(serverRequests.length, 1, 'Maven IDE-launched .java HCR must use kb/compileWorkspace');
+  assert.equal(serverRequests[0].method, 'kb/compileWorkspace');
+  assert.equal(gradleCompileRequests.length, 0);
+  assert.equal(mavenCompileRequests.length, 0);
+  assert.equal(infoPopups.length, 1);
+
+  // 8c. Maven-launched session (__mavenTestRequest) delegates HCR compile to compileMavenForHotReload
+  const mavenParentSession = {
+    id: 'maven-parent',
+    type: 'java',
+    name: 'Debug AppTest (Maven Test)',
+    configuration: {
+      type: 'java',
+      request: 'launch',
+      mainClass: 'demo.AppTest',
+      __mavenTestRequest: { projectRoot, testClass: 'demo.AppTest' },
+      __gradleLaunchPlan: { command: 'mvn' },
+    },
+  };
+  const mavenChildSession = {
+    id: 'maven-jdwp-child',
+    type: 'java',
+    name: 'Debug AppTest (Maven Test) [Java]',
+    parentSession: mavenParentSession,
+    configuration: {
+      type: 'java',
+      request: 'attach',
+      projectName: 'app',
+      __parentWorkspaceRoot: projectRoot,
+      __isTestSession: true,
+      __isMavenLaunched: true,
+    },
+    customRequest: async (cmd, args) => {
+      customRequests.push({ sessionId: 'maven-jdwp-child', cmd, args });
+      if (cmd === 'redefineClasses') return { changedClasses: ['demo.AppTest'] };
+      return {};
+    },
+  };
+  for (const l of startListeners) {
+    l(mavenParentSession);
+    l(mavenChildSession);
+  }
+  activeDebugSession = mavenParentSession;
+  serverRequests.length = 0;
+  mavenCompileRequests.length = 0;
+  infoPopups.length = 0;
+  await mgr.triggerManual();
+  assert.equal(serverRequests.length, 0, 'Maven-launched session must not bypass Maven via kb/compileWorkspace');
+  assert.equal(mavenCompileRequests.length, 1);
+  assert.equal(mavenCompileRequests[0].includeTests, true);
+  assert.deepEqual(mavenCompileRequests[0].moduleDirs, [appRoot]);
+  assert.equal(infoPopups.length, 1);
+  for (const l of terminateListeners) l(mavenParentSession);
+  activeDebugSession = parentSession;
+  ws.buildTool = 'gradle';
 
   // 9. Session termination resets kb.java.hasDebugSession
   for (const l of terminateListeners) l(parentSession);

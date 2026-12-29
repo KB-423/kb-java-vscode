@@ -1175,6 +1175,21 @@ class SemanticTokensAndPerformanceTest {
         assertTrue(dirty.success(), "Expected incremental compile success, errors: " + dirty.errors());
         assertEquals(1, dirty.compiledFiles());
 
+        // 4. Existing JDK 8 .class (major 52) must be preserved even if workspace targetJavaVersion is 21
+        assertEquals(0, javac.run(null, null, null, "--release", "8", "-d", outDir.toString(), appFile.toString()));
+        assertEquals("8", JavaCompilerEngine.readClassfileJavaVersion(classFile));
+        Thread.sleep(20);
+        Files.writeString(appFile, """
+                package demo;
+                public class Hello {
+                    public static int val() { return 3; }
+                }
+                """);
+        var aligned = server.getCompilerEngine().compileWorkspaceIncremental(ctx.getWorkspaceId());
+        assertTrue(aligned.success(), "Expected JDK 8 aligned incremental compile success, errors: " + aligned.errors());
+        assertEquals("8", JavaCompilerEngine.readClassfileJavaVersion(classFile),
+                "Incremental compile must preserve existing classfile major version to avoid HCR attribute drift");
+
         server.shutdown();
     }
 

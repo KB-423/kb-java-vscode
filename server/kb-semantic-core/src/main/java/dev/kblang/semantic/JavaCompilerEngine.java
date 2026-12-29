@@ -445,11 +445,14 @@ public class JavaCompilerEngine {
             List<File> inProcessLombokJars,
             Path outDir
     ) {
+        String effectiveTargetVersion = resolveIncrementalTargetVersion(
+                outDir, dirtyFiles, modSourceRoots, workspace.getTargetJavaVersion()
+        );
         Path externalJavac = resolveExternalJavac();
         if (externalJavac != null) {
             return compileDirtyWithExternalJavac(
                     externalJavac, mod, dirtyFiles, modOutputDirs, rawClasspath, modSourceRoots,
-                    lombokJars, outDir, workspace.getTargetJavaVersion()
+                    lombokJars, outDir, effectiveTargetVersion
             );
         }
 
@@ -487,8 +490,8 @@ public class JavaCompilerEngine {
             opts.add("-g");
             opts.add("-parameters");
             opts.add("-Xlint:none");
-            if (workspace.getTargetJavaVersion() != null) {
-                String ver = normalizeReleaseVersion(workspace.getTargetJavaVersion());
+            if (effectiveTargetVersion != null) {
+                String ver = normalizeReleaseVersion(effectiveTargetVersion);
                 if (ver != null) {
                     opts.add("--release");
                     opts.add(ver);
@@ -629,9 +632,9 @@ public class JavaCompilerEngine {
             boolean isJdk8 = configuredJavaHome != null
                     && Files.isRegularFile(configuredJavaHome.resolve("jre/lib/rt.jar"));
             if (targetJavaVersion != null) {
-                String ver = normalizeReleaseVersion(targetJavaVersion);
+                String ver = parseTargetJavaFeature(targetJavaVersion);
                 if (ver != null) {
-                    boolean targetIs8 = "8".equals(ver) || "1.8".equals(ver);
+                    boolean targetIs8 = "8".equals(ver);
                     if (isJdk8 && targetIs8) {
                         argLines.add("-source");
                         argLines.add("1.8");
@@ -4078,19 +4081,119 @@ public class JavaCompilerEngine {
         };
     }
 
-    private static String normalizeReleaseVersion(String raw) {
+    static String resolveIncrementalTargetVersion(
+            Path outDir,
+            List<Path> dirtyFiles,
+            List<Path> sourceRoots,
+            String workspaceTargetJavaVersion
+    ) {
+        String existingVer = detectExistingClassfileJavaVersion(outDir, dirtyFiles, sourceRoots);
+        if (existingVer != null) {
+            return existingVer;
+        }
+        return workspaceTargetJavaVersion;
+    }
+
+    /**
+     * Reads the classfile major version of existing compiled output in {@code outDir} so incremental
+     * javac matches the bytecode version already loaded by the target JVM (avoiding JDWP HCR
+     * NestHost/NestMembers attribute drift such as JDK 8 vs JDK 11+).
+     */
+    static String detectExistingClassfileJavaVersion(
+            Path outDir,
+            List<Path> dirtyFiles,
+            List<Path> sourceRoots
+    ) {
+        if (outDir == null || !Files.isDirectory(outDir)) {
+            return null;
+        }
+        if (dirtyFiles != null && sourceRoots != null) {
+            for (Path df : dirtyFiles) {
+                Path normDf = df.toAbsolutePath().normalize();
+                for (Path sr : sourceRoots) {
+                    if (sr == null) {
+                        continue;
+                    }
+                    Path normSr = sr.toAbsolutePath().normalize();
+                    if (normDf.startsWith(normSr)) {
+                        Path rel = normSr.relativize(normDf);
+                        String relStr = rel.toString();
+                        if (relStr.endsWith(".java")) {
+                            Path classFile = outDir.resolve(relStr.substring(0, relStr.length() - 5) + ".class");
+                            String ver = readClassfileJavaVersion(classFile);
+                            if (ver != null) {
+                                return ver;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try (var stream = Files.walk(outDir)) {
+            var it = stream.filter(p -> Files.isRegularFile(p)
+                    && p.getFileName().toString().endsWith(".class")
+                    && !p.getFileName().toString().equals("module-info.class")
+                    && !p.getFileName().toString().equals("package-info.class")).iterator();
+            int checked = 0;
+            while (it.hasNext() && checked < 8) {
+                checked++;
+                String ver = readClassfileJavaVersion(it.next());
+                if (ver != null) {
+                    return ver;
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return null;
+    }
+
+    static String readClassfileJavaVersion(Path classFile) {
+        if (classFile == null || !Files.isRegularFile(classFile)) {
+            return null;
+        }
+        byte[] header = new byte[8];
+        try (var in = Files.newInputStream(classFile)) {
+            int n = in.readNBytes(header, 0, header.length);
+            if (n < 8) {
+                return null;
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        if ((header[0] & 0xFF) != 0xCA || (header[1] & 0xFF) != 0xFE
+                || (header[2] & 0xFF) != 0xBA || (header[3] & 0xFF) != 0xBE) {
+            return null;
+        }
+        int major = ((header[6] & 0xFF) << 8) | (header[7] & 0xFF);
+        int javaFeature = major - 44;
+        return javaFeature >= 8 ? String.valueOf(javaFeature) : null;
+    }
+
+    private static String parseTargetJavaFeature(String raw) {
+        if (raw == null) {
+            return null;
+        }
         String trimmed = raw.trim();
         if (trimmed.startsWith("1.")) {
             trimmed = trimmed.substring(2);
         }
         try {
             int v = Integer.parseInt(trimmed);
-            if (v >= 8 && v <= Runtime.version().feature()) {
+            if (v >= 8) {
                 return String.valueOf(v);
             }
         } catch (NumberFormatException ignored) {
         }
         return null;
+    }
+
+    private static String normalizeReleaseVersion(String raw) {
+        String feature = parseTargetJavaFeature(raw);
+        if (feature == null) {
+            return null;
+        }
+        int v = Integer.parseInt(feature);
+        return v <= Runtime.version().feature() ? feature : null;
     }
 
     private static CompilationUnitTree findUnit(Iterable<? extends CompilationUnitTree> units, URI normalizedUri) {

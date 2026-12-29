@@ -36,6 +36,8 @@ import {
   GradleTestLaunchRequest,
   KbGradleExtensionApi,
   KbMavenExtensionApi,
+  MavenHotReloadCompileRequest,
+  MavenHotReloadCompileResult,
   MavenTestLaunchRequest,
 } from './gradleLaunch';
 import { HotCodeReplaceManager } from './hotCodeReplace';
@@ -468,7 +470,7 @@ async function compileGradleForHotReload(
       success: false,
       durationMs: 0,
       errors: [
-        'Hot Code Replace for Gradle Kotlin/mixed projects requires the KB Gradle extension (kb423.kb-gradle) to be installed.',
+        'Hot Code Replace for Gradle projects requires the KB Gradle extension (kb423.kb-gradle) to be installed.',
       ],
     };
   }
@@ -479,6 +481,33 @@ async function compileGradleForHotReload(
       durationMs: 0,
       errors: [
         'Installed KB Gradle extension does not support Hot Code Replace compilation. Update all KB extensions together.',
+      ],
+    };
+  }
+  return api.compileForHotReload(req);
+}
+
+async function compileMavenForHotReload(
+  req: MavenHotReloadCompileRequest
+): Promise<MavenHotReloadCompileResult | undefined> {
+  const mavenExt =
+    vscode.extensions.getExtension<KbMavenExtensionApi>('kb423.kb-maven');
+  if (!mavenExt) {
+    return {
+      success: false,
+      durationMs: 0,
+      errors: [
+        'Hot Code Replace for Maven-launched sessions requires the KB Maven extension (kb423.kb-maven) to be installed.',
+      ],
+    };
+  }
+  const api = await mavenExt.activate();
+  if (!api || api.apiVersion < 1 || typeof api.compileForHotReload !== 'function') {
+    return {
+      success: false,
+      durationMs: 0,
+      errors: [
+        'Installed KB Maven extension does not support Hot Code Replace compilation. Update all KB extensions together.',
       ],
     };
   }
@@ -1143,6 +1172,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     getWorkspaces: () => Array.from(pendingWorkspaces.values()),
     findWorkspaceAndModule,
     compileGradleForHotReload,
+    compileMavenForHotReload,
   });
   hotCodeReplace.register(context);
 

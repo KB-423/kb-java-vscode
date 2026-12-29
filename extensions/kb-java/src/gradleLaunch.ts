@@ -79,9 +79,23 @@ export interface KbGradleExtensionApi {
   compileForHotReload?(request: GradleHotReloadCompileRequest): Promise<GradleHotReloadCompileResult>;
 }
 
+export interface MavenHotReloadCompileRequest {
+  projectRoot: string;
+  moduleDirs?: string[];
+  includeTests?: boolean;
+}
+
+export interface MavenHotReloadCompileResult {
+  success: boolean;
+  busy?: boolean;
+  durationMs: number;
+  errors: string[];
+}
+
 export interface KbMavenExtensionApi {
   readonly apiVersion: number;
   prepareTestLaunch(request: MavenTestLaunchRequest): Promise<GradleMainLaunchPlan>;
+  compileForHotReload?(request: MavenHotReloadCompileRequest): Promise<MavenHotReloadCompileResult>;
 }
 
 function safeUnlink(filePath: string | undefined): void {
@@ -366,6 +380,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
           this.session.configuration.__gradleTestRequest ||
             this.session.configuration.__mavenTestRequest
         ),
+        __isMavenLaunched: Boolean(this.session.configuration.__mavenTestRequest),
       },
       {
         parentSession: this.session,

@@ -43,9 +43,23 @@ export interface MavenTestLaunchPlan {
   noDebug: boolean;
 }
 
+export interface MavenHotReloadCompileRequest {
+  projectRoot: string;
+  moduleDirs?: string[];
+  includeTests?: boolean;
+}
+
+export interface MavenHotReloadCompileResult {
+  success: boolean;
+  busy?: boolean;
+  durationMs: number;
+  errors: string[];
+}
+
 export interface KbMavenExtensionApi {
   readonly apiVersion: number;
   prepareTestLaunch(request: MavenTestLaunchRequest): Promise<MavenTestLaunchPlan>;
+  compileForHotReload(request: MavenHotReloadCompileRequest): Promise<MavenHotReloadCompileResult>;
 }
 
 interface MavenImportParams {
@@ -1996,6 +2010,123 @@ async function prepareMavenTestLaunch(
   };
 }
 
+async function compileMavenForHotReload(
+  req: MavenHotReloadCompileRequest,
+  output: vscode.OutputChannel,
+  treeProvider: MavenTreeProvider
+): Promise<MavenHotReloadCompileResult> {
+  if (activeBuildProcess) {
+    return {
+      success: false,
+      busy: true,
+      durationMs: 0,
+      errors: ['A Maven build is already running. Wait for it to finish or stop it before hot reloading.'],
+    };
+  }
+
+  const startedAt = Date.now();
+  const cfg = getMavenConfig(vscode.Uri.file(req.projectRoot));
+  const exe = resolveMavenExecutable(req.projectRoot);
+  const args: string[] = [req.includeTests ? 'test-compile' : 'compile'];
+
+  const normRoot = path.resolve(req.projectRoot);
+  const relModules: string[] = [];
+  const seenRel = new Set<string>();
+  let coversRoot = false;
+  for (const rawDir of req.moduleDirs ?? []) {
+    if (!rawDir) {
+      continue;
+    }
+    const normMod = path.resolve(rawDir);
+    if (normalizeForCompare(normMod) === normalizeForCompare(normRoot)) {
+      coversRoot = true;
+      break;
+    }
+    if (isPathInsideDir(normMod, normRoot)) {
+      const rel = path.relative(normRoot, normMod).replace(/\\/g, '/');
+      if (rel && !seenRel.has(rel)) {
+        seenRel.add(rel);
+        relModules.push(rel);
+      }
+    }
+  }
+  if (!coversRoot && relModules.length > 0) {
+    args.push('-pl', relModules.join(','), '-am');
+  }
+
+  const settingsFile = cfg.get<string>('userSettingsFile', '').trim();
+  if (settingsFile) {
+    args.push('-s', settingsFile);
+  }
+  const localRepo = cfg.get<string>('localRepository', '').trim();
+  if (localRepo) {
+    args.push(`-Dmaven.repo.local=${localRepo}`);
+  }
+  if (treeProvider.isOfflineMode() || cfg.get<boolean>('offline', false)) {
+    args.push('-o');
+  }
+  const activeProfiles = cfg.get<string[]>('activeProfiles', []);
+  if (activeProfiles.length > 0) {
+    args.push('-P', activeProfiles.join(','));
+  }
+
+  const env = buildMavenEnv(req.projectRoot);
+  output.appendLine(`\n[KB Maven] Hot Code Replace compile: ${formatProcessCommand(exe, args)}`);
+
+  return new Promise<MavenHotReloadCompileResult>((resolve) => {
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let child: cp.ChildProcess;
+    try {
+      child = spawnCrossPlatform(exe, args, {
+        cwd: req.projectRoot,
+        env,
+        detached: process.platform !== 'win32',
+      });
+    } catch (err) {
+      const msg = `Failed to start Maven compile: ${String(err)}`;
+      output.appendLine(`[KB Maven] ${msg}`);
+      resolve({ success: false, durationMs: Date.now() - startedAt, errors: [msg] });
+      return;
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stdoutBuf += text;
+      output.append(text);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stderrBuf += text;
+      output.append(text);
+    });
+    child.on('error', (err) => {
+      const msg = `Failed to start Maven compile: ${err.message}`;
+      output.appendLine(`[KB Maven] ${msg}`);
+      resolve({ success: false, durationMs: Date.now() - startedAt, errors: [msg] });
+    });
+    child.on('close', (code) => {
+      const durationMs = Date.now() - startedAt;
+      if (code === 0) {
+        output.appendLine(`[KB Maven] Hot Code Replace compile succeeded (${durationMs}ms).`);
+        resolve({ success: true, durationMs, errors: [] });
+        return;
+      }
+      const combined = `${stderrBuf}\n${stdoutBuf}`;
+      const errorLines = combined
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && (/^\[ERROR\]/.test(l) || /\berror:/i.test(l)))
+        .slice(0, 12);
+      if (errorLines.length === 0) {
+        errorLines.push(`Maven compile failed with exit code ${code ?? -1}`);
+      }
+      output.appendLine(`[KB Maven] Hot Code Replace compile failed (${durationMs}ms, code=${code ?? -1}).`);
+      resolve({ success: false, durationMs, errors: errorLines });
+    });
+  });
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<KbMavenExtensionApi> {
   const output = vscode.window.createOutputChannel('KB Maven');
   const treeProvider = new MavenTreeProvider(context.extensionPath);
@@ -2336,6 +2467,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbMave
   return {
     apiVersion: 1,
     prepareTestLaunch: (request) => prepareMavenTestLaunch(request, treeProvider),
+    compileForHotReload: (request) => compileMavenForHotReload(request, output, treeProvider),
   };
 }
 

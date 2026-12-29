@@ -4,6 +4,8 @@ import type { ModuleInfo, WorkspaceContext } from './api';
 import type {
   GradleHotReloadCompileRequest,
   GradleHotReloadCompileResult,
+  MavenHotReloadCompileRequest,
+  MavenHotReloadCompileResult,
 } from './gradleLaunch';
 
 export type HotCodeReplaceMode = 'auto' | 'manual' | 'never';
@@ -32,6 +34,9 @@ export interface HotCodeReplaceDeps {
   compileGradleForHotReload: (
     request: GradleHotReloadCompileRequest
   ) => Promise<GradleHotReloadCompileResult | undefined>;
+  compileMavenForHotReload?: (
+    request: MavenHotReloadCompileRequest
+  ) => Promise<MavenHotReloadCompileResult | undefined>;
 }
 
 interface TrackedJdwpSession {
@@ -41,6 +46,7 @@ interface TrackedJdwpSession {
   workspaceRoot?: string;
   mainClass?: string;
   isTestSession: boolean;
+  isMavenLaunched: boolean;
   isRemoteAttach: boolean;
   lastEndMessage?: string;
 }
@@ -85,23 +91,75 @@ export function getHotCodeReplaceFailureAction(): HotCodeReplaceFailureAction {
   return raw === 'restart' ? 'restart' : 'prompt';
 }
 
-function resolveGradleCompileTasks(
-  mod: ModuleInfo | undefined,
-  includeTests: boolean
-): string[] {
-  const tasks: string[] = [];
-  if (mod?.tasks && mod.tasks.length > 0) {
-    const classesTask = mod.tasks.find((t) => t.name === 'classes');
-    if (classesTask?.path) {
-      tasks.push(classesTask.path);
+function findModuleForFile(ws: WorkspaceContext, fsPath: string): ModuleInfo | undefined {
+  let bestMod: ModuleInfo | undefined;
+  let bestScore = -1;
+  for (const mod of ws.modules) {
+    const roots = [
+      ...(mod.sourceRoots ?? []),
+      ...(mod.testSourceRoots ?? []),
+      ...(mod.resourceRoots ?? []),
+    ];
+    for (const root of roots) {
+      if (root && isPathInsideDir(fsPath, root) && root.length > bestScore) {
+        bestMod = mod;
+        bestScore = root.length;
+      }
     }
-    if (includeTests) {
-      const testClassesTask = mod.tasks.find((t) => t.name === 'testClasses');
-      if (testClassesTask?.path) {
-        tasks.push(testClassesTask.path);
+    if (mod.rootDir && isPathInsideDir(fsPath, mod.rootDir)) {
+      const score = mod.rootDir.length - 10000;
+      if (score > bestScore) {
+        bestMod = mod;
+        bestScore = score;
       }
     }
   }
+  return bestMod;
+}
+
+function resolveGradleCompileTasks(
+  ws: WorkspaceContext,
+  primaryMod: ModuleInfo | undefined,
+  changedFiles: string[],
+  includeTests: boolean
+): string[] {
+  const targetModules: ModuleInfo[] = [];
+  const seenModKeys = new Set<string>();
+  const addMod = (mod: ModuleInfo | undefined) => {
+    if (!mod) {
+      return;
+    }
+    const key = mod.rootDir ? normalizePathKey(mod.rootDir) : mod.name;
+    if (seenModKeys.has(key)) {
+      return;
+    }
+    seenModKeys.add(key);
+    targetModules.push(mod);
+  };
+
+  for (const file of changedFiles) {
+    addMod(findModuleForFile(ws, file));
+  }
+  addMod(primaryMod);
+
+  const tasks: string[] = [];
+  const seenTasks = new Set<string>();
+  const addTask = (taskPath: string | undefined) => {
+    if (taskPath && !seenTasks.has(taskPath)) {
+      seenTasks.add(taskPath);
+      tasks.push(taskPath);
+    }
+  };
+
+  for (const mod of targetModules) {
+    if (mod.tasks && mod.tasks.length > 0) {
+      addTask(mod.tasks.find((t) => t.name === 'classes')?.path);
+      if (includeTests) {
+        addTask(mod.tasks.find((t) => t.name === 'testClasses')?.path);
+      }
+    }
+  }
+
   if (tasks.length === 0) {
     tasks.push('classes');
     if (includeTests) {
@@ -276,6 +334,9 @@ export class HotCodeReplaceManager implements vscode.Disposable {
         parentSession?.configuration?.__gradleTestRequest ||
         parentSession?.configuration?.__mavenTestRequest
     );
+    const isMavenLaunched = Boolean(
+      cfg.__isMavenLaunched || parentSession?.configuration?.__mavenTestRequest
+    );
     this.activeJdwpSessions.set(session.id, {
       session,
       parentSession,
@@ -283,6 +344,7 @@ export class HotCodeReplaceManager implements vscode.Disposable {
       workspaceRoot,
       mainClass: typeof cfg.mainClass === 'string' ? cfg.mainClass : undefined,
       isTestSession,
+      isMavenLaunched,
       isRemoteAttach,
     });
     this.updateHasDebugSessionContext();
@@ -450,14 +512,10 @@ export class HotCodeReplaceManager implements vscode.Disposable {
         !group.mod?.languages?.includes('java') &&
         wsFiles.length === 0;
 
-      if (hasKotlinChanges || modIsKotlinOnly) {
-        if (ws.buildTool !== 'gradle') {
-          const msg = `Hot Code Replace for Kotlin files (.kt) is only supported in Gradle projects (${path.basename(ws.projectRoot)}).`;
-          this.deps.outputChannel.appendLine(`[KB Java HCR] ${msg}`);
-          failures.push({ message: msg, session: group.sessions[0] });
-          continue;
-        }
-        const tasks = resolveGradleCompileTasks(group.mod, includeTests);
+      if (ws.buildTool === 'gradle') {
+        // Delegate all Gradle HCR compilation (Java & Kotlin) to Gradle itself so
+        // toolchain JDK, Lombok/APT versions, and compilerArgs match the launch build.
+        const tasks = resolveGradleCompileTasks(ws, group.mod, wsFiles, includeTests);
         const gradleRes = await this.deps.compileGradleForHotReload({
           projectRoot: ws.projectRoot,
           moduleRootDir: group.mod?.rootDir ?? ws.projectRoot,
@@ -478,8 +536,64 @@ export class HotCodeReplaceManager implements vscode.Disposable {
           });
           continue;
         }
+        this.deps.outputChannel.appendLine(
+          `[KB Java HCR] Gradle compile succeeded (${tasks.join(', ')} in ${gradleRes.durationMs}ms).`
+        );
         anyCompiledNewClasses = true;
         readySessions.push(...group.sessions);
+        continue;
+      }
+
+      if (ws.buildTool === 'maven' && group.sessions.some((s) => s.isMavenLaunched)) {
+        const moduleDirs: string[] = [];
+        const seenDirs = new Set<string>();
+        const addDir = (dir: string | undefined) => {
+          if (!dir) {
+            return;
+          }
+          const key = normalizePathKey(dir);
+          if (!seenDirs.has(key)) {
+            seenDirs.add(key);
+            moduleDirs.push(dir);
+          }
+        };
+        for (const file of wsFiles) {
+          addDir(findModuleForFile(ws, file)?.rootDir);
+        }
+        addDir(group.mod?.rootDir);
+
+        const mavenRes = this.deps.compileMavenForHotReload
+          ? await this.deps.compileMavenForHotReload({
+              projectRoot: ws.projectRoot,
+              moduleDirs,
+              includeTests,
+            })
+          : undefined;
+        if (!mavenRes || !mavenRes.success) {
+          const firstErr =
+            mavenRes?.errors?.[0] ?? 'Maven compilation failed during Hot Code Replace.';
+          this.deps.outputChannel.appendLine(`[KB Java HCR] Maven compile failed: ${firstErr}`);
+          for (const err of mavenRes?.errors ?? []) {
+            this.deps.outputChannel.appendLine(`  ${err}`);
+          }
+          failures.push({
+            message: `Compilation failed: ${firstErr}`,
+            session: group.sessions[0],
+          });
+          continue;
+        }
+        this.deps.outputChannel.appendLine(
+          `[KB Java HCR] Maven compile succeeded (${includeTests ? 'test-compile' : 'compile'} in ${mavenRes.durationMs}ms).`
+        );
+        anyCompiledNewClasses = true;
+        readySessions.push(...group.sessions);
+        continue;
+      }
+
+      if (hasKotlinChanges || modIsKotlinOnly) {
+        const msg = `Hot Code Replace for Kotlin files (.kt) is only supported in Gradle projects (${path.basename(ws.projectRoot)}).`;
+        this.deps.outputChannel.appendLine(`[KB Java HCR] ${msg}`);
+        failures.push({ message: msg, session: group.sessions[0] });
         continue;
       }
 
