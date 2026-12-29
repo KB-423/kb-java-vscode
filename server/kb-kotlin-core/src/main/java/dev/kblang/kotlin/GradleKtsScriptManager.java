@@ -135,10 +135,14 @@ final class GradleKtsScriptManager {
             );
             final URLClassLoader activeClassLoader = classLoader;
             Class<?> templateClass = urls.isEmpty() ? null : loadFirstAvailable(activeClassLoader, candidates);
-            boolean gradleBacked = templateClass != null;
             if (templateClass == null) {
-                templateClass = kotlin.script.templates.standard.ScriptTemplateWithArgs.class;
+                try {
+                    classLoader.close();
+                } catch (IOException ignored) {
+                }
+                return null;
             }
+            boolean gradleBacked = true;
 
             ScriptingHostConfiguration baseHost =
                     JvmScriptingHostConfigurationKt.getDefaultJvmScriptingHostConfiguration();
@@ -168,10 +172,6 @@ final class GradleKtsScriptManager {
                         return Unit.INSTANCE;
                     }
             );
-            KClass<?> hostDefClass = JvmClassMappingKt.getKotlinClass(
-                    kotlin.script.experimental.host.ScriptDefinition.class
-            );
-
             kotlin.script.experimental.host.ScriptDefinition baseDef;
             try {
                 KClass<?> templateKClass = JvmClassMappingKt.getKotlinClass(templateClass);
@@ -183,19 +183,13 @@ final class GradleKtsScriptManager {
                         builder -> Unit.INSTANCE
                 );
             } catch (Exception templateErr) {
-                gradleBacked = false;
                 System.err.println("[kb-kotlin-server] Template " + templateClass.getName()
-                        + " failed (" + templateErr.getMessage() + "), falling back to ScriptTemplateWithArgs");
-                KClass<?> fallbackKClass = JvmClassMappingKt.getKotlinClass(
-                        kotlin.script.templates.standard.ScriptTemplateWithArgs.class
-                );
-                baseDef = ConfigurationFromTemplateKt.createScriptDefinitionFromTemplate(
-                        new KotlinType(fallbackKClass),
-                        baseHost,
-                        hostDefClass,
-                        builder -> Unit.INSTANCE,
-                        builder -> Unit.INSTANCE
-                );
+                        + " failed (" + templateErr.getMessage() + ")");
+                try {
+                    classLoader.close();
+                } catch (IOException ignored) {
+                }
+                return null;
             }
 
             List<String> safeImports = implicitImports != null ? implicitImports : List.of();

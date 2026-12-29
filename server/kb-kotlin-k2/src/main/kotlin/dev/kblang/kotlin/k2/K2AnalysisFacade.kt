@@ -1243,50 +1243,6 @@ class K2AnalysisFacade private constructor(
                     hints.add(K2InlayHint(hintOffset, label, "PARAMETER"))
                 }
             }
-            return
-        }
-
-        // Fallback for partially incomplete calls: only when no named arguments are mixed in
-        if (args.any { it.isNamed() }) return
-        val callee = element.calleeExpression as? KtReferenceExpression ?: return
-        val fn = callee.references
-            .filterIsInstance<KtReference>()
-            .firstNotNullOfOrNull { it.resolveToSymbol() as? KaFunctionSymbol } ?: return
-        val params = fn.valueParameters
-        if (params.isEmpty()) return
-        val isConstructor = fn is KaConstructorSymbol
-        val methodName = (fn as? KaNamedFunctionSymbol)?.name?.asString() ?: ""
-        var fallbackNamesLoaded = false
-        var fallbackNames: List<String>? = null
-        val count = minOf(params.size, args.size)
-        for (i in 0 until count) {
-            val arg = args[i]
-            val argExpr = arg.getArgumentExpression() ?: continue
-            if (literalsOnly && !isKotlinLiteralArgument(argExpr)) continue
-            var pName = params[i].name.asString()
-            if (ParameterHintPolicy.isSyntheticParameterName(pName)) {
-                if (!fallbackNamesLoaded) {
-                    fallbackNames = resolveJavaParameterNames(fn, params.size)
-                    fallbackNamesLoaded = true
-                }
-                if (fallbackNames != null && i < fallbackNames.size) {
-                    val recovered = fallbackNames[i]
-                    if (!recovered.isNullOrBlank()) {
-                        pName = recovered
-                    }
-                }
-            }
-            if (ParameterHintPolicy.shouldSuppressForCall(normalizedMode, methodName, params.size, pName, isConstructor)) {
-                continue
-            }
-            if (ParameterHintPolicy.isSameNameArgument(extractKotlinArgumentIdentifier(argExpr), pName)) {
-                continue
-            }
-            val hintOffset = arg.textRange.startOffset
-            if (emittedParamOffsets.add(hintOffset)) {
-                val label = if (params[i].isVararg) "...$pName =" else "$pName ="
-                hints.add(K2InlayHint(hintOffset, label, "PARAMETER"))
-            }
         }
     }
 
@@ -1294,10 +1250,13 @@ class K2AnalysisFacade private constructor(
         val psiMethod = runCatching { fn.psi as? PsiMethod }.getOrNull() ?: return null
         val vFile = runCatching {
             psiMethod.containingClass?.containingFile?.virtualFile ?: psiMethod.containingFile?.virtualFile
-        }.getOrNull()
+        }.getOrNull() ?: return null
         // Only trust PSI parameter names directly for real .java source files; compiled .class ClsParameterImpl
         // fabricates placeholder names (e.g. `p`, `var1`, `x0`) when bytecode has no debug info.
-        if (vFile == null || !vFile.name.endsWith(".class")) {
+        if (!vFile.name.endsWith(".class")) {
+            if (!vFile.name.endsWith(".java")) {
+                return null
+            }
             val psiParams = psiMethod.parameterList.parameters
             if (psiParams.size == expectedCount) {
                 val direct = psiParams.map { it.name }
@@ -1335,7 +1294,6 @@ class K2AnalysisFacade private constructor(
         }
         val typedSourceKey = buildPsiTypedSourceKey(simpleName, psiMethod)
         parsed[typedSourceKey]?.let { if (it.size == expectedCount) return it }
-        parsed["$simpleName#$expectedCount"]?.let { if (it.size == expectedCount) return it }
 
         if (sourceLoadedParamClasses.add(cacheKey)) {
             val realSrc = readRealJavaSourceForVirtualClass(vFile.path)
@@ -1343,7 +1301,6 @@ class K2AnalysisFacade private constructor(
                 parsed.putAll(SourceParameterNameParser.parse(realSrc))
             }
             parsed[typedSourceKey]?.let { if (it.size == expectedCount) return it }
-            parsed["$simpleName#$expectedCount"]?.let { if (it.size == expectedCount) return it }
         }
         return null
     }

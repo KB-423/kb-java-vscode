@@ -1572,10 +1572,11 @@ public class KotlinCompilerEngine {
             return Optional.of(cached.hints());
         }
 
-        K2AnalysisFacade k2 = getOrCreateK2Facade(normalizedUri);
-        if (k2 == null) {
+        K2SessionEntry entry = getOrCreateK2Session(normalizedUri);
+        if (!isSemanticSessionEnabled(normalizedUri, entry)) {
             return Optional.empty();
         }
+        K2AnalysisFacade k2 = entry.facade();
         String text = readCurrentContent(normalizedUri);
         if (text == null) {
             return Optional.empty();
@@ -1612,9 +1613,19 @@ public class KotlinCompilerEngine {
         }
     }
 
+    private static boolean isSemanticSessionEnabled(URI normalizedUri, K2SessionEntry entry) {
+        if (entry == null) {
+            return false;
+        }
+        if (GradleKtsScriptManager.isGradleKts(normalizedUri)) {
+            return entry.gradleTemplateBacked();
+        }
+        return true;
+    }
+
     private K2AnalysisFacade getOrCreateK2Facade(URI normalizedUri) {
         K2SessionEntry entry = getOrCreateK2Session(normalizedUri);
-        return entry != null ? entry.facade() : null;
+        return isSemanticSessionEnabled(normalizedUri, entry) ? entry.facade() : null;
     }
 
     private K2SessionEntry getOrCreateK2Session(URI normalizedUri) {
@@ -1652,6 +1663,10 @@ public class KotlinCompilerEngine {
                 try {
                     WorkspaceContext ws = findWorkspaceForFile(filePath).orElse(null);
                     boolean isGradleKts = GradleKtsScriptManager.isGradleKts(normalizedUri);
+                    if (isGradleKts && ws == null && isAwaitingWorkspaceImport(filePath)) {
+                        // Do not create or cache a degraded K2 script session before the owning Gradle model arrives.
+                        return null;
+                    }
                     KotlinDslScriptInfo scriptInfo = isGradleKts
                             ? GradleKtsScriptManager.findScriptInfo(ws, normalizedUri)
                             : null;
@@ -1663,6 +1678,9 @@ public class KotlinCompilerEngine {
                                     scriptInfo != null ? scriptInfo.getImplicitImports() : List.of()
                             )
                             : null;
+                    if (isGradleKts && (resolvedScript == null || !resolvedScript.gradleBacked())) {
+                        return null;
+                    }
                     ScriptDefinition scriptDef = resolvedScript != null ? resolvedScript.definition() : null;
                     boolean gradleBacked = resolvedScript != null && resolvedScript.gradleBacked();
                     List<Path> cpPaths = cpFiles.stream().map(File::toPath).toList();
@@ -2163,12 +2181,10 @@ public class KotlinCompilerEngine {
         return false;
     }
 
-    private List<File> collectClasspath(WorkspaceContext ws, URI targetUri) {
+    List<File> collectClasspath(WorkspaceContext ws, URI targetUri) {
         Set<File> files = new LinkedHashSet<>();
-        if (ws != null) {
-            boolean scriptDocument = targetUri != null
-                    && targetUri.toString().endsWith(".kts");
-            if (scriptDocument) {
+        if (targetUri != null && targetUri.toString().endsWith(".kts")) {
+            if (GradleKtsScriptManager.isGradleKts(targetUri) && ws != null) {
                 KotlinDslScriptInfo scriptInfo = GradleKtsScriptManager.findScriptInfo(ws, targetUri);
                 if (scriptInfo != null && !scriptInfo.getClassPath().isEmpty()) {
                     for (String s : scriptInfo.getClassPath()) {
@@ -2183,15 +2199,18 @@ public class KotlinCompilerEngine {
                         if (f.exists()) files.add(f);
                     }
                 }
-                boolean hasStdlibForScript = files.stream().anyMatch(f -> f.getName().startsWith("kotlin-stdlib"));
-                if (!hasStdlibForScript) {
-                    File bundledStdlib = locateBundledKotlinStdlib();
-                    if (bundledStdlib != null && bundledStdlib.exists()) {
-                        files.add(bundledStdlib);
-                    }
-                }
-                return new ArrayList<>(files);
             }
+            // Plain .kts scripts must never borrow Gradle's scriptClasspath.
+            boolean hasStdlibForScript = files.stream().anyMatch(f -> f.getName().startsWith("kotlin-stdlib"));
+            if (!hasStdlibForScript) {
+                File bundledStdlib = locateBundledKotlinStdlib();
+                if (bundledStdlib != null && bundledStdlib.exists()) {
+                    files.add(bundledStdlib);
+                }
+            }
+            return new ArrayList<>(files);
+        }
+        if (ws != null) {
             ModuleInfo module = findModuleForFile(ws, Path.of(targetUri)).orElse(null);
             if (module != null) {
                 for (String s : module.getClasspath()) {

@@ -255,7 +255,7 @@ class KotlinCompilerEngineTest {
 
     @Test
     void ktsDefinitionRangesAreShiftedBackToOriginalDocument(@TempDir Path tempDir) throws Exception {
-        Path script = tempDir.resolve("build.gradle.kts");
+        Path script = tempDir.resolve("scratch.kts");
         String scriptText = """
                 val localValue = 1
                 println(localValue)
@@ -740,6 +740,47 @@ class KotlinCompilerEngineTest {
         List<Diagnostic> afterOwnSync = engine.diagnose(pendingKt.toUri());
         assertTrue(afterOwnSync.isEmpty(),
                 "Expected clean K2 diagnostics once owning project workspace arrives, got: " + afterOwnSync);
+    }
+
+    @Test
+    void gradleKtsAwaitingOrUnbackedSkipsCachingAndPlainKtsDoesNotBorrowScriptClasspath(@TempDir Path tempDir) throws Exception {
+        Path fakeGradleJar = tempDir.resolve("fake-gradle-script-lib.jar");
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(fakeGradleJar))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("META-INF/MANIFEST.MF"));
+            jos.write("Manifest-Version: 1.0\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
+
+        Path buildKts = tempDir.resolve("build.gradle.kts");
+        String buildSrc = "val answer = 42\n";
+        Files.writeString(buildKts, buildSrc);
+
+        Path plainKts = tempDir.resolve("helper.kts");
+        String plainSrc = "val msg = \"hello\"\n";
+        Files.writeString(plainKts, plainSrc);
+
+        KotlinCompilerEngine engine = new KotlinCompilerEngine();
+        engine.openDocument(buildKts.toUri(), buildSrc);
+        engine.openDocument(plainKts.toUri(), plainSrc);
+
+        // 1. Unimported build.gradle.kts must wait for owning workspace instead of caching a degraded K2 session.
+        assertTrue(engine.collectK2InlayHints(buildKts.toUri()).isEmpty());
+        assertFalse(engine.hasCachedAnalysis(buildKts.toUri()),
+                "Unimported build.gradle.kts must not cache a degraded K2 script session");
+
+        // 2. Imported Gradle workspace without valid Gradle script template JARs must also refuse fallback caching.
+        WorkspaceContext ws = new WorkspaceContext(tempDir.toString(), tempDir.toString(), "gradle");
+        ws.setScriptClasspath(List.of(fakeGradleJar.toString()));
+        engine.updateWorkspace(ws);
+
+        assertTrue(engine.collectK2InlayHints(buildKts.toUri()).isEmpty());
+        assertFalse(engine.hasCachedAnalysis(buildKts.toUri()),
+                "build.gradle.kts without Gradle template classes must not fall back to ScriptTemplateWithArgs");
+
+        // 3. Plain .kts inside a Gradle workspace must NOT borrow ws.getScriptClasspath().
+        List<java.io.File> plainCp = engine.collectClasspath(ws, plainKts.toUri());
+        assertTrue(plainCp.stream().noneMatch(f -> f.getAbsolutePath().equals(fakeGradleJar.toAbsolutePath().normalize().toString())),
+                "Plain .kts must not borrow Gradle scriptClasspath, got: " + plainCp);
     }
 
     private static ModuleInfo module(String name, Path root) {

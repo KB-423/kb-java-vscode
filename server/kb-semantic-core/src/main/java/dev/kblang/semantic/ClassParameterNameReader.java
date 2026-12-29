@@ -114,9 +114,6 @@ final class ClassParameterNameReader {
                     : methodName;
             String typedSourceKey = buildTypedSourceKey(simpleName, params, session.types());
             found = methodMap.get(typedSourceKey);
-            if (found == null) {
-                found = methodMap.get(simpleName + "#" + params.size());
-            }
             // Interface abstract methods (e.g. List.add, Map.put) have no LocalVariableTable even when
             // default/static methods on the same interface do: lazily load real -sources.jar / src.zip.
             if (found == null && jarSourceResolver != null && sourceLoadedClasses.add(binaryName)) {
@@ -127,9 +124,6 @@ final class ClassParameterNameReader {
                     System.err.println("[kb-java-server] Failed to read source parameter names for " + binaryName + ": " + e.getMessage());
                 }
                 found = methodMap.get(typedSourceKey);
-                if (found == null) {
-                    found = methodMap.get(simpleName + "#" + params.size());
-                }
             }
         }
         if (found != null && found.size() == params.size()) {

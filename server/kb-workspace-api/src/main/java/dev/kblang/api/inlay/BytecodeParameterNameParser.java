@@ -123,8 +123,10 @@ public final class BytecodeParameterNameParser {
     }
 
     /**
-     * Looks up parameter names by {@code methodName + paramDescriptorPrefix} (ignoring return type),
-     * falling back to a unique match by {@code methodName} and parameter count when unambiguous.
+     * Looks up parameter names strictly by {@code methodName + paramDescriptorPrefix}
+     * (ignoring return type) with matching {@code paramCount}. Returns {@code null}
+     * when the exact parameter descriptor is unavailable or does not match, avoiding
+     * false matches against same-arity overloads.
      */
     public static List<String> lookup(
             Map<String, List<String>> parsed,
@@ -132,28 +134,17 @@ public final class BytecodeParameterNameParser {
             String paramDescriptorPrefix,
             int paramCount
     ) {
-        if (parsed == null || parsed.isEmpty() || methodName == null) {
+        if (parsed == null || parsed.isEmpty() || methodName == null
+                || paramDescriptorPrefix == null || paramDescriptorPrefix.isEmpty()) {
             return null;
         }
-        if (paramDescriptorPrefix != null && !paramDescriptorPrefix.isEmpty()) {
-            String prefix = methodName + paramDescriptorPrefix;
-            for (Map.Entry<String, List<String>> e : parsed.entrySet()) {
-                if (e.getKey().startsWith(prefix) && e.getValue().size() == paramCount) {
-                    return e.getValue();
-                }
-            }
-        }
-        List<String> uniqueMatch = null;
-        String namePrefix = methodName + "(";
+        String prefix = methodName + paramDescriptorPrefix;
         for (Map.Entry<String, List<String>> e : parsed.entrySet()) {
-            if (e.getKey().startsWith(namePrefix) && e.getValue().size() == paramCount) {
-                if (uniqueMatch != null) {
-                    return null; // ambiguous overload with same arity
-                }
-                uniqueMatch = e.getValue();
+            if (e.getKey().startsWith(prefix) && e.getValue().size() == paramCount) {
+                return e.getValue();
             }
         }
-        return uniqueMatch;
+        return null;
     }
 
     private static String[] parseCodeAttributeForLvt(

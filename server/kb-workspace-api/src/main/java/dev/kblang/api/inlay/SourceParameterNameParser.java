@@ -13,8 +13,10 @@ import javax.tools.ToolProvider;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Shared parser that extracts real method/constructor parameter names from actual {@code .java}
@@ -29,11 +31,13 @@ public final class SourceParameterNameParser {
     }
 
     /**
-     * Parses Java source text and returns parameter name lists keyed by both
-     * {@code simpleName(Type1,Type2)} (overload-disambiguated) and {@code simpleName#arity}.
+     * Parses Java source text and returns parameter name lists keyed strictly by
+     * {@code simpleName(Type1,Type2)} (overload-disambiguated). Ambiguous keys that
+     * collide after type normalization within the same source file are omitted.
      */
     public static Map<String, List<String>> parse(String sourceContent) {
         Map<String, List<String>> map = new HashMap<>();
+        Set<String> ambiguousKeys = new HashSet<>();
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null || sourceContent == null || sourceContent.isBlank()) {
             return map;
@@ -61,9 +65,15 @@ public final class SourceParameterNameParser {
                                 if (i > 0) typeSig.append(',');
                                 typeSig.append(normalizeTypeName(vt.getType() != null ? vt.getType().toString() : ""));
                             }
-                            String mName = node.getName().toString();
-                            map.putIfAbsent(mName + "(" + typeSig + ")", names);
-                            map.putIfAbsent(mName + "#" + params.size(), names);
+                            String key = node.getName().toString() + "(" + typeSig + ")";
+                            if (!ambiguousKeys.contains(key)) {
+                                if (map.containsKey(key)) {
+                                    map.remove(key);
+                                    ambiguousKeys.add(key);
+                                } else {
+                                    map.put(key, names);
+                                }
+                            }
                         }
                         return super.visitMethod(node, unused);
                     }
