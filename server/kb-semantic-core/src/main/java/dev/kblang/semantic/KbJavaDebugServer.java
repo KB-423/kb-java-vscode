@@ -186,6 +186,43 @@ public final class KbJavaDebugServer {
                 }
             }
 
+            // 1b. Search currently open standalone / editor documents (covers standalone .java debugging)
+            if (compilerEngine != null) {
+                String expectedFileName = topLevelFqn.contains(".")
+                        ? topLevelFqn.substring(topLevelFqn.lastIndexOf('.') + 1) + ".java"
+                        : topLevelFqn + ".java";
+                String expectedPkg = topLevelFqn.contains(".")
+                        ? topLevelFqn.substring(0, topLevelFqn.lastIndexOf('.'))
+                        : "";
+                String filenameFallback = null;
+                for (Map.Entry<URI, String> entry : compilerEngine.getOpenDocumentsSnapshot().entrySet()) {
+                    URI openUri = entry.getKey();
+                    if (openUri == null || !"file".equalsIgnoreCase(openUri.getScheme())) {
+                        continue;
+                    }
+                    Path openPath;
+                    try {
+                        openPath = Path.of(openUri).toAbsolutePath().normalize();
+                    } catch (Exception ignored) {
+                        continue;
+                    }
+                    String fileName = openPath.getFileName() != null ? openPath.getFileName().toString() : "";
+                    if (!fileName.equals(expectedFileName)) {
+                        continue;
+                    }
+                    String docPkg = JavaCompilerEngine.extractPackageName(entry.getValue());
+                    if (expectedPkg.equals(docPkg)) {
+                        return openPath.toUri().toString();
+                    }
+                    if (filenameFallback == null) {
+                        filenameFallback = openPath.toUri().toString();
+                    }
+                }
+                if (filenameFallback != null) {
+                    return filenameFallback;
+                }
+            }
+
             // 2. Search compiled class directories for a local bytecode virtual document
             String relClassPath = topLevelFqn.replace('.', '/') + ".class";
             for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {

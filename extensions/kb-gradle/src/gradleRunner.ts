@@ -86,10 +86,75 @@ interface PendingInlineRun {
   cwd: string;
   env: NodeJS.ProcessEnv;
   initScriptPath: string;
+  initScriptContent?: string;
 }
 
 const pendingInlineRuns = new Map<string, PendingInlineRun>();
+const MAX_PENDING_INLINE_RUNS = 32;
 let inlineRunCounter = 0;
+
+function killProcessTreeAndWait(proc: cp.ChildProcess | undefined, timeoutMs = 3000): Promise<void> {
+  const pid = proc?.pid;
+  if (!proc || !pid || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let forceKillTimer: NodeJS.Timeout | undefined;
+    let hardTimeout: NodeJS.Timeout | undefined;
+    const done = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+      }
+      if (hardTimeout) {
+        clearTimeout(hardTimeout);
+      }
+      proc.removeListener('exit', done);
+      proc.removeListener('close', done);
+      resolve();
+    };
+    proc.once('exit', done);
+    proc.once('close', done);
+    hardTimeout = setTimeout(done, timeoutMs);
+
+    if (process.platform === 'win32') {
+      const killer = cp.spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+      });
+      return;
+    }
+
+    const signalGroup = (signal: NodeJS.Signals): void => {
+      try {
+        process.kill(-pid, signal);
+      } catch {
+        try {
+          proc.kill(signal);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    signalGroup('SIGTERM');
+    forceKillTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        signalGroup('SIGKILL');
+      }
+    }, Math.min(1500, Math.max(300, timeoutMs - 500)));
+  });
+}
 
 function escapeGroovyString(value: string): string {
   return value
@@ -381,7 +446,15 @@ export function registerGradleInlineRunAdapter(context: vscode.ExtensionContext)
       if (!spec) {
         return undefined;
       }
-      pendingInlineRuns.delete(runId!);
+      // Keep the spec in pendingInlineRuns so VS Code Restart (Ctrl+Shift+F5) can re-launch it,
+      // and recreate the temporary init script if the previous run already cleaned it up.
+      if (spec.initScriptPath && !fs.existsSync(spec.initScriptPath) && spec.initScriptContent) {
+        try {
+          fs.writeFileSync(spec.initScriptPath, spec.initScriptContent, 'utf8');
+        } catch {
+          // ignore; Gradle will surface a clear error if the script cannot be recreated
+        }
+      }
       return new vscode.DebugAdapterInlineImplementation(new GradleInlineRunDebugAdapter(spec));
     },
   };
@@ -393,6 +466,9 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
   readonly onDidSendMessage: vscode.Event<vscode.DebugProtocolMessage> = this.sendEmitter.event;
   private seq = 1;
   private proc: cp.ChildProcess | undefined;
+  private disposed = false;
+  private terminatedSent = false;
+  private stopPromise: Promise<void> | undefined;
 
   constructor(private readonly spec: PendingInlineRun) {}
 
@@ -415,16 +491,46 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
         this.sendResponse(req, req.command === 'threads' ? { threads: [] } : {});
         break;
       case 'terminate':
+        void this.handleStopRequest(req, true);
+        break;
       case 'disconnect':
-        killProcessTree(this.proc);
-        safeUnlink(this.spec.initScriptPath);
-        this.sendResponse(req, {});
-        this.sendEvent('terminated');
+        void this.handleStopRequest(req, false);
         break;
       default:
         this.sendResponse(req, {});
         break;
     }
+  }
+
+  private async handleStopRequest(
+    req: { seq?: number; command?: string },
+    emitTerminated: boolean
+  ): Promise<void> {
+    await this.stopOwnedProcess();
+    this.sendResponse(req, {});
+    if (emitTerminated) {
+      this.emitTerminatedOnce();
+    }
+  }
+
+  private stopOwnedProcess(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+    const owned = this.proc;
+    this.stopPromise = (async () => {
+      await killProcessTreeAndWait(owned);
+      safeUnlink(this.spec.initScriptPath);
+    })();
+    return this.stopPromise;
+  }
+
+  private emitTerminatedOnce(): void {
+    if (this.terminatedSent || this.disposed) {
+      return;
+    }
+    this.terminatedSent = true;
+    this.sendEvent('terminated');
   }
 
   private startGradleProcess(): void {
@@ -444,7 +550,7 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
     child.on('error', (err) => {
       this.emitOutput('stderr', `[KB Gradle] Failed to start Gradle: ${err.message}\n`);
       safeUnlink(this.spec.initScriptPath);
-      this.sendEvent('terminated');
+      this.emitTerminatedOnce();
     });
     child.on('exit', (code, signal) => {
       safeUnlink(this.spec.initScriptPath);
@@ -453,11 +559,14 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
         `\n[KB Gradle] Process exited${code !== null ? ` with code ${code}` : ''}${signal ? ` (signal ${signal})` : ''}\n`
       );
       this.sendEvent('exited', { exitCode: code ?? 0 });
-      this.sendEvent('terminated');
+      this.emitTerminatedOnce();
     });
   }
 
   private sendResponse(req: { seq?: number; command?: string }, body: unknown): void {
+    if (this.disposed) {
+      return;
+    }
     this.sendEmitter.fire({
       seq: this.seq++,
       type: 'response',
@@ -469,6 +578,9 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
   }
 
   private sendEvent(event: string, body?: unknown): void {
+    if (this.disposed) {
+      return;
+    }
     this.sendEmitter.fire({
       seq: this.seq++,
       type: 'event',
@@ -482,8 +594,8 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
   }
 
   dispose(): void {
-    killProcessTree(this.proc);
-    safeUnlink(this.spec.initScriptPath);
+    this.disposed = true;
+    void this.stopOwnedProcess();
     this.sendEmitter.dispose();
   }
 }
@@ -936,6 +1048,14 @@ export async function launchMainWithGradle(
       return true;
     }
     const runId = `kb-gradle-run-${++inlineRunCounter}`;
+    let initScriptContent: string | undefined;
+    if (plan.initScriptPath && fs.existsSync(plan.initScriptPath)) {
+      try {
+        initScriptContent = fs.readFileSync(plan.initScriptPath, 'utf8');
+      } catch {
+        initScriptContent = undefined;
+      }
+    }
     pendingInlineRuns.set(runId, {
       title,
       exe: plan.command,
@@ -943,7 +1063,14 @@ export async function launchMainWithGradle(
       cwd: plan.cwd,
       env: plan.env,
       initScriptPath: plan.initScriptPath,
+      initScriptContent,
     });
+    if (pendingInlineRuns.size > MAX_PENDING_INLINE_RUNS) {
+      const oldestKey = pendingInlineRuns.keys().next().value;
+      if (oldestKey) {
+        pendingInlineRuns.delete(oldestKey);
+      }
+    }
     return vscode.debug.startDebugging(
       folder,
       {

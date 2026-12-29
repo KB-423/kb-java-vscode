@@ -274,6 +274,14 @@
           "default": "",
           "description": "Project JDK home directory used by KB Java for incremental compilation, Run/Debug javaExec, and JDK 8 compatibility (independent of kb.maven.javaHome / kb.gradle.javaHome)."
         },
+        "kb.java.referencedLibraries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional JAR files, class directories, or glob patterns (e.g. \"lib/**/*.jar\") added to standalone Java LSP analysis, compilation, and Run/Debug classpaths."
+        },
         "kb.java.socketPort": {
           "type": "number",
           "default": 0,
@@ -403,6 +411,13 @@
                 "type": ["string", "array"],
                 "description": "JVM options (e.g. -Dspring.profiles.active=dev -Xmx512m)."
               },
+              "classPaths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Classpath entries for launching the application. Include \"$Auto\" to merge with automatically resolved project or referencedLibraries classpaths; omit \"$Auto\" to override."
+              },
               "cwd": {
                 "type": "string",
                 "description": "Working directory for the launched Java process."
@@ -479,6 +494,13 @@
               "vmArgs": {
                 "type": ["string", "array"],
                 "description": "JVM options (e.g. -Dspring.profiles.active=dev -Xmx512m)."
+              },
+              "classPaths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Classpath entries for launching the application. Include \"$Auto\" to merge with automatically resolved project or referencedLibraries classpaths; omit \"$Auto\" to override."
               },
               "cwd": {
                 "type": "string",

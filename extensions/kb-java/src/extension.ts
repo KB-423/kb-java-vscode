@@ -41,6 +41,14 @@ import {
   MavenTestLaunchRequest,
 } from './gradleLaunch';
 import { HotCodeReplaceManager } from './hotCodeReplace';
+import { collectLaunchClassPaths } from './launchClasspaths';
+import {
+  compileStandaloneJavaFile,
+  mergeLaunchClassPaths,
+  resolveReferencedLibraries,
+  resolveStandaloneOutputDir,
+  resolveStandaloneSourceRoot,
+} from './standaloneLaunch';
 import { createWorkspaceBus } from './workspaceBus';
 
 interface ResolveJarEntryResult {
@@ -425,6 +433,63 @@ async function prepareGradleMainLaunch(
   return api.prepareMainLaunch(req);
 }
 
+let launchPlanSeq = 0;
+const consumedLaunchPlanTokens = new Set<string>();
+
+function nextLaunchPlanToken(): string {
+  return `kb-plan-${Date.now()}-${++launchPlanSeq}`;
+}
+
+function isLaunchPlanUsable(
+  plan: GradleMainLaunchPlan | undefined,
+  planToken: unknown
+): boolean {
+  if (!plan || typeof planToken !== 'string' || !planToken) {
+    return false;
+  }
+  if (consumedLaunchPlanTokens.has(planToken)) {
+    return false;
+  }
+  return !plan.initScriptPath || fs.existsSync(plan.initScriptPath);
+}
+
+function markLaunchPlanConsumed(planToken: unknown): void {
+  if (typeof planToken !== 'string' || !planToken) {
+    return;
+  }
+  consumedLaunchPlanTokens.add(planToken);
+  if (consumedLaunchPlanTokens.size > 256) {
+    const first = consumedLaunchPlanTokens.values().next().value;
+    if (first) {
+      consumedLaunchPlanTokens.delete(first);
+    }
+  }
+}
+
+let compileTokenSeq = 0;
+const consumedCompileTokens = new Set<string>();
+
+function nextCompileToken(): string {
+  return `kb-compile-${Date.now()}-${++compileTokenSeq}`;
+}
+
+function isCompileTokenFresh(compileToken: unknown): boolean {
+  return typeof compileToken === 'string' && compileToken.length > 0 && !consumedCompileTokens.has(compileToken);
+}
+
+function markCompileTokenConsumed(compileToken: unknown): void {
+  if (typeof compileToken !== 'string' || !compileToken) {
+    return;
+  }
+  consumedCompileTokens.add(compileToken);
+  if (consumedCompileTokens.size > 256) {
+    const first = consumedCompileTokens.values().next().value;
+    if (first) {
+      consumedCompileTokens.delete(first);
+    }
+  }
+}
+
 async function delegateMainLaunchToGradle(
   req: GradleMainLaunchRequest
 ): Promise<boolean> {
@@ -446,6 +511,7 @@ async function delegateMainLaunchToGradle(
       console: req.console || plan.consoleMode,
       __gradleLaunchRequest: req,
       __gradleLaunchPlan: plan,
+      __planToken: nextLaunchPlanToken(),
       __preparedAt: Date.now(),
     },
     { noDebug: Boolean(req.noDebug) }
@@ -600,6 +666,7 @@ async function delegateTestLaunch(
         console: consoleMode,
         __gradleTestRequest: req,
         __gradleLaunchPlan: plan,
+        __planToken: nextLaunchPlanToken(),
         __preparedAt: Date.now(),
       },
       { noDebug }
@@ -634,6 +701,7 @@ async function delegateTestLaunch(
         console: consoleMode,
         __mavenTestRequest: req,
         __gradleLaunchPlan: plan,
+        __planToken: nextLaunchPlanToken(),
         __preparedAt: Date.now(),
       },
       { noDebug }
@@ -723,76 +791,13 @@ function findWorkspaceAndModule(
   }
   if (!mod && mainClass) {
     const relJava = mainClass.replace(/\./g, path.sep) + '.java';
-    mod = ws.modules.find((m) =>
-      (m.sourceRoots ?? []).some((sr) => fs.existsSync(path.join(sr, relJava)))
+    mod = ws.modules.find(
+      (m) =>
+        (m.sourceRoots ?? []).some((sr) => fs.existsSync(path.join(sr, relJava))) ||
+        (m.testSourceRoots ?? []).some((sr) => fs.existsSync(path.join(sr, relJava)))
     );
   }
   return { ws, mod };
-}
-
-function collectLaunchClassPaths(
-  ws: WorkspaceContext,
-  mod?: ModuleInfo,
-  isTestSource = false
-): string[] {
-  const cpSet = new Set<string>();
-  const addIfExists = (p?: string): void => {
-    if (p && fs.existsSync(p)) {
-      cpSet.add(path.resolve(p));
-    }
-  };
-  const addModuleOutput = (m: ModuleInfo): void => {
-    const outputCandidates = new Set<string>();
-    if (m.outputDir) {
-      outputCandidates.add(m.outputDir);
-    }
-    for (const classesDir of m.classesDirs ?? []) {
-      outputCandidates.add(classesDir);
-    }
-    if (m.rootDir) {
-      outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'java', 'main'));
-      outputCandidates.add(path.join(m.rootDir, 'build', 'classes', 'kotlin', 'main'));
-      outputCandidates.add(path.join(m.rootDir, 'target', 'classes'));
-    }
-    let addedOutput = false;
-    for (const candidate of outputCandidates) {
-      if (fs.existsSync(candidate)) {
-        addIfExists(candidate);
-        addedOutput = true;
-      }
-    }
-    if (!addedOutput) {
-      // Maven resources are already copied & filtered into target/classes; do NOT add raw src/main/resources
-      // alongside target/classes or MyBatis/Spring will scan duplicate XML/YAML resources.
-      // Gradle projects always delegate execution to Gradle directly.
-      for (const r of m.resourceRoots ?? []) {
-        addIfExists(r);
-      }
-    }
-  };
-
-  if (mod) {
-    addModuleOutput(mod);
-  }
-  for (const m of ws.modules) {
-    addModuleOutput(m);
-  }
-  // Launch uses runtime classpath; semantic analysis/compilation uses the compile-oriented classpath.
-  const runtimeEntries = (m: ModuleInfo): string[] =>
-    isTestSource && m.testRuntimeClasspath && m.testRuntimeClasspath.length > 0
-      ? m.testRuntimeClasspath
-      : m.runtimeClasspath && m.runtimeClasspath.length > 0
-        ? m.runtimeClasspath
-        : isTestSource && m.testClasspath && m.testClasspath.length > 0
-          ? m.testClasspath
-          : m.classpath;
-  const jarModules = mod && runtimeEntries(mod).length > 0 ? [mod] : ws.modules;
-  for (const m of jarModules) {
-    for (const entry of runtimeEntries(m)) {
-      addIfExists(entry);
-    }
-  }
-  return Array.from(cpSet);
 }
 
 function collectSourcePaths(ws: WorkspaceContext): string[] {
@@ -811,6 +816,34 @@ function collectSourcePaths(ws: WorkspaceContext): string[] {
 function resolveKbJavaHome(scopeUri?: vscode.Uri): string {
   const raw = vscode.workspace.getConfiguration('kb.java', scopeUri).get<string>('javaHome', '').trim();
   return raw ? path.resolve(raw) : '';
+}
+
+function collectResolvedReferencedLibraries(
+  scopeUri?: vscode.Uri,
+  extraBaseDir?: string
+): string[] {
+  const patterns = vscode.workspace
+    .getConfiguration('kb.java', scopeUri)
+    .get<string[]>('referencedLibraries', []);
+  if (!Array.isArray(patterns) || patterns.length === 0) {
+    return [];
+  }
+  const baseDirs: string[] = [];
+  if (scopeUri) {
+    const folder = vscode.workspace.getWorkspaceFolder(scopeUri);
+    if (folder) {
+      baseDirs.push(folder.uri.fsPath);
+    }
+  }
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    if (!baseDirs.includes(folder.uri.fsPath)) {
+      baseDirs.push(folder.uri.fsPath);
+    }
+  }
+  if (extraBaseDir && !baseDirs.includes(extraBaseDir)) {
+    baseDirs.push(extraBaseDir);
+  }
+  return resolveReferencedLibraries(patterns, baseDirs);
 }
 
 function buildJavaChildEnv(javaHome: string): NodeJS.ProcessEnv {
@@ -866,10 +899,45 @@ function clearOutputIfConfigured(output: vscode.OutputChannel): void {
   }
 }
 
+async function compileStandaloneJavaBeforeLaunch(
+  javaFilePath: string,
+  outputDir: string | undefined,
+  extraClassPaths: string[] | undefined,
+  outputChannel: vscode.OutputChannel
+): Promise<{ success: boolean; outputDir: string }> {
+  clearOutputIfConfigured(outputChannel);
+  await vscode.workspace.saveAll(false);
+  const scopeUri = vscode.Uri.file(javaFilePath);
+  const javaHome = resolveKbJavaHome(scopeUri);
+  const res = await compileStandaloneJavaFile({
+    javaFilePath,
+    outputDir,
+    javaHome,
+    extraClassPaths,
+    env: buildJavaChildEnv(javaHome),
+  });
+  if (res.success) {
+    outputChannel.appendLine(
+      `[KB Java] Standalone javac succeeded (${path.basename(javaFilePath)} in ${res.durationMs}ms).`
+    );
+    return { success: true, outputDir: res.outputDir };
+  }
+  outputChannel.appendLine(`[KB Java] Standalone javac failed (${res.durationMs}ms):`);
+  for (const err of res.errors) {
+    outputChannel.appendLine(`  ${err}`);
+  }
+  outputChannel.show(true);
+  void vscode.window.showErrorMessage(
+    `KB Java: Compilation failed (${res.errors[0] ?? 'see KB Java output'}).`
+  );
+  return { success: false, outputDir: res.outputDir };
+}
+
 async function compileModuleBeforeLaunch(
   ws: WorkspaceContext,
   mod: ModuleInfo | undefined,
-  outputChannel: vscode.OutputChannel
+  outputChannel: vscode.OutputChannel,
+  includeTests = false
 ): Promise<boolean> {
   clearOutputIfConfigured(outputChannel);
   // Save dirty buffers first so timestamp-based incremental compilation sees latest edits
@@ -880,6 +948,7 @@ async function compileModuleBeforeLaunch(
     try {
       const incRes = await sendJavaServerRequest<CompileWorkspaceResult>('kb/compileWorkspace', {
         workspaceId: ws.workspaceId,
+        includeTests,
       });
       if (!incRes) {
         throw new Error('Java backend is not ready');
@@ -907,24 +976,63 @@ async function compileModuleBeforeLaunch(
     }
   }
 
-  // 2. Cold fallback: run Maven once to populate target/classes and filtered resources
+  // 2. Cold fallback: run Maven once to populate target/classes (and target/test-classes) + filtered resources
   const projectRoot = path.resolve(ws.projectRoot);
-  let cmd: string;
-  let args: string[];
-
-  if (ws.buildTool === 'maven') {
-    const mvnw = path.join(projectRoot, process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw');
-    cmd = fs.existsSync(mvnw) ? mvnw : (process.platform === 'win32' ? 'mvn.cmd' : 'mvn');
-    const isSubModule = mod && mod.rootDir && path.resolve(mod.rootDir) !== projectRoot;
-    if (isSubModule && mod) {
-      const relMod = path.relative(projectRoot, path.resolve(mod.rootDir)).replace(/\\/g, '/');
-      args = ['-pl', relMod, '-am', 'compile', '-DskipTests'];
-    } else {
-      args = ['compile', '-DskipTests'];
-    }
-  } else {
+  if (ws.buildTool !== 'maven') {
     return true;
   }
+
+  // Prefer KB Maven extension API so userSettingsFile, localRepository, activeProfiles, offline,
+  // mavenHome, and kb.maven.javaHome are all respected consistently.
+  const mavenExt = vscode.extensions.getExtension<KbMavenExtensionApi>('kb423.kb-maven');
+  if (mavenExt) {
+    try {
+      const api = await mavenExt.activate();
+      if (api && api.apiVersion >= 1 && typeof api.compileForHotReload === 'function') {
+        const res = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `KB Java: Compiling ${mod?.name ?? path.basename(projectRoot)} (Maven)...`,
+            cancellable: false,
+          },
+          () =>
+            api.compileForHotReload!({
+              projectRoot,
+              moduleDirs: mod?.rootDir ? [mod.rootDir] : [],
+              includeTests,
+            })
+        );
+        if (res.success) {
+          outputChannel.appendLine(
+            `[KB Java] Cold Maven build succeeded (${includeTests ? 'test-compile' : 'compile'} in ${res.durationMs}ms).`
+          );
+          return true;
+        }
+        outputChannel.appendLine(`[KB Java] Cold Maven build failed (${res.durationMs}ms):`);
+        for (const err of res.errors ?? []) {
+          outputChannel.appendLine(`  ${err}`);
+        }
+        outputChannel.show(true);
+        void vscode.window.showErrorMessage(
+          `KB Java: Compilation failed (${res.errors?.[0] ?? 'see KB Maven output'}).`
+        );
+        return false;
+      }
+    } catch (err) {
+      outputChannel.appendLine(
+        `[KB Java] KB Maven compile API unavailable (${String(err)}), falling back to direct mvn...`
+      );
+    }
+  }
+
+  const mvnw = path.join(projectRoot, process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw');
+  const cmd = fs.existsSync(mvnw) ? mvnw : (process.platform === 'win32' ? 'mvn.cmd' : 'mvn');
+  const goal = includeTests ? 'test-compile' : 'compile';
+  const isSubModule = mod && mod.rootDir && path.resolve(mod.rootDir) !== projectRoot;
+  const args =
+    isSubModule && mod
+      ? ['-pl', path.relative(projectRoot, path.resolve(mod.rootDir)).replace(/\\/g, '/'), '-am', goal, '-DskipTests']
+      : [goal, '-DskipTests'];
 
   const javaHome = resolveKbJavaHome(vscode.Uri.file(projectRoot));
   const buildEnv = buildJavaChildEnv(javaHome);
@@ -1184,22 +1292,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       if (config.request !== 'launch') {
         return config;
       }
-      if (config.__gradleLaunchRequest) {
-        const preparedAt = Number(config.__preparedAt ?? 0);
+      if (
+        config.__gradleLaunchRequest ||
+        config.__gradleTestRequest ||
+        config.__mavenTestRequest
+      ) {
         const existingPlan = config.__gradleLaunchPlan as GradleMainLaunchPlan | undefined;
-        const planStillFresh =
-          Boolean(existingPlan) &&
-          Boolean(existingPlan?.initScriptPath && fs.existsSync(existingPlan.initScriptPath)) &&
-          Date.now() - preparedAt < 2500;
-        if (!planStillFresh) {
+        if (!isLaunchPlanUsable(existingPlan, config.__planToken)) {
           await vscode.workspace.saveAll(false);
-          const freshPlan = await prepareGradleMainLaunch(
-            config.__gradleLaunchRequest as GradleMainLaunchRequest
-          );
+          let freshPlan: GradleMainLaunchPlan | undefined;
+          if (config.__gradleLaunchRequest) {
+            freshPlan = await prepareGradleMainLaunch(
+              config.__gradleLaunchRequest as GradleMainLaunchRequest
+            );
+          } else if (config.__gradleTestRequest) {
+            freshPlan = await prepareGradleTestLaunch(
+              config.__gradleTestRequest as GradleTestLaunchRequest
+            );
+          } else if (config.__mavenTestRequest) {
+            freshPlan = await prepareMavenTestLaunch(
+              config.__mavenTestRequest as MavenTestLaunchRequest
+            );
+          }
           if (!freshPlan) {
             return undefined;
           }
           config.__gradleLaunchPlan = freshPlan;
+          config.__planToken = nextLaunchPlanToken();
           config.__preparedAt = Date.now();
           config.console = freshPlan.consoleMode;
           config.noDebug = freshPlan.noDebug;
@@ -1252,6 +1371,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         }
         config.__gradleLaunchRequest = gradleReq;
         config.__gradleLaunchPlan = plan;
+        config.__planToken = nextLaunchPlanToken();
         config.__preparedAt = Date.now();
         config.console = plan.consoleMode;
         config.noDebug = plan.noDebug;
@@ -1263,26 +1383,74 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       config.vmArgs = normalizeLaunchArguments(config.vmArgs);
 
       // Compile before EVERY launch AND EVERY Restart (Ctrl+Shift+F5)
+      const isTestMain = isTestSourcePath(activeFsPath, mod);
       const globalBuild = vscode.workspace
         .getConfiguration('kb.java')
         .get<boolean>('run.buildBeforeLaunch', true);
       const shouldBuild = config.buildBeforeLaunch !== undefined ? Boolean(config.buildBeforeLaunch) : globalBuild;
       if (ws && shouldBuild) {
-        const ok = await compileModuleBeforeLaunch(ws, mod, outputChannel);
+        const ok = await compileModuleBeforeLaunch(ws, mod, outputChannel, isTestMain);
         if (!ok) {
           return undefined;
         }
         config.__compiledAt = Date.now();
+        config.__compileToken = nextCompileToken();
+      } else if (!ws && activeFsPath && activeFsPath.endsWith('.java')) {
+        const userCp = Array.isArray(config.__userClassPaths)
+          ? (config.__userClassPaths as string[])
+          : Array.isArray(config.classPaths)
+            ? config.classPaths.filter((p): p is string => typeof p === 'string' && p.length > 0)
+            : [];
+        config.__userClassPaths = userCp;
+        const referencedLibs = collectResolvedReferencedLibraries(
+          vscode.Uri.file(activeFsPath),
+          path.dirname(path.resolve(activeFsPath))
+        );
+        const preferredOutDir =
+          typeof config.__standaloneOutputDir === 'string' && config.__standaloneOutputDir
+            ? config.__standaloneOutputDir
+            : resolveStandaloneOutputDir(activeFsPath);
+        const compileExtraCp = mergeLaunchClassPaths(referencedLibs, userCp).filter(
+          (p) => path.resolve(p) !== path.resolve(preferredOutDir)
+        );
+        if (shouldBuild) {
+          const compiled = await compileStandaloneJavaBeforeLaunch(
+            activeFsPath,
+            preferredOutDir,
+            compileExtraCp,
+            outputChannel
+          );
+          if (!compiled.success) {
+            return undefined;
+          }
+          config.__standaloneOutputDir = compiled.outputDir;
+          config.__compiledAt = Date.now();
+          config.__compileToken = nextCompileToken();
+        } else {
+          config.__standaloneOutputDir = preferredOutDir;
+        }
+        const outDir = config.__standaloneOutputDir as string;
+        config.classPaths = mergeLaunchClassPaths(referencedLibs, userCp, [outDir]);
+        if (!Array.isArray(config.sourcePaths) || config.sourcePaths.length === 0) {
+          const sourceRoot = resolveStandaloneSourceRoot(activeFsPath, config.mainClass);
+          const fileDir = path.dirname(path.resolve(activeFsPath));
+          config.sourcePaths =
+            path.resolve(sourceRoot) === fileDir ? [fileDir] : [sourceRoot, fileDir];
+        }
+        if (!config.cwd) {
+          config.cwd = path.dirname(path.resolve(activeFsPath));
+        }
       }
 
       if (ws) {
-        if (!Array.isArray(config.classPaths) || config.classPaths.length === 0) {
-          config.classPaths = collectLaunchClassPaths(
-            ws,
-            mod,
-            isTestSourcePath(activeFsPath, mod)
-          );
-        }
+        const userCp = Array.isArray(config.__userClassPaths)
+          ? (config.__userClassPaths as string[])
+          : Array.isArray(config.classPaths)
+            ? config.classPaths.filter((p): p is string => typeof p === 'string' && p.length > 0)
+            : [];
+        config.__userClassPaths = userCp;
+        const autoCp = collectLaunchClassPaths(ws, mod, isTestMain);
+        config.classPaths = mergeLaunchClassPaths(autoCp, userCp);
         if (!Array.isArray(config.sourcePaths) || config.sourcePaths.length === 0) {
           config.sourcePaths = collectSourcePaths(ws);
         }
@@ -1299,7 +1467,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           .get<string>('run.console', 'internalConsole');
       }
       if (!config.javaExec) {
-        const scopeUri = ws ? vscode.Uri.file(ws.projectRoot) : undefined;
+        const scopeUri = ws
+          ? vscode.Uri.file(ws.projectRoot)
+          : activeFsPath
+            ? vscode.Uri.file(activeFsPath)
+            : undefined;
         const javaHome = resolveKbJavaHome(scopeUri);
         if (javaHome) {
           const javaExe = path.join(javaHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
@@ -1333,16 +1505,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         | GradleMainLaunchPlan
         | undefined;
       if (gradleReq || gradleTestReq || mavenTestReq) {
-        const preparedAt = Number(session.configuration.__preparedAt ?? 0);
-        const initScriptOk =
-          !gradlePlan?.initScriptPath || fs.existsSync(gradlePlan.initScriptPath);
-        const planStillFresh =
-          Boolean(gradlePlan) &&
-          initScriptOk &&
-          Date.now() - preparedAt < 2500;
-        if (!planStillFresh) {
+        const usable = isLaunchPlanUsable(gradlePlan, session.configuration.__planToken);
+        if (!usable) {
           // Restart (Ctrl+Shift+F5) can invoke createDebugAdapterDescriptor directly without
-          // re-running resolveDebugConfigurationWithSubstitutedVariables: save & regenerate plan.
+          // re-running resolveDebugConfigurationWithSubstitutedVariables: save & regenerate plan
+          // so every restart gets a fresh JDWP port and a fresh temporary init script.
           await vscode.workspace.saveAll(false);
           if (gradleReq) {
             gradlePlan = await prepareGradleMainLaunch(gradleReq);
@@ -1355,8 +1522,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
             return undefined;
           }
           session.configuration.__gradleLaunchPlan = gradlePlan;
+          session.configuration.__planToken = nextLaunchPlanToken();
           session.configuration.__preparedAt = Date.now();
         }
+        markLaunchPlanConsumed(session.configuration.__planToken);
       }
       if (gradlePlan) {
         return new vscode.DebugAdapterInlineImplementation(
@@ -1366,10 +1535,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
 
       // On Restart (Ctrl+Shift+F5) of a programmatic launch (e.g. CodeLens Run/Debug), VS Code may
       // call createDebugAdapterDescriptor directly without re-running resolveDebugConfiguration.
-      // Recompile modified files so Restart always loads the latest edits.
+      // Use a one-time __compileToken so every Restart recompiles immediately (no 2.5s blind window).
       if (session.configuration.request === 'launch') {
-        const compiledAt = Number(session.configuration.__compiledAt ?? 0);
-        if (Date.now() - compiledAt > 2500) {
+        const compileFresh = isCompileTokenFresh(session.configuration.__compileToken);
+        if (!compileFresh) {
           const activeFsPath =
             typeof session.configuration.__fileUri === 'string'
               ? vscode.Uri.parse(session.configuration.__fileUri).fsPath
@@ -1387,13 +1556,51 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
               ? Boolean(session.configuration.buildBeforeLaunch)
               : globalBuild;
           if (ws && shouldBuild) {
-            const ok = await compileModuleBeforeLaunch(ws, mod, outputChannel);
+            const isTestMain = isTestSourcePath(activeFsPath, mod);
+            const ok = await compileModuleBeforeLaunch(ws, mod, outputChannel, isTestMain);
             if (!ok) {
               return undefined;
             }
             session.configuration.__compiledAt = Date.now();
+            session.configuration.__compileToken = nextCompileToken();
+          } else if (!ws && shouldBuild && activeFsPath && activeFsPath.endsWith('.java')) {
+            const userCp = Array.isArray(session.configuration.__userClassPaths)
+              ? (session.configuration.__userClassPaths as string[])
+              : Array.isArray(session.configuration.classPaths)
+                ? session.configuration.classPaths.filter(
+                    (p: unknown): p is string => typeof p === 'string' && p.length > 0
+                  )
+                : [];
+            const referencedLibs = collectResolvedReferencedLibraries(
+              vscode.Uri.file(activeFsPath),
+              path.dirname(path.resolve(activeFsPath))
+            );
+            const preferredOutDir =
+              typeof session.configuration.__standaloneOutputDir === 'string' &&
+              session.configuration.__standaloneOutputDir
+                ? session.configuration.__standaloneOutputDir
+                : resolveStandaloneOutputDir(activeFsPath);
+            const compileExtraCp = mergeLaunchClassPaths(referencedLibs, userCp).filter(
+              (p) => path.resolve(p) !== path.resolve(preferredOutDir)
+            );
+            const compiled = await compileStandaloneJavaBeforeLaunch(
+              activeFsPath,
+              preferredOutDir,
+              compileExtraCp,
+              outputChannel
+            );
+            if (!compiled.success) {
+              return undefined;
+            }
+            session.configuration.__standaloneOutputDir = compiled.outputDir;
+            session.configuration.classPaths = mergeLaunchClassPaths(referencedLibs, userCp, [
+              compiled.outputDir,
+            ]);
+            session.configuration.__compiledAt = Date.now();
+            session.configuration.__compileToken = nextCompileToken();
           }
         }
+        markCompileTokenConsumed(session.configuration.__compileToken);
       }
 
       const port = await sendJavaServerRequest<number>('kb/startDebugSession');
@@ -1582,34 +1789,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         .getConfiguration('kb.java')
         .get<string>('run.console', 'internalConsole');
 
-      if (!ws) {
-        clearOutputIfConfigured(outputChannel);
-        outputChannel.show(true);
-        outputChannel.appendLine(`\n[KB Java] Running standalone ${fsPath}...`);
-        const javaCmd = process.platform === 'win32' ? 'java.exe' : 'java';
-        const runner = cp.spawn(javaCmd, [fsPath], {
-          cwd: path.dirname(fsPath),
-          env: process.env,
-        });
-        runner.stdout?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
-        runner.stderr?.on('data', (c: Buffer) => outputChannel.append(c.toString('utf8')));
-        runner.on('error', (err) => {
-          outputChannel.appendLine(`\n[KB Java] Failed to start ${javaCmd}: ${err.message}`);
-        });
-        runner.on('close', (code) => {
-          outputChannel.appendLine(`\n[KB Java] Process exited with code ${code ?? -1}`);
-        });
-        return;
-      }
-
       if (shouldDelegateToGradle(ws)) {
         await delegateMainLaunchToGradle({
-          projectRoot: ws.projectRoot,
-          moduleRootDir: mod?.rootDir ?? ws.projectRoot,
+          projectRoot: ws!.projectRoot,
+          moduleRootDir: mod?.rootDir ?? ws!.projectRoot,
           projectName: mod?.name,
           mainClass,
           isTestSource: isTestSourcePath(fsPath, mod),
-          cwd: mod?.rootDir ?? ws.projectRoot,
+          cwd: mod?.rootDir ?? ws!.projectRoot,
           console: consoleMode,
           noDebug: true,
           name: `Run ${simpleName} (Gradle)`,
@@ -1623,9 +1810,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           type: JAVA_DEBUG_TYPE,
           name: `Run ${simpleName}`,
           request: 'launch',
+          noDebug: true,
           mainClass,
           projectName: mod?.name,
-          cwd: mod?.rootDir ?? ws.projectRoot,
+          cwd: mod?.rootDir ?? ws?.projectRoot ?? path.dirname(fsPath),
           console: consoleMode,
           __fileUri: fileUri,
         },
@@ -1731,6 +1919,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           {
             type: JAVA_DEBUG_TYPE,
             request: 'launch',
+            noDebug: true,
             name: `Run ${simpleClass}`,
             mainClass,
             projectName: mod?.name,
@@ -1745,7 +1934,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         }
       }
 
-      // Standalone .kt fallback: invoke kotlinc & java safely across platforms (handles Windows .bat via ComSpec)
+      // Standalone .kt fallback: save dirty buffers, respect kb.java.javaHome, and invoke kotlinc & java safely
+      await vscode.workspace.saveAll(false);
       clearOutputIfConfigured(outputChannel);
       outputChannel.show(true);
       outputChannel.appendLine(`\n[KB Kotlin] Compiling & running standalone ${fsPath}...`);
@@ -1759,13 +1949,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           // ignore cleanup errors
         }
       };
+      const kotlinJavaHome = resolveKbJavaHome(targetUri);
+      const kotlinChildEnv = buildJavaChildEnv(kotlinJavaHome);
       const kotlincCmd = process.platform === 'win32' ? 'kotlinc.bat' : 'kotlinc';
-      const javaCmd = process.platform === 'win32' ? 'java.exe' : 'java';
+      const defaultJavaCmd = process.platform === 'win32' ? 'java.exe' : 'java';
+      const configuredJavaCmd = kotlinJavaHome
+        ? path.join(kotlinJavaHome, 'bin', defaultJavaCmd)
+        : '';
+      const javaCmd = configuredJavaCmd && fs.existsSync(configuredJavaCmd)
+        ? configuredJavaCmd
+        : defaultJavaCmd;
       let compiler: cp.ChildProcess;
       try {
         compiler = spawnCrossPlatform(kotlincCmd, [fsPath, '-include-runtime', '-d', tmpJar], {
           cwd: path.dirname(fsPath),
-          env: process.env,
+          env: kotlinChildEnv,
         });
       } catch (err) {
         cleanupTmpJar();
@@ -1788,7 +1986,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         try {
           runner = spawnCrossPlatform(javaCmd, ['-jar', tmpJar], {
             cwd: path.dirname(fsPath),
-            env: process.env,
+            env: kotlinChildEnv,
           });
         } catch (err) {
           cleanupTmpJar();
@@ -1873,6 +2071,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         kb: {
           java: {
             javaHome: javaCfg.get<string>('javaHome', '').trim(),
+            referencedLibraries: collectResolvedReferencedLibraries(),
             inlayHints: {
               parameterNames: javaCfg.get<string>('inlayHints.parameterNames', 'literals'),
             },
@@ -1896,6 +2095,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       if (
         e.affectsConfiguration('kb.java.format') ||
         e.affectsConfiguration('kb.java.javaHome') ||
+        e.affectsConfiguration('kb.java.referencedLibraries') ||
         e.affectsConfiguration('kb.java.inlayHints.parameterNames')
       ) {
         pushServerConfiguration();

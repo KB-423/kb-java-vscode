@@ -109,43 +109,68 @@ function safeUnlink(filePath: string | undefined): void {
   }
 }
 
-function killProcessTree(proc: cp.ChildProcess | undefined): void {
+function killProcessTreeAndWait(proc: cp.ChildProcess | undefined, timeoutMs = 3000): Promise<void> {
   const pid = proc?.pid;
-  if (!proc || !pid || proc.exitCode !== null) {
-    return;
+  if (!proc || !pid || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve();
   }
-  if (process.platform === 'win32') {
-    const killer = cp.spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    killer.on('error', () => {
-      try {
-        proc.kill();
-      } catch {
-        // ignore
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let forceKillTimer: NodeJS.Timeout | undefined;
+    let hardTimeout: NodeJS.Timeout | undefined;
+    const done = () => {
+      if (settled) {
+        return;
       }
-    });
-    return;
-  }
+      settled = true;
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+      }
+      if (hardTimeout) {
+        clearTimeout(hardTimeout);
+      }
+      proc.removeListener('exit', done);
+      proc.removeListener('close', done);
+      resolve();
+    };
 
-  const signalGroup = (signal: NodeJS.Signals): void => {
-    try {
-      process.kill(-pid, signal);
-    } catch {
+    proc.once('exit', done);
+    proc.once('close', done);
+    hardTimeout = setTimeout(done, timeoutMs);
+
+    if (process.platform === 'win32') {
+      const killer = cp.spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+      });
+      return;
+    }
+
+    const signalGroup = (signal: NodeJS.Signals): void => {
       try {
-        proc.kill(signal);
+        process.kill(-pid, signal);
       } catch {
-        // ignore
+        try {
+          proc.kill(signal);
+        } catch {
+          // ignore
+        }
       }
-    }
-  };
-  signalGroup('SIGTERM');
-  setTimeout(() => {
-    if (proc.exitCode === null) {
-      signalGroup('SIGKILL');
-    }
-  }, 2000);
+    };
+    signalGroup('SIGTERM');
+    forceKillTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        signalGroup('SIGKILL');
+      }
+    }, Math.min(1500, Math.max(300, timeoutMs - 500)));
+  });
 }
 
 function spawnOwnedProcess(
@@ -176,6 +201,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   private childSession: vscode.DebugSession | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private stopped = false;
+  private disposed = false;
+  private terminatedSent = false;
+  private stopPromise: Promise<void> | undefined;
   private attachStarted = false;
   private recentOutput = '';
 
@@ -238,10 +266,10 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         break;
       }
       case 'terminate':
+        void this.handleTerminateOrDisconnect(request, true);
+        break;
       case 'disconnect':
-        this.stopOwnedSession();
-        this.sendResponse(request, {});
-        this.sendEvent('terminated');
+        void this.handleTerminateOrDisconnect(request, false);
         break;
       case 'threads':
         this.sendResponse(request, { threads: [] });
@@ -307,21 +335,23 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       },
       close: () => {
         const wasStopped = this.stopped;
-        this.stopOwnedSession();
-        if (!wasStopped) {
-          this.sendEvent('terminated');
-        }
-        writeEmitter.dispose();
-        closeEmitter.dispose();
+        void this.stopOwnedSession().finally(() => {
+          if (!wasStopped) {
+            this.emitTerminatedOnce();
+          }
+          writeEmitter.dispose();
+          closeEmitter.dispose();
+        });
       },
       handleInput: (data) => {
         if (data === '\u0003') {
           writeEmitter.fire('^C\r\n');
           const wasStopped = this.stopped;
-          this.stopOwnedSession();
-          if (!wasStopped) {
-            this.sendEvent('terminated');
-          }
+          void this.stopOwnedSession().finally(() => {
+            if (!wasStopped) {
+              this.emitTerminatedOnce();
+            }
+          });
         } else if (this.process?.stdin && !this.process.killed) {
           this.process.stdin.write(data);
           writeEmitter.fire(data === '\r' ? '\r\n' : data);
@@ -392,8 +422,8 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     );
     if (!started) {
       this.output.appendLine('[KB Gradle] Failed to attach the Java debugger.');
-      this.stopOwnedSession();
-      this.sendEvent('terminated');
+      await this.stopOwnedSession();
+      this.emitTerminatedOnce();
     }
   }
 
@@ -424,20 +454,46 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     });
   }
 
-  private stopOwnedSession(): void {
-    if (this.stopped) {
+  private async handleTerminateOrDisconnect(
+    request: { seq?: number; command?: string },
+    emitTerminated: boolean
+  ): Promise<void> {
+    await this.stopOwnedSession();
+    this.sendResponse(request, {});
+    if (emitTerminated) {
+      this.emitTerminatedOnce();
+    }
+  }
+
+  private emitTerminatedOnce(): void {
+    if (this.terminatedSent || this.disposed) {
       return;
     }
+    this.terminatedSent = true;
+    this.sendEvent('terminated');
+  }
+
+  private stopOwnedSession(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
     this.stopped = true;
-    killProcessTree(this.process);
     this.terminal?.dispose();
     this.terminal = undefined;
     const childSession = this.childSession;
     this.childSession = undefined;
-    if (childSession) {
-      void vscode.debug.stopDebugging(childSession);
-    }
-    safeUnlink(this.plan.initScriptPath);
+    const ownedProcess = this.process;
+    this.stopPromise = (async () => {
+      const tasks: Promise<unknown>[] = [killProcessTreeAndWait(ownedProcess)];
+      if (childSession) {
+        tasks.push(
+          Promise.resolve(vscode.debug.stopDebugging(childSession)).catch(() => undefined)
+        );
+      }
+      await Promise.all(tasks);
+      safeUnlink(this.plan.initScriptPath);
+    })();
+    return this.stopPromise;
   }
 
   private finish(exitCode: number): void {
@@ -454,13 +510,16 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     }
     safeUnlink(this.plan.initScriptPath);
     this.sendEvent('exited', { exitCode });
-    this.sendEvent('terminated');
+    this.emitTerminatedOnce();
   }
 
   private sendResponse(
     request: { seq?: number; command?: string },
     body: unknown
   ): void {
+    if (this.disposed) {
+      return;
+    }
     this.sendEmitter.fire({
       seq: this.seq++,
       type: 'response',
@@ -472,6 +531,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   }
 
   private sendEvent(event: string, body?: unknown): void {
+    if (this.disposed) {
+      return;
+    }
     this.sendEmitter.fire({
       seq: this.seq++,
       type: 'event',
@@ -481,7 +543,8 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   }
 
   dispose(): void {
-    this.stopOwnedSession();
+    this.disposed = true;
+    void this.stopOwnedSession();
     for (const disposable of this.disposables) {
       disposable.dispose();
     }

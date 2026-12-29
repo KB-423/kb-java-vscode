@@ -164,6 +164,37 @@ public class JavaCompilerEngine {
     }
 
     private volatile String inlayHintsParameterNames = "literals";
+    private volatile List<Path> referencedLibraries = List.of();
+
+    public List<Path> getReferencedLibraries() {
+        return referencedLibraries;
+    }
+
+    public boolean setReferencedLibraries(List<String> rawPaths) {
+        List<Path> next = new ArrayList<>();
+        if (rawPaths != null) {
+            Set<Path> seen = new java.util.LinkedHashSet<>();
+            for (String raw : rawPaths) {
+                if (raw == null || raw.isBlank()) {
+                    continue;
+                }
+                try {
+                    Path p = Path.of(raw.trim()).toAbsolutePath().normalize();
+                    if (Files.exists(p) && seen.add(p)) {
+                        next.add(p);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        List<Path> immutableNext = List.copyOf(next);
+        if (immutableNext.equals(this.referencedLibraries)) {
+            return false;
+        }
+        this.referencedLibraries = immutableNext;
+        invalidateWorkspaceCache();
+        return true;
+    }
 
     public String getInlayHintsParameterNames() {
         return inlayHintsParameterNames;
@@ -339,13 +370,17 @@ public class JavaCompilerEngine {
 
                 if (includeTests && mod.getTestSourceRoots() != null && !mod.getTestSourceRoots().isEmpty()) {
                     Path testOutDir = testJavaOutputDir(mod);
-                    if (testOutDir != null && Files.isDirectory(testOutDir)) {
+                    if (testOutDir != null) {
                         List<String> testScanRoots = new ArrayList<>(mod.getTestSourceRoots());
                         if (mod.getTestGeneratedSourceRoots() != null) {
                             testScanRoots.addAll(mod.getTestGeneratedSourceRoots());
                         }
                         List<Path> dirtyTestFiles = collectDirtyJavaFiles(testScanRoots, testOutDir);
                         if (!dirtyTestFiles.isEmpty()) {
+                            try {
+                                Files.createDirectories(testOutDir);
+                            } catch (IOException ignored) {
+                            }
                             List<File> testOutputDirs = collectVisibleOutputDirs(workspace, mod, true);
                             List<String> testCp = new ArrayList<>();
                             if (mod.getTestClasspath() != null && !mod.getTestClasspath().isEmpty()) {
@@ -951,6 +986,10 @@ public class JavaCompilerEngine {
             return Path.of(uri).toAbsolutePath().normalize().toUri();
         }
         return uri;
+    }
+
+    public Map<URI, String> getOpenDocumentsSnapshot() {
+        return Map.copyOf(openDocuments);
     }
 
     public void closeDocument(URI uri) {
@@ -3090,17 +3129,26 @@ public class JavaCompilerEngine {
                 List<Path> classpath = workspaceIndex.collectClasspath(workspace, targetModule, testSource);
                 cpFiles = new ArrayList<>(classpath.stream().map(Path::toFile).toList());
             } else if (isUntitledBackingUri(targetUri)) {
-                // Read-only reuse of loaded workspaces' classpath so untitled scratch buffers can
-                // resolve project & library types without ever adding the untitled file to any project.
+                // Read-only reuse of loaded workspaces' classpath + standalone referencedLibraries
                 java.util.Set<File> aggregated = new java.util.LinkedHashSet<>();
                 for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
                     for (Path p : workspaceIndex.collectClasspath(ws)) {
                         aggregated.add(p.toFile());
                     }
                 }
+                for (Path lib : this.referencedLibraries) {
+                    if (Files.exists(lib)) {
+                        aggregated.add(lib.toFile());
+                    }
+                }
                 cpFiles = new ArrayList<>(aggregated);
             } else {
                 cpFiles = new ArrayList<>();
+                for (Path lib : this.referencedLibraries) {
+                    if (Files.exists(lib)) {
+                        cpFiles.add(lib.toFile());
+                    }
+                }
             }
             // For JDK 8 projects with configuredJavaHome, append JDK 8 rt.jar / jce.jar / jsse.jar so
             // removed/internal JDK 8 packages (e.g. javax.xml.bind, sun.misc) resolve cleanly in LSP analysis.
@@ -3118,7 +3166,7 @@ public class JavaCompilerEngine {
             }
             List<Path> processorPath = workspace != null
                     ? workspaceIndex.collectAnnotationProcessorPath(workspace, targetModule)
-                    : List.of();
+                    : this.referencedLibraries;
             List<File> lombokJars = resolveInProcessLombokProcessorJars(processorPath);
             if (!lombokJars.isEmpty()) {
                 baseFileManager.setLocation(StandardLocation.ANNOTATION_PROCESSOR_PATH, lombokJars);
@@ -3185,7 +3233,7 @@ public class JavaCompilerEngine {
         //   loaded sibling sources from SOURCE_PATH.
         List<Path> processorPath = workspace != null
                 ? workspaceIndex.collectAnnotationProcessorPath(workspace, targetModule)
-                : List.of();
+                : this.referencedLibraries;
         List<File> lombokJars = resolveInProcessLombokProcessorJars(processorPath);
         boolean hasLiveProcessors = !lombokJars.isEmpty();
         if (hasLiveProcessors) {

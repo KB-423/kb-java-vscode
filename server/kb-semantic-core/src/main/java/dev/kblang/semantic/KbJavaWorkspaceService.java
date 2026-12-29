@@ -50,6 +50,10 @@ public class KbJavaWorkspaceService implements WorkspaceService {
         }
         String javaHome = extractJavaHomeConfig(params.getSettings());
         boolean shouldRecheck = javaHome != null && compilerEngine.setConfiguredJavaHome(javaHome);
+        List<String> referencedLibraries = extractReferencedLibrariesConfig(params.getSettings());
+        if (referencedLibraries != null && compilerEngine.setReferencedLibraries(referencedLibraries)) {
+            shouldRecheck = true;
+        }
         String paramNamesMode = extractInlayHintsParameterNames(params.getSettings());
         if (paramNamesMode != null && compilerEngine.setInlayHintsParameterNames(paramNamesMode)) {
             shouldRecheck = true;
@@ -57,6 +61,37 @@ public class KbJavaWorkspaceService implements WorkspaceService {
         if (shouldRecheck) {
             textDocumentService.recheckOpenDocuments();
         }
+    }
+
+    private static List<String> extractReferencedLibrariesConfig(Object settings) {
+        if (settings instanceof JsonObject root) {
+            JsonObject cur = root;
+            if (cur.has("kb") && cur.get("kb").isJsonObject()) cur = cur.getAsJsonObject("kb");
+            if (cur.has("java") && cur.get("java").isJsonObject()) cur = cur.getAsJsonObject("java");
+            if (cur.has("referencedLibraries") && cur.get("referencedLibraries").isJsonArray()) {
+                java.util.ArrayList<String> libs = new java.util.ArrayList<>();
+                for (JsonElement el : cur.getAsJsonArray("referencedLibraries")) {
+                    if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+                        libs.add(el.getAsString());
+                    }
+                }
+                return libs;
+            }
+        } else if (settings instanceof Map<?, ?> map) {
+            Object cur = map;
+            if (cur instanceof Map<?, ?> m && m.get("kb") instanceof Map<?, ?> kb) cur = kb;
+            if (cur instanceof Map<?, ?> m && m.get("java") instanceof Map<?, ?> java) cur = java;
+            if (cur instanceof Map<?, ?> m && m.get("referencedLibraries") instanceof List<?> rawList) {
+                java.util.ArrayList<String> libs = new java.util.ArrayList<>();
+                for (Object item : rawList) {
+                    if (item instanceof String s) {
+                        libs.add(s);
+                    }
+                }
+                return libs;
+            }
+        }
+        return null;
     }
 
     private static String extractInlayHintsParameterNames(Object settings) {

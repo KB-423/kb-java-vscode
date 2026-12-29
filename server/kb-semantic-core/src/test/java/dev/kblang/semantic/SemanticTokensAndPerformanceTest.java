@@ -1190,6 +1190,62 @@ class SemanticTokensAndPerformanceTest {
         assertEquals("8", JavaCompilerEngine.readClassfileJavaVersion(classFile),
                 "Incremental compile must preserve existing classfile major version to avoid HCR attribute drift");
 
+        // 5. includeTests=true must compile test sources even when target/test-classes does not exist yet
+        Path testSrcRoot = projectRoot.resolve("src/test/java");
+        Path testFile = testSrcRoot.resolve("demo/HelloTestMain.java");
+        Files.createDirectories(testFile.getParent());
+        Files.writeString(testFile, """
+                package demo;
+                public class HelloTestMain {
+                    public static int check() { return Hello.val(); }
+                }
+                """);
+        module.setTestSourceRoots(List.of(testSrcRoot.toString()));
+        Path testOutDir = projectRoot.resolve("target/test-classes");
+        module.setTestClassesDirs(List.of(testOutDir.toString()));
+        assertFalse(Files.exists(testOutDir));
+        var withTests = server.getCompilerEngine().compileWorkspaceIncremental(ctx.getWorkspaceId(), true);
+        assertTrue(withTests.success(), "Expected test incremental compile success, errors: " + withTests.errors());
+        assertTrue(Files.isRegularFile(testOutDir.resolve("demo/HelloTestMain.class")),
+                "Expected target/test-classes/demo/HelloTestMain.class to be created");
+
+        // 6. Standalone referencedLibraries must resolve external classes in LSP analysis without a workspace
+        Path standaloneDir = tempDir.resolve("standalone-ref-test");
+        Path extSrcDir = standaloneDir.resolve("ext-src/extlib");
+        Path extClassesDir = standaloneDir.resolve("ext-classes");
+        Files.createDirectories(extSrcDir);
+        Files.createDirectories(extClassesDir);
+        Path extJava = extSrcDir.resolve("Greeter.java");
+        Files.writeString(extJava, """
+                package extlib;
+                public class Greeter {
+                    public static String hi() { return "hi"; }
+                }
+                """);
+        assertEquals(0, javac.run(null, null, null, "-d", extClassesDir.toString(), extJava.toString()));
+
+        Path standaloneJava = standaloneDir.resolve("StandaloneApp.java");
+        String standaloneSrc = """
+                import extlib.Greeter;
+                public class StandaloneApp {
+                    public static void main(String[] args) {
+                        System.out.println(Greeter.hi());
+                    }
+                }
+                """;
+        Files.writeString(standaloneJava, standaloneSrc);
+        server.getCompilerEngine().openDocument(standaloneJava.toUri(), standaloneSrc);
+        var beforeDiags = server.getCompilerEngine().diagnose(standaloneJava.toUri())
+                .getOrDefault(standaloneJava.toUri().normalize(), List.of());
+        assertFalse(beforeDiags.isEmpty(),
+                "Expected diagnostic before referencedLibraries is configured");
+
+        assertTrue(server.getCompilerEngine().setReferencedLibraries(List.of(extClassesDir.toString())));
+        var afterDiags = server.getCompilerEngine().diagnose(standaloneJava.toUri())
+                .getOrDefault(standaloneJava.toUri().normalize(), List.of());
+        assertTrue(afterDiags.isEmpty(),
+                "Expected 0 diagnostics after configuring referencedLibraries, got: " + afterDiags);
+
         server.shutdown();
     }
 

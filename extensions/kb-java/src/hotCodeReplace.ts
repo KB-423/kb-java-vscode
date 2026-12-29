@@ -742,8 +742,10 @@ export class HotCodeReplaceManager implements vscode.Disposable {
     const rootSession = tracked.parentSession ?? tracked.session;
     const rawConfig = { ...(rootSession.configuration ?? {}) };
     delete rawConfig.__preparedAt;
+    delete rawConfig.__planToken;
     delete rawConfig.__gradleLaunchPlan;
     delete rawConfig.__compiledAt;
+    delete rawConfig.__compileToken;
     const folder = rootSession.workspaceFolder;
 
     this.suppressAutoTrigger(3000);
