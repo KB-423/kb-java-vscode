@@ -1,0 +1,80 @@
+{
+  "name": "Java 17 (F1 maven-java-multi)",
+  "fixtureDir": "maven-java-multi",
+  "buildTool": "maven",
+  "javaRelease": "17",
+  "modules": [
+    {
+      "name": "mod-api",
+      "rootRel": "mod-api",
+      "sourceRoots": ["src/main/java"]
+    },
+    {
+      "name": "mod-service",
+      "rootRel": "mod-service",
+      "sourceRoots": ["src/main/java"],
+      "testSourceRoots": ["src/test/java"],
+      "dependsOn": ["mod-api"]
+    },
+    {
+      "name": "mod-isolated",
+      "rootRel": "mod-isolated",
+      "sourceRoots": ["src/main/java"]
+    }
+  ],
+  "validFiles": [
+    "mod-api/src/main/java/demo/maven/api/GreetingService.java",
+    "mod-service/src/main/java/demo/maven/service/DefaultGreetingService.java",
+    "mod-service/src/main/java/demo/maven/service/MetricEvent.java"
+  ],
+  "brokenOverlays": [
+    {
+      "file": "mod-service/src/main/java/demo/maven/service/MetricEvent.java",
+      "content": "package demo.maven.service;\npublic sealed interface MetricEvent permits MetricEvent.Missing {}\n",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "mod-service/src/main/java/demo/maven/service/MetricEvent.java",
+      "anchor": "return c.name() + \"+\" + c.delta();",
+      "token": "c",
+      "contains": "Counter"
+    },
+    {
+      "file": "mod-service/src/main/java/demo/maven/service/DefaultGreetingService.java",
+      "anchor": "return prefix + (name == null ? \"guest\" : name);",
+      "token": "prefix",
+      "contains": "String"
+    }
+  ],
+  "definition": [
+    {
+      "file": "mod-service/src/main/java/demo/maven/service/DefaultGreetingService.java",
+      "anchor": "public class DefaultGreetingService implements GreetingService",
+      "token": "GreetingService",
+      "targetFileContains": "GreetingService.java"
+    }
+  ],
+  "implementation": [
+    {
+      "file": "mod-service/src/main/java/demo/maven/service/MetricEvent.java",
+      "anchor": "public sealed interface MetricEvent",
+      "token": "MetricEvent",
+      "minTargets": 2
+    }
+  ],
+  "codeLens": [
+    {
+      "file": "mod-service/src/main/java/demo/maven/service/DefaultGreetingService.java",
+      "mustIncludeCommands": ["kb.java.runMain", "kb.java.debugMain"]
+    }
+  ],
+  "semanticTokens": [
+    "mod-service/src/main/java/demo/maven/service/MetricEvent.java",
+    "mod-service/src/main/java/demo/maven/service/DefaultGreetingService.java"
+  ],
+  "formatting": [
+    "mod-service/src/main/java/demo/maven/service/MetricEvent.java"
+  ]
+}

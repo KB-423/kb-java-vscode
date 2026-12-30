@@ -1,0 +1,75 @@
+{
+  "name": "Java 8 (java8-maven)",
+  "fixtureDir": "java8-maven",
+  "buildTool": "maven",
+  "javaRelease": "8",
+  "modules": [
+    {
+      "name": "java8-maven",
+      "rootRel": ".",
+      "sourceRoots": ["src/main/java"]
+    }
+  ],
+  "validFiles": [
+    "src/main/java/demo/v8/DefaultInterfaceApi.java",
+    "src/main/java/demo/v8/StreamAndLambda.java"
+  ],
+  "brokenFiles": [
+    {
+      "file": "src/main/java/demo/v8/BrokenJava8.java",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "src/main/java/demo/v8/StreamAndLambda.java",
+      "anchor": "LocalDate date = LocalDate.of(year, month, day);",
+      "token": "LocalDate",
+      "contains": "LocalDate"
+    }
+  ],
+  "definition": [
+    {
+      "file": "src/main/java/demo/v8/StreamAndLambda.java",
+      "anchor": ".map(DefaultInterfaceApi::normalize)",
+      "token": "normalize",
+      "targetFileContains": "DefaultInterfaceApi.java"
+    }
+  ],
+  "implementation": [
+    {
+      "file": "src/main/java/demo/v8/DefaultInterfaceApi.java",
+      "anchor": "public interface DefaultInterfaceApi",
+      "token": "DefaultInterfaceApi",
+      "minTargets": 1
+    }
+  ],
+  "inlayHints": {
+    "file": "src/main/java/demo/v8/StreamAndLambda.java",
+    "literals": [
+      {
+        "anchor": "runner.format(\"demo\", 42)",
+        "expected": ["prefix:", "count:"]
+      },
+      {
+        "anchor": "runner.describeDate(2026, 12, 30)",
+        "expected": ["year:", "month:", "day:"]
+      }
+    ],
+    "none": {
+      "expectZeroParameterHints": true
+    }
+  },
+  "codeLens": [
+    {
+      "file": "src/main/java/demo/v8/StreamAndLambda.java",
+      "mustIncludeCommands": ["kb.java.runMain", "kb.java.debugMain"]
+    }
+  ],
+  "semanticTokens": [
+    "src/main/java/demo/v8/StreamAndLambda.java"
+  ],
+  "formatting": [
+    "src/main/java/demo/v8/StreamAndLambda.java"
+  ]
+}

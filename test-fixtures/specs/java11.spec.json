@@ -1,0 +1,62 @@
+{
+  "name": "Java 11 (java11-maven)",
+  "fixtureDir": "java11-maven",
+  "buildTool": "maven",
+  "javaRelease": "11",
+  "modules": [
+    {
+      "name": "java11-maven",
+      "rootRel": ".",
+      "sourceRoots": ["src/main/java"]
+    }
+  ],
+  "validFiles": [
+    "src/main/java/demo/v11/VarAndHttpClient.java"
+  ],
+  "brokenFiles": [
+    {
+      "file": "src/main/java/demo/v11/BrokenJava11.java",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "src/main/java/demo/v11/VarAndHttpClient.java",
+      "anchor": "if (client.version() == HttpClient.Version.HTTP_2)",
+      "token": "client",
+      "contains": "HttpClient"
+    }
+  ],
+  "typeDefinition": [
+    {
+      "file": "src/main/java/demo/v11/VarAndHttpClient.java",
+      "anchor": "if (client.version() == HttpClient.Version.HTTP_2)",
+      "token": "client",
+      "targetFileContains": "HttpClient"
+    }
+  ],
+  "inlayHints": {
+    "file": "src/main/java/demo/v11/VarAndHttpClient.java",
+    "literals": [
+      {
+        "anchor": "demo.buildRequest(\"https://example.com\", 5)",
+        "expected": ["endpoint:", "timeoutSeconds:"]
+      }
+    ],
+    "none": {
+      "expectZeroParameterHints": true
+    }
+  },
+  "codeLens": [
+    {
+      "file": "src/main/java/demo/v11/VarAndHttpClient.java",
+      "mustIncludeCommands": ["kb.java.runMain", "kb.java.debugMain"]
+    }
+  ],
+  "semanticTokens": [
+    "src/main/java/demo/v11/VarAndHttpClient.java"
+  ],
+  "formatting": [
+    "src/main/java/demo/v11/VarAndHttpClient.java"
+  ]
+}

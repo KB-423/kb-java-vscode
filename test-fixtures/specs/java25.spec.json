@@ -1,0 +1,56 @@
+{
+  "name": "Java 25 (java25-standalone)",
+  "fixtureDir": "java25-standalone",
+  "mode": "standalone",
+  "javaRelease": "25",
+  "validFiles": [
+    "CompactMain.java",
+    "FlexibleCtorAndModule.java"
+  ],
+  "brokenFiles": [
+    {
+      "file": "BrokenJava25.java",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "FlexibleCtorAndModule.java",
+      "anchor": "List<String> keys = List.of(\"label\", \"level\");",
+      "token": "List",
+      "contains": "List"
+    }
+  ],
+  "inlayHints": {
+    "file": "CompactMain.java",
+    "literals": [
+      {
+        "anchor": "formatBanner(\"java25\", 25)",
+        "expected": ["title:", "version:"]
+      }
+    ],
+    "none": {
+      "expectZeroParameterHints": true
+    }
+  },
+  "codeLens": [
+    {
+      "file": "FlexibleCtorAndModule.java",
+      "mustIncludeCommands": ["kb.java.runMain", "kb.java.debugMain"]
+    },
+    {
+      "file": "CompactMain.java",
+      "mustIncludeCommands": ["kb.java.runMain", "kb.java.debugMain"]
+    }
+  ],
+  "semanticTokens": [
+    "CompactMain.java",
+    "FlexibleCtorAndModule.java"
+  ],
+  "organizeImportsPreserves": [
+    {
+      "file": "FlexibleCtorAndModule.java",
+      "mustKeep": "import module java.base;"
+    }
+  ]
+}

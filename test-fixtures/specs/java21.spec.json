@@ -1,0 +1,70 @@
+{
+  "name": "Java 21 (java21-gradle)",
+  "fixtureDir": "java21-gradle",
+  "buildTool": "gradle",
+  "javaRelease": "21",
+  "modules": [
+    {
+      "name": "java21-gradle",
+      "rootRel": ".",
+      "sourceRoots": ["src/main/java"]
+    }
+  ],
+  "validFiles": [
+    "src/main/java/demo/v21/SwitchPatternAndRecord.java",
+    "src/main/java/demo/v21/VirtualThreadAndSeq.java"
+  ],
+  "brokenFiles": [
+    {
+      "file": "src/main/java/demo/v21/BrokenJava21.java",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "src/main/java/demo/v21/SwitchPatternAndRecord.java",
+      "anchor": "\"circle@\" + cx + \",\" + cy + \":\" + r;",
+      "token": "cx",
+      "contains": "int"
+    },
+    {
+      "file": "src/main/java/demo/v21/VirtualThreadAndSeq.java",
+      "anchor": "return seq.getFirst() + \"->\" + seq.reversed().getFirst();",
+      "token": "getFirst",
+      "contains": "getFirst"
+    }
+  ],
+  "implementation": [
+    {
+      "file": "src/main/java/demo/v21/SwitchPatternAndRecord.java",
+      "anchor": "public sealed interface Shape permits Circle, Rect",
+      "token": "Shape",
+      "minTargets": 2
+    }
+  ],
+  "inlayHints": {
+    "file": "src/main/java/demo/v21/SwitchPatternAndRecord.java",
+    "literals": [
+      {
+        "anchor": "new Point(1, 2)",
+        "expected": ["x:", "y:"]
+      }
+    ],
+    "none": {
+      "expectZeroParameterHints": true
+    }
+  },
+  "codeLens": [
+    {
+      "file": "src/main/java/demo/v21/SwitchPatternAndRecord.java",
+      "mustIncludeCommands": ["kb.java.runMain", "kb.java.debugMain"]
+    }
+  ],
+  "semanticTokens": [
+    "src/main/java/demo/v21/SwitchPatternAndRecord.java",
+    "src/main/java/demo/v21/VirtualThreadAndSeq.java"
+  ],
+  "formatting": [
+    "src/main/java/demo/v21/SwitchPatternAndRecord.java"
+  ]
+}

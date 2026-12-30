@@ -19,6 +19,7 @@
     "test:external-libraries": "node ./scripts/test-external-libraries.mjs",
     "test:hcr": "node ./scripts/test-hot-code-replace.mjs",
     "test:contracts": "node ./scripts/test-vscode-contracts.mjs",
+    "test:matrix": "node ./scripts/test-matrix-lsp.mjs",
     "test:e2e": "node ./scripts/test-vscode-e2e.mjs"
   },
   "devDependencies": {
