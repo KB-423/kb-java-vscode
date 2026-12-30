@@ -50,12 +50,22 @@ final class JavaImportManager {
     private JavaImportManager() {
     }
 
-    record ImportEntry(boolean isStatic, String qualifiedName) {
+    record ImportEntry(boolean isStatic, boolean isModule, String qualifiedName) {
+        ImportEntry(boolean isStatic, String qualifiedName) {
+            this(isStatic, false, qualifiedName);
+        }
+
         String statement() {
+            if (isModule) {
+                return "import module " + qualifiedName + ";";
+            }
             return (isStatic ? "import static " : "import ") + qualifiedName + ";";
         }
 
         int ideaGroup() {
+            if (isModule) {
+                return 4;
+            }
             if (isStatic) {
                 return 3;
             }
@@ -70,13 +80,15 @@ final class JavaImportManager {
 
         /**
          * IDEA default layout places {@code javax.*} and {@code java.*} in the same blank-line-delimited block
-         * (with {@code javax.*} before {@code java.*}), separated by a blank line from other imports and static imports.
+         * (with {@code javax.*} before {@code java.*}), separated by a blank line from other imports, static imports,
+         * and Java 25 module imports.
          */
         int blankLineBlock() {
             return switch (ideaGroup()) {
                 case 0 -> 0;
                 case 1, 2 -> 1;
-                default -> 2;
+                case 3 -> 2;
+                default -> 3;
             };
         }
     }
@@ -321,14 +333,43 @@ final class JavaImportManager {
         }
         String body = trimmedLine.substring("import ".length(), trimmedLine.length() - 1).strip();
         boolean isStatic = false;
+        boolean isModule = false;
         if (body.startsWith("static ")) {
             isStatic = true;
             body = body.substring("static ".length()).strip();
+        } else if (body.startsWith("module ")) {
+            isModule = true;
+            body = body.substring("module ".length()).strip();
         }
         if (body.isEmpty()) {
             return null;
         }
-        return new ImportEntry(isStatic, body);
+        return new ImportEntry(isStatic, isModule, body);
+    }
+
+    /**
+     * Detects Java 25 {@code import module <name>;} declarations without requiring JDK 25 compile-time APIs.
+     */
+    static boolean isModuleImport(ImportTree imp, String sourceText, long startPos, long endPos) {
+        if (sourceText != null && startPos >= 0 && endPos > startPos && endPos <= sourceText.length()) {
+            String slice = sourceText.substring((int) startPos, (int) endPos).strip();
+            if (slice.startsWith("import")) {
+                String rest = slice.substring("import".length()).stripLeading();
+                if (rest.startsWith("module") && rest.length() > "module".length()
+                        && Character.isWhitespace(rest.charAt("module".length()))) {
+                    return true;
+                }
+            }
+        }
+        if (imp != null) {
+            String rendered = imp.toString().strip();
+            if (rendered.startsWith("import")) {
+                String rest = rendered.substring("import".length()).stripLeading();
+                return rest.startsWith("module") && rest.length() > "module".length()
+                        && Character.isWhitespace(rest.charAt("module".length()));
+            }
+        }
+        return false;
     }
 
     /**
@@ -433,12 +474,13 @@ final class JavaImportManager {
 
             String qid = imp.getQualifiedIdentifier().toString();
             boolean isStatic = imp.isStatic();
-            String key = (isStatic ? "static " : "") + qid;
+            boolean isModule = isModuleImport(imp, sourceText, startPos, endPos);
+            String key = (isModule ? "module " : (isStatic ? "static " : "")) + qid;
 
             String reason = null;
             if (!seenKeys.add(key)) {
                 reason = "Duplicate import '" + qid + "'";
-            } else if (!qid.endsWith(".*")) {
+            } else if (!isModule && !qid.endsWith(".*")) {
                 int lastDot = qid.lastIndexOf('.');
                 String ownerPrefix = lastDot > 0 ? qid.substring(0, lastDot) : "";
                 String simpleName = lastDot >= 0 ? qid.substring(lastDot + 1) : qid;

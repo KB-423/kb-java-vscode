@@ -463,7 +463,8 @@ public final class CodeActionProvider {
 
                 String qid = imp.getQualifiedIdentifier().toString();
                 boolean isStatic = imp.isStatic();
-                boolean keep = qid.endsWith(".*");
+                boolean isModule = JavaImportManager.isModuleImport(imp, sourceText, s, e);
+                boolean keep = isModule || qid.endsWith(".*");
                 if (!keep) {
                     int lastDot = qid.lastIndexOf('.');
                     String ownerPrefix = lastDot > 0 ? qid.substring(0, lastDot) : "";
@@ -473,7 +474,7 @@ public final class CodeActionProvider {
                     keep = !redundantSamePkg && !redundantJavaLang && usedIdentifiers.contains(simple);
                 }
                 if (keep) {
-                    kept.add(new JavaImportManager.ImportEntry(isStatic, qid));
+                    kept.add(new JavaImportManager.ImportEntry(isStatic, isModule, qid));
                 }
             }
 

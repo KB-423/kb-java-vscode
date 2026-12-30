@@ -347,6 +347,10 @@ final class JavaMoveRefactor {
         boolean importsChanged = false;
 
         for (JavaImportManager.ImportEntry entry : existingImports) {
+            if (entry.isModule()) {
+                updatedImports.add(entry);
+                continue;
+            }
             String qid = entry.qualifiedName();
             if (!entry.isStatic()) {
                 MovedType direct = movedByOldFqn.get(qid);
