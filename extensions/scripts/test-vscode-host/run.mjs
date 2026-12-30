@@ -1,0 +1,151 @@
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const extensionsRoot = path.resolve(scriptDir, '..', '..');
+const repoRoot = path.resolve(extensionsRoot, '..');
+const fixtureDir = path.join(repoRoot, 'test-fixtures', 'maven-java-multi');
+const suitePath = path.join(scriptDir, 'suite.cjs');
+
+function resolveVsCodeExecutable() {
+  if (process.env.KB_VSCODE_EXECUTABLE && fs.existsSync(process.env.KB_VSCODE_EXECUTABLE)) {
+    return process.env.KB_VSCODE_EXECUTABLE;
+  }
+  const directCandidates =
+    process.platform === 'linux'
+      ? ['/usr/share/code/code', '/usr/share/code-insiders/code-insiders']
+      : process.platform === 'darwin'
+        ? ['/Applications/Visual Studio Code.app/Contents/MacOS/Electron']
+        : [];
+  for (const candidate of directCandidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  const cmd = process.platform === 'win32' ? 'where' : 'which';
+  try {
+    const out = execFileSync(cmd, ['code'], { encoding: 'utf8' }).trim();
+    const first = out.split(/\r?\n/)[0]?.trim();
+    if (first && fs.existsSync(first)) {
+      const real = fs.realpathSync(first);
+      const siblingElectron = path.resolve(path.dirname(real), '..', 'code');
+      if (process.platform === 'linux' && fs.existsSync(siblingElectron)) {
+        return siblingElectron;
+      }
+      return first;
+    }
+  } catch {
+    // ignore
+  }
+  throw new Error(
+    'VS Code Electron executable not found. Install VS Code or set KB_VSCODE_EXECUTABLE.'
+  );
+}
+
+async function main() {
+  const codeExe = resolveVsCodeExecutable();
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kb-vscode-host-test-'));
+  const userDataDir = path.join(tempRoot, 'user-data');
+  const extensionsDir = path.join(tempRoot, 'extensions');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.mkdirSync(extensionsDir, { recursive: true });
+
+  // Clean user settings to avoid interference from user's personal VS Code profile
+  const userSettingsDir = path.join(userDataDir, 'User');
+  fs.mkdirSync(userSettingsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(userSettingsDir, 'settings.json'),
+    JSON.stringify(
+      {
+        'security.workspace.trust.enabled': false,
+        'telemetry.telemetryLevel': 'off',
+        'update.mode': 'none',
+        'kb.java.inlayHints.parameterNames': 'literals',
+      },
+      null,
+      2
+    )
+  );
+
+  const reportPath = path.join(tempRoot, 'host-test-report.json');
+  const args = [
+    fixtureDir,
+    '--no-sandbox',
+    '--disable-workspace-trust',
+    '--skip-welcome',
+    '--skip-release-notes',
+    '--disable-updates',
+    '--disable-telemetry',
+    '--disable-extensions',
+    `--user-data-dir=${userDataDir}`,
+    `--extensions-dir=${extensionsDir}`,
+    `--extensionDevelopmentPath=${path.join(extensionsRoot, 'kb-java')}`,
+    `--extensionDevelopmentPath=${path.join(extensionsRoot, 'kb-gradle')}`,
+    `--extensionDevelopmentPath=${path.join(extensionsRoot, 'kb-maven')}`,
+    `--extensionTestsPath=${suitePath}`,
+  ];
+
+  const childEnv = { ...process.env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  delete childEnv.VSCODE_IPC_HOOK_CLI;
+  childEnv.KB_HOST_TEST_FIXTURE = fixtureDir;
+  childEnv.KB_HOST_TEST_REPORT = reportPath;
+
+  console.log(`[test-vscode-host] Launching VS Code Electron (${codeExe}) against ${fixtureDir}`);
+  const child = spawn(codeExe, args, {
+    stdio: 'inherit',
+    env: childEnv,
+  });
+
+  const timeoutMs = Number(process.env.KB_VSCODE_HOST_TIMEOUT_MS ?? 120000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    console.error(`[test-vscode-host] Timed out after ${timeoutMs}ms, killing VS Code...`);
+    child.kill('SIGTERM');
+  }, timeoutMs);
+
+  const exitCode = await new Promise((resolve) => {
+    child.on('exit', (code) => resolve(code ?? 1));
+    child.on('error', (err) => {
+      console.error('[test-vscode-host] Spawn error:', err);
+      resolve(1);
+    });
+  });
+
+  clearTimeout(timer);
+  let report = null;
+  if (fs.existsSync(reportPath)) {
+    try {
+      report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    } catch {
+      report = null;
+    }
+  }
+  try {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+
+  if (timedOut || exitCode !== 0 || !report || report.status !== 'passed') {
+    console.error(
+      `[FAIL] Layer 2 VS Code Extension Host suite failed (exitCode=${exitCode}, timedOut=${timedOut}, report=${JSON.stringify(report)})`
+    );
+    process.exit(exitCode || 1);
+  }
+  for (const step of report.steps ?? []) {
+    console.log(`  [PASS] ${step}`);
+  }
+  console.log(
+    `[PASS] Layer 2 VS Code Extension Host integration suite passed (${report.steps.length} checks)`
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -49,7 +49,7 @@ import {
   resolveStandaloneOutputDir,
   resolveStandaloneSourceRoot,
 } from './standaloneLaunch';
-import { registerKbTestExplorer } from './testExplorer';
+import { registerKbTestExplorer, type KbTestExplorerHandle } from './testExplorer';
 import { createWorkspaceBus } from './workspaceBus';
 
 interface ResolveJarEntryResult {
@@ -1168,12 +1168,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     })
   );
 
+  let testExplorer: KbTestExplorerHandle | undefined;
   const pendingKey = (workspaceId: string, buildTool: string): string => `${buildTool}::${workspaceId}`;
   const workspaceBus = createWorkspaceBus(context, {
     onWorkspacePublished: (workspace) => {
       pendingWorkspaces.set(pendingKey(workspace.workspaceId, workspace.buildTool), workspace);
       updateStatusBar();
       syncExternalLibrariesState();
+      testExplorer?.refresh();
       sendJavaServerNotification('kb/updateWorkspace', workspace);
     },
     onWorkspaceCleared: (workspaceId, source) => {
@@ -1188,6 +1190,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       }
       updateStatusBar();
       syncExternalLibrariesState();
+      testExplorer?.refresh();
       const stillPresent = Array.from(pendingWorkspaces.values()).some(
         (ws) => ws.workspaceId === workspaceId
       );
@@ -2186,7 +2189,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     );
   }
 
-  registerKbTestExplorer(context, {
+  testExplorer = registerKbTestExplorer(context, {
     getWorkspaces: () => Array.from(pendingWorkspaces.values()),
     runTest: async (fileUri, testClass, testMethod, noDebug = true) => {
       const cmd = noDebug ? 'kb.java.runTest' : 'kb.java.debugTest';

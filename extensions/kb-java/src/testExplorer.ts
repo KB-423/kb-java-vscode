@@ -62,10 +62,14 @@ function parseTestClassFqn(filePath: string, content: string): string {
   return pkg ? `${pkg}.${cls}` : cls;
 }
 
+export interface KbTestExplorerHandle extends vscode.Disposable {
+  refresh: () => void;
+}
+
 export function registerKbTestExplorer(
   context: vscode.ExtensionContext,
   deps: TestExplorerDeps
-): vscode.Disposable | undefined {
+): KbTestExplorerHandle | undefined {
   if (typeof vscode.tests?.createTestController !== 'function') {
     return undefined;
   }
@@ -194,7 +198,39 @@ export function registerKbTestExplorer(
   controller.createRunProfile('Run', vscode.TestRunProfileKind.Run, createRunHandler(true), true);
   controller.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, createRunHandler(false), true);
 
+  const isInTestSourceRoots = (fsPath: string): boolean => {
+    const norm = path.resolve(fsPath);
+    for (const ws of deps.getWorkspaces()) {
+      for (const mod of ws.modules) {
+        for (const root of mod.testSourceRoots ?? []) {
+          const normRoot = path.resolve(root);
+          if (norm === normRoot || norm.startsWith(normRoot + path.sep)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const saveSub = vscode.workspace.onDidSaveTextDocument((doc) => {
+    if (
+      doc.uri.scheme === 'file' &&
+      TEST_EXTENSIONS.some((ext) => doc.uri.fsPath.endsWith(ext)) &&
+      isInTestSourceRoots(doc.uri.fsPath)
+    ) {
+      refreshAll();
+    }
+  });
+
   refreshAll();
-  context.subscriptions.push(controller);
-  return controller;
+  const handle: KbTestExplorerHandle = {
+    refresh: refreshAll,
+    dispose: () => {
+      saveSub.dispose();
+      controller.dispose();
+    },
+  };
+  context.subscriptions.push(handle);
+  return handle;
 }
