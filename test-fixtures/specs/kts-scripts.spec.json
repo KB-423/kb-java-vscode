@@ -1,0 +1,48 @@
+{
+  "name": "Kotlin K4/K5: Standalone .kt & Plain .kts (F7 standalone-and-empty)",
+  "fixtureDir": "standalone-and-empty",
+  "mode": "standalone",
+  "javaRelease": "17",
+  "validFiles": [
+    "standalone/QuickScript.kt",
+    "standalone/PlainHelper.kts"
+  ],
+  "hover": [
+    {
+      "file": "standalone/QuickScript.kt",
+      "anchor": "val result = clampValue(99)",
+      "token": "clampValue",
+      "contains": "Int"
+    }
+  ],
+  "definition": [
+    {
+      "file": "standalone/PlainHelper.kts",
+      "anchor": "println(output)",
+      "token": "output",
+      "targetFileContains": "PlainHelper.kts"
+    }
+  ],
+  "inlayHints": {
+    "file": "standalone/QuickScript.kt",
+    "literals": [
+      {
+        "anchor": "val result = clampValue(99)",
+        "expected": ["v ="]
+      }
+    ],
+    "none": {
+      "expectZeroParameterHints": true
+    }
+  },
+  "codeLens": [
+    {
+      "file": "standalone/QuickScript.kt",
+      "mustIncludeCommands": ["kb.kotlin.runMain", "kb.kotlin.debugMain"]
+    }
+  ],
+  "semanticTokens": [
+    "standalone/QuickScript.kt",
+    "standalone/PlainHelper.kts"
+  ]
+}

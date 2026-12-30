@@ -1,0 +1,96 @@
+{
+  "name": "Kotlin K1: Core & KSP (F3 gradle-kotlin-multi)",
+  "fixtureDir": "gradle-kotlin-multi",
+  "buildTool": "gradle",
+  "javaRelease": "17",
+  "modules": [
+    {
+      "name": "kt-domain",
+      "rootRel": "kt-domain",
+      "sourceRoots": ["src/main/kotlin"],
+      "languages": ["kotlin"]
+    },
+    {
+      "name": "kt-app",
+      "rootRel": "kt-app",
+      "sourceRoots": ["src/main/kotlin"],
+      "generatedSourceRoots": ["build/generated/ksp/main/kotlin"],
+      "languages": ["kotlin"],
+      "dependsOn": ["kt-domain"]
+    }
+  ],
+  "validFiles": [
+    "kt-domain/src/main/kotlin/demo/kt/domain/DomainModels.kt",
+    "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt"
+  ],
+  "brokenOverlays": [
+    {
+      "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+      "content": "package demo.kt.app\nfun bad(): String = 123\n",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+      "anchor": "import kotlin.math.min",
+      "token": "min",
+      "contains": "min"
+    },
+    {
+      "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+      "anchor": "println(runner.run(\"kotlin\", 88))",
+      "token": "run(",
+      "contains": "String"
+    }
+  ],
+  "definition": [
+    {
+      "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+      "anchor": "class ScoreRunner(private val policy: ScorePolicy = DefaultScorePolicy())",
+      "token": "ScorePolicy",
+      "targetFileContains": "DomainModels.kt"
+    },
+    {
+      "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+      "anchor": "return \"${label.toBadge()}:${GeneratedRegistry.SCHEMA_VERSION}=$normalized\"",
+      "token": "GeneratedRegistry",
+      "targetFileContains": "GeneratedRegistry.kt"
+    },
+    {
+      "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+      "anchor": "import kotlin.math.min",
+      "token": "min",
+      "targetFileContains": "kb-kt-jar://"
+    }
+  ],
+  "implementation": [
+    {
+      "file": "kt-domain/src/main/kotlin/demo/kt/domain/DomainModels.kt",
+      "anchor": "interface ScorePolicy",
+      "token": "ScorePolicy",
+      "minTargets": 1
+    }
+  ],
+  "inlayHints": {
+    "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+    "literals": [
+      {
+        "anchor": "println(runner.run(\"kotlin\", 88))",
+        "expected": ["label =", "raw ="]
+      }
+    ],
+    "none": {
+      "expectZeroParameterHints": true
+    }
+  },
+  "codeLens": [
+    {
+      "file": "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt",
+      "mustIncludeCommands": ["kb.kotlin.runMain", "kb.kotlin.debugMain"]
+    }
+  ],
+  "semanticTokens": [
+    "kt-app/src/main/kotlin/demo/kt/app/ScoreRunner.kt"
+  ]
+}

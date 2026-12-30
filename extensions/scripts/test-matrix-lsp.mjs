@@ -10,6 +10,13 @@ const serverRoot = path.join(repoRoot, 'server');
 const fixturesRoot = path.join(repoRoot, 'test-fixtures');
 const specsDir = path.join(fixturesRoot, 'specs');
 
+function detectLanguageId(filePath) {
+  if (filePath.endsWith('.kt') || filePath.endsWith('.kts')) {
+    return 'kotlin';
+  }
+  return 'java';
+}
+
 function assert(cond, msg) {
   if (!cond) {
     throw new Error(`[MATRIX ASSERTION FAILED] ${msg}`);
@@ -217,10 +224,11 @@ async function runSpec(specPath) {
           groupId: 'demo.matrix',
           sourceRoots: (m.sourceRoots ?? []).map((r) => path.resolve(modRoot, r)),
           testSourceRoots: (m.testSourceRoots ?? []).map((r) => path.resolve(modRoot, r)),
+          generatedSourceRoots: (m.generatedSourceRoots ?? []).map((r) => path.resolve(modRoot, r)),
           resourceRoots: [],
           classpath: [],
           testClasspath: [],
-          languages: ['java'],
+          languages: m.languages ?? ['java'],
           dependencies: (m.dependsOn ?? []).map((depName) => ({
             groupId: 'project',
             artifactId: depName,
@@ -244,7 +252,7 @@ async function runSpec(specPath) {
       const uri = pathToFileURL(abs).toString();
       client.diagnostics.delete(uri);
       client.notify('textDocument/didOpen', {
-        textDocument: { uri, languageId: 'java', version: 1, text },
+        textDocument: { uri, languageId: detectLanguageId(relPath), version: 1, text },
       });
       const diags = await client.waitForDiagnostics(uri);
       return { abs, uri, text, diags };
@@ -354,6 +362,11 @@ async function runSpec(specPath) {
           for (const want of exp.expected) {
             assert(labels.includes(want), `Expected '${want}' in ${JSON.stringify(labels)}`);
           }
+        });
+      }
+      if (ih.expectEmpty) {
+        check(`R3 inlayHints(empty) ${ih.file}`, () => {
+          assert((litHints ?? []).length === 0, `Expected 0 inlay hints, got ${JSON.stringify(litHints)}`);
         });
       }
       if (ih.none?.expectZeroParameterHints) {

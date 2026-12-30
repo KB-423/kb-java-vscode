@@ -1,0 +1,21 @@
+{
+  "name": "Kotlin K4: Gradle .gradle.kts Honest Gating (unbacked)",
+  "fixtureDir": "kb-ecosystem-fixture",
+  "buildTool": "gradle",
+  "javaRelease": "17",
+  "modules": [
+    {
+      "name": "mod-core",
+      "rootRel": "mod-core",
+      "sourceRoots": ["src/main/java", "src/main/kotlin"],
+      "languages": ["java", "kotlin"]
+    }
+  ],
+  "validFiles": [
+    "build.gradle.kts"
+  ],
+  "inlayHints": {
+    "file": "build.gradle.kts",
+    "expectEmpty": true
+  }
+}

@@ -1,0 +1,92 @@
+{
+  "name": "Kotlin K2: Java-Kotlin Interop (F4 kb-ecosystem-fixture)",
+  "fixtureDir": "kb-ecosystem-fixture",
+  "buildTool": "gradle",
+  "javaRelease": "17",
+  "modules": [
+    {
+      "name": "mod-core",
+      "rootRel": "mod-core",
+      "sourceRoots": ["src/main/java", "src/main/kotlin"],
+      "languages": ["java", "kotlin"]
+    },
+    {
+      "name": "mod-mixed",
+      "rootRel": "mod-mixed",
+      "sourceRoots": ["src/main/java", "src/main/kotlin"],
+      "testSourceRoots": ["src/test/java", "src/test/kotlin"],
+      "languages": ["java", "kotlin"],
+      "dependsOn": ["mod-core"]
+    },
+    {
+      "name": "mod-isolated",
+      "rootRel": "mod-isolated",
+      "sourceRoots": ["src/main/java", "src/main/kotlin"],
+      "languages": ["java", "kotlin"]
+    }
+  ],
+  "validFiles": [
+    "mod-mixed/src/main/java/demo/mixed/MultiStringJava.java",
+    "mod-mixed/src/main/kotlin/demo/mixed/KotlinMathExt.kt"
+  ],
+  "brokenFiles": [
+    {
+      "file": "mod-mixed/src/main/java/demo/mixed/BrokenJava.java",
+      "minErrors": 1
+    },
+    {
+      "file": "mod-mixed/src/main/kotlin/demo/mixed/BrokenKotlin.kt",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "mod-mixed/src/main/java/demo/mixed/MultiStringJava.java",
+      "anchor": "int clamped = KotlinMathExtKt.clampScore(rawScore);",
+      "token": "clampScore",
+      "contains": "clampScore"
+    },
+    {
+      "file": "mod-mixed/src/main/kotlin/demo/mixed/KotlinMathExt.kt",
+      "anchor": "val bounded = clamp(raw, 0, 100)",
+      "token": "clamp",
+      "contains": "clamp"
+    }
+  ],
+  "definition": [
+    {
+      "file": "mod-mixed/src/main/java/demo/mixed/MultiStringJava.java",
+      "anchor": "int clamped = KotlinMathExtKt.clampScore(rawScore);",
+      "token": "clampScore",
+      "targetFileContains": "KotlinMathExt.kt"
+    },
+    {
+      "file": "mod-mixed/src/main/kotlin/demo/mixed/KotlinMathExt.kt",
+      "anchor": "val bounded = clamp(raw, 0, 100)",
+      "token": "clamp",
+      "targetFileContains": "JavaMathHelper.java"
+    },
+    {
+      "file": "mod-mixed/src/main/kotlin/demo/mixed/KotlinMathExt.kt",
+      "anchor": "val badge: String = CoreUtil.formatBadge(primaryTitle)",
+      "token": "formatBadge",
+      "targetFileContains": "CoreUtil.java"
+    }
+  ],
+  "inlayHints": {
+    "file": "mod-mixed/src/main/kotlin/demo/mixed/KotlinMathExt.kt",
+    "literals": [
+      {
+        "anchor": "val bounded = clamp(raw, 0, 100)",
+        "expected": ["low =", "high ="]
+      }
+    ],
+    "none": {
+      "expectZeroParameterHints": true
+    }
+  },
+  "semanticTokens": [
+    "mod-mixed/src/main/java/demo/mixed/MultiStringJava.java",
+    "mod-mixed/src/main/kotlin/demo/mixed/KotlinMathExt.kt"
+  ]
+}
