@@ -2,6 +2,7 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { parseJavaStackTraceLine } from './consoleLinks';
 
 export interface GradleMainLaunchRequest {
   projectRoot: string;
@@ -206,11 +207,16 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   private stopPromise: Promise<void> | undefined;
   private attachStarted = false;
   private recentOutput = '';
+  private readonly lineBuffers: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };
 
   constructor(
     private readonly session: vscode.DebugSession,
     private readonly plan: GradleMainLaunchPlan,
-    private readonly output: vscode.OutputChannel
+    private readonly output: vscode.OutputChannel,
+    private readonly resolveStackSource?: (
+      fqn: string,
+      fileName: string
+    ) => { name: string; path: string } | undefined
   ) {
     this.disposables.push(
       vscode.debug.onDidStartDebugSession((child) => {
@@ -364,8 +370,52 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
 
   private handleProcessOutput(category: 'stdout' | 'stderr', text: string): void {
     this.output.append(text);
-    this.sendEvent('output', { category, output: text });
+    this.emitEnrichedOutput(category, text);
     this.detectJdwp(text);
+  }
+
+  private emitEnrichedOutput(category: 'stdout' | 'stderr', text: string): void {
+    if (!this.resolveStackSource) {
+      this.sendEvent('output', { category, output: text });
+      return;
+    }
+    const combined = this.lineBuffers[category] + text;
+    let start = 0;
+    for (let i = 0; i < combined.length; i++) {
+      if (combined[i] === '\n') {
+        const line = combined.slice(start, i + 1);
+        this.emitSingleOutputLine(category, line);
+        start = i + 1;
+      }
+    }
+    this.lineBuffers[category] = combined.slice(start);
+  }
+
+  private flushOutputBuffers(): void {
+    for (const category of ['stdout', 'stderr'] as const) {
+      const rem = this.lineBuffers[category];
+      if (rem) {
+        this.lineBuffers[category] = '';
+        this.emitSingleOutputLine(category, rem);
+      }
+    }
+  }
+
+  private emitSingleOutputLine(category: 'stdout' | 'stderr', line: string): void {
+    const parsed = parseJavaStackTraceLine(line);
+    if (parsed && this.resolveStackSource) {
+      const resolved = this.resolveStackSource(parsed.fqn, parsed.fileName);
+      if (resolved?.path) {
+        this.sendEvent('output', {
+          category,
+          output: line,
+          source: { name: resolved.name, path: resolved.path },
+          line: parsed.line,
+        });
+        return;
+      }
+    }
+    this.sendEvent('output', { category, output: line });
   }
 
   private handleTerminalOutput(
@@ -509,6 +559,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       void vscode.debug.stopDebugging(childSession);
     }
     safeUnlink(this.plan.initScriptPath);
+    this.flushOutputBuffers();
     this.sendEvent('exited', { exitCode });
     this.emitTerminatedOnce();
   }

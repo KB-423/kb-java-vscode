@@ -380,6 +380,31 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
         return javaPlugin.get().startDebugSession();
     }
 
+    @JsonRequest("kb/resolveTypeLocation")
+    public CompletableFuture<Map<String, Object>> resolveTypeLocation(Map<String, Object> params) {
+        return CompletableFuture.supplyAsync(() -> {
+            String fqn = params != null && params.get("fqn") instanceof String s ? s.trim() : null;
+            String fileName = params != null && params.get("fileName") instanceof String s ? s.trim() : null;
+            if (fqn == null || fqn.isBlank()) {
+                return Map.of();
+            }
+            Optional<LanguagePlugin> javaPlugin = registry.resolveById("java");
+            if (javaPlugin.isEmpty()) {
+                return Map.of();
+            }
+            Optional<String> resolved = javaPlugin.get().resolveTypeLocation(fqn, fileName);
+            if (resolved.isEmpty() || resolved.get().isBlank()) {
+                return Map.of();
+            }
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("uri", resolved.get());
+            if (fileName != null && !fileName.isBlank()) {
+                res.put("name", fileName);
+            }
+            return res;
+        });
+    }
+
     @JsonRequest("kb/resolveJarEntry")
     public CompletableFuture<ResolveJarEntryResult> resolveJarEntry(ResolveJarEntryParams params) {
         return CompletableFuture.supplyAsync(() -> {

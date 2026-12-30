@@ -238,6 +238,10 @@ public class KbJavaLanguageServer implements LanguageServer, LanguageClientAware
         }, jarResolverExecutor);
     }
 
+    public String resolveTypeSourceUri(String fqn, String fileName) {
+        return debugServer.resolveTypeSourceUri(fqn, fileName);
+    }
+
     @JsonRequest("kb/resolveJarEntry")
     public CompletableFuture<ResolveJarEntryResult> resolveJarEntry(ResolveJarEntryParams params) {
         return CompletableFuture.supplyAsync(() -> {

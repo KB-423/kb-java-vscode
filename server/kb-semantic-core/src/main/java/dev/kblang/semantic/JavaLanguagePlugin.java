@@ -104,6 +104,11 @@ public final class JavaLanguagePlugin implements LanguagePlugin {
     }
 
     @Override
+    public Optional<String> resolveTypeLocation(String fqn, String fileName) {
+        return Optional.ofNullable(server.resolveTypeSourceUri(fqn, fileName));
+    }
+
+    @Override
     public Optional<CrossLanguageSymbol> resolveSymbolKey(URI uri, Position position) {
         return JavaCrossLanguageResolver.resolveSymbolKey(host, uri, position);
     }

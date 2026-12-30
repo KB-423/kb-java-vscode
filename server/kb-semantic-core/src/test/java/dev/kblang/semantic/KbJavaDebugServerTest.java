@@ -957,6 +957,90 @@ class KbJavaDebugServerTest {
         writer.flush();
     }
 
+    @Test
+    void enrichesDapOutputEventsWithStackTraceSourceAndLine() throws Exception {
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        KbJavaDebugServer.StackTraceEnrichingOutputStream out =
+                new KbJavaDebugServer.StackTraceEnrichingOutputStream(sink, (fqn, fileName) -> {
+                    if ("demo.App".equals(fqn) && "App.java".equals(fileName)) {
+                        return new KbJavaDebugServer.ResolvedStackSource("App.java", "/work/src/demo/App.java");
+                    }
+                    if ("demo.HelperKt".equals(fqn) && "Helper.kt".equals(fileName)) {
+                        return new KbJavaDebugServer.ResolvedStackSource("Helper.kt", "/work/src/demo/Helper.kt");
+                    }
+                    return null;
+                });
+
+        JsonObject body = new JsonObject();
+        body.addProperty("category", "stderr");
+        body.addProperty("output",
+                "java.lang.IllegalStateException: boom\n"
+                        + "\tat demo.App.run(App.java:42)\n"
+                        + "\tat app/demo.HelperKt.compute(Helper.kt:18)\n"
+                        + "\tat java.base/java.lang.Thread.run(Thread.java:1583)\n");
+        JsonObject event = new JsonObject();
+        event.addProperty("seq", 7);
+        event.addProperty("type", "event");
+        event.addProperty("event", "output");
+        event.add("body", body);
+
+        byte[] payload = event.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] header = ("Content-Length: " + payload.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+        out.write(header);
+        out.write(payload);
+        out.flush();
+
+        BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new java.io.ByteArrayInputStream(sink.toByteArray()), StandardCharsets.UTF_8));
+        JsonObject line1 = readDap(reader, "event", -1, "output");
+        assertFalse(line1.getAsJsonObject("body").has("source"));
+
+        JsonObject line2 = readDap(reader, "event", -1, "output");
+        JsonObject body2 = line2.getAsJsonObject("body");
+        assertEquals(42, body2.get("line").getAsInt());
+        assertEquals("/work/src/demo/App.java", body2.getAsJsonObject("source").get("path").getAsString());
+
+        JsonObject line3 = readDap(reader, "event", -1, "output");
+        JsonObject body3 = line3.getAsJsonObject("body");
+        assertEquals(18, body3.get("line").getAsInt());
+        assertEquals("/work/src/demo/Helper.kt", body3.getAsJsonObject("source").get("path").getAsString());
+
+        JsonObject line4 = readDap(reader, "event", -1, "output");
+        assertFalse(line4.getAsJsonObject("body").has("source"));
+    }
+
+    @Test
+    void resolvesTypeSourceUriForJavaKotlinAndAbbreviatedPackages(@TempDir Path tmp) throws Exception {
+        Path srcMain = tmp.resolve("src/main/java");
+        Path ktMain = tmp.resolve("src/main/kotlin");
+        Path javaFile = srcMain.resolve("com/example/service/OrderService.java");
+        Path ktFile = ktMain.resolve("com/example/service/OrderHelper.kt");
+        Files.createDirectories(javaFile.getParent());
+        Files.createDirectories(ktFile.getParent());
+        Files.writeString(javaFile, "package com.example.service;\npublic class OrderService {}\n");
+        Files.writeString(ktFile, "package com.example.service\nfun helper() = 1\n");
+
+        ModuleInfo mod = new ModuleInfo("demo", tmp.toString());
+        mod.setSourceRoots(List.of(srcMain.toString(), ktMain.toString()));
+        WorkspaceContext ws = new WorkspaceContext(tmp.toString(), tmp.toString(), "maven");
+        ws.setModules(List.of(mod));
+
+        WorkspaceIndex wsIndex = new WorkspaceIndex();
+        wsIndex.updateWorkspace(ws);
+        GlobalClassIndex classIndex = new GlobalClassIndex();
+        JarSourceResolver jarResolver = new JarSourceResolver(wsIndex);
+        KbJavaDebugServer server = new KbJavaDebugServer(wsIndex, classIndex, jarResolver, null);
+
+        assertEquals(javaFile.toAbsolutePath().normalize().toUri().toString(),
+                server.resolveTypeSourceUri("com.example.service.OrderService$Inner", "OrderService.java"));
+        assertEquals(ktFile.toAbsolutePath().normalize().toUri().toString(),
+                server.resolveTypeSourceUri("com.example.service.OrderHelperKt", null));
+        assertEquals(javaFile.toAbsolutePath().normalize().toUri().toString(),
+                server.resolveTypeSourceUri("c.e.s.OrderService", null));
+        assertTrue(KbJavaDebugServer.matchesAbbreviatedPackage("org.springframework.boot", "o.s.boot"));
+        assertFalse(KbJavaDebugServer.matchesAbbreviatedPackage("org.springframework.boot", "o.x.boot"));
+    }
+
     private static JsonObject readDap(BufferedReader reader, String type, int requestSequence)
             throws Exception {
         return readDap(reader, type, requestSequence, null);

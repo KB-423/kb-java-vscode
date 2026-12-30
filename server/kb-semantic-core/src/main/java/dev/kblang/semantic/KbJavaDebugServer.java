@@ -1,5 +1,8 @@
 package dev.kblang.semantic;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.microsoft.java.debug.core.JavaBreakpointLocation;
 import com.microsoft.java.debug.core.DebugSettings;
 import com.microsoft.java.debug.core.adapter.HotCodeReplaceEvent;
@@ -50,6 +53,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Hosts Microsoft's official {@code com.microsoft.java.debug.core} DAP {@link ProtocolServer}
@@ -86,9 +90,13 @@ public final class KbJavaDebugServer {
             try (ServerSocket ss = serverSocket; Socket client = ss.accept()) {
                 client.setTcpNoDelay(true);
                 IProviderContext context = createProviderContext();
+                java.io.OutputStream enrichedOut = new StackTraceEnrichingOutputStream(
+                        client.getOutputStream(),
+                        this::resolveStackTraceSource
+                );
                 ProtocolServer protocolServer = new ProtocolServer(
                         client.getInputStream(),
-                        client.getOutputStream(),
+                        enrichedOut,
                         context
                 );
                 protocolServer.run();
@@ -165,99 +173,7 @@ public final class KbJavaDebugServer {
 
         @Override
         public String getSourceFileURI(String fullyQualifiedName, String sourcePath) {
-            if (fullyQualifiedName == null || fullyQualifiedName.isBlank()) {
-                return null;
-            }
-            String topLevelFqn = stripInnerClass(fullyQualifiedName);
-            String relJavaPath = sourcePath != null && !sourcePath.isBlank()
-                    ? sourcePath.replace('\\', '/')
-                    : topLevelFqn.replace('.', '/') + ".java";
-
-            // 1. Search workspace source/test/generated roots
-            for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
-                for (Path root : workspaceIndex.collectAllSourceRoots(ws)) {
-                    Path candidate = root.resolve(relJavaPath);
-                    if (Files.isRegularFile(candidate)) {
-                        return candidate.toAbsolutePath().normalize().toUri().toString();
-                    }
-                    Path fqnCandidate = root.resolve(topLevelFqn.replace('.', '/') + ".java");
-                    if (Files.isRegularFile(fqnCandidate)) {
-                        return fqnCandidate.toAbsolutePath().normalize().toUri().toString();
-                    }
-                }
-            }
-
-            // 1b. Search currently open standalone / editor documents (covers standalone .java debugging)
-            if (compilerEngine != null) {
-                String expectedFileName = topLevelFqn.contains(".")
-                        ? topLevelFqn.substring(topLevelFqn.lastIndexOf('.') + 1) + ".java"
-                        : topLevelFqn + ".java";
-                String expectedPkg = topLevelFqn.contains(".")
-                        ? topLevelFqn.substring(0, topLevelFqn.lastIndexOf('.'))
-                        : "";
-                String filenameFallback = null;
-                for (Map.Entry<URI, String> entry : compilerEngine.getOpenDocumentsSnapshot().entrySet()) {
-                    URI openUri = entry.getKey();
-                    if (openUri == null || !"file".equalsIgnoreCase(openUri.getScheme())) {
-                        continue;
-                    }
-                    Path openPath;
-                    try {
-                        openPath = Path.of(openUri).toAbsolutePath().normalize();
-                    } catch (Exception ignored) {
-                        continue;
-                    }
-                    String fileName = openPath.getFileName() != null ? openPath.getFileName().toString() : "";
-                    if (!fileName.equals(expectedFileName)) {
-                        continue;
-                    }
-                    String docPkg = JavaCompilerEngine.extractPackageName(entry.getValue());
-                    if (expectedPkg.equals(docPkg)) {
-                        return openPath.toUri().toString();
-                    }
-                    if (filenameFallback == null) {
-                        filenameFallback = openPath.toUri().toString();
-                    }
-                }
-                if (filenameFallback != null) {
-                    return filenameFallback;
-                }
-            }
-
-            // 2. Search compiled class directories for a local bytecode virtual document
-            String relClassPath = topLevelFqn.replace('.', '/') + ".class";
-            for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
-                for (var module : ws.getModules()) {
-                    if (module.getOutputDir() != null) {
-                        Path candidate = Path.of(module.getOutputDir()).resolve(relClassPath);
-                        if (Files.isRegularFile(candidate)) {
-                            return JarSourceResolver.toClassUri(candidate);
-                        }
-                    }
-                    java.util.Set<String> lookupClasspath = new java.util.LinkedHashSet<>(module.getClasspath());
-                    lookupClasspath.addAll(module.getRuntimeClasspath());
-                    for (String cp : lookupClasspath) {
-                        Path root = Path.of(cp);
-                        if (!Files.isDirectory(root)) {
-                            continue;
-                        }
-                        Path candidate = root.resolve(relClassPath);
-                        if (Files.isRegularFile(candidate)) {
-                            return JarSourceResolver.toClassUri(candidate);
-                        }
-                    }
-                }
-            }
-
-            // 3. Search GlobalClassIndex for JAR / JDK virtual documents
-            int lastDot = topLevelFqn.lastIndexOf('.');
-            String simpleName = lastDot >= 0 ? topLevelFqn.substring(lastDot + 1) : topLevelFqn;
-            for (GlobalClassIndex.ClassEntry entry : globalClassIndex.findExactBySimpleName(simpleName)) {
-                if (topLevelFqn.equals(entry.fqn())) {
-                    return entry.locationUri();
-                }
-            }
-            return null;
+            return resolveTypeSourceUri(fullyQualifiedName, sourcePath);
         }
 
         @Override
@@ -782,6 +698,400 @@ public final class KbJavaDebugServer {
         } catch (Exception ignored) {
         }
         return guessFqnFromPath(rawUri);
+    }
+
+    public String resolveTypeSourceUri(String fullyQualifiedName, String sourcePath) {
+        if (fullyQualifiedName == null || fullyQualifiedName.isBlank()) {
+            return null;
+        }
+        String topLevelFqn = stripInnerClass(fullyQualifiedName.trim());
+        int lastDot = topLevelFqn.lastIndexOf('.');
+        String pkg = lastDot > 0 ? topLevelFqn.substring(0, lastDot) : "";
+        String simpleName = lastDot >= 0 ? topLevelFqn.substring(lastDot + 1) : topLevelFqn;
+        String pkgPath = pkg.replace('.', '/');
+
+        List<String> relCandidates = new ArrayList<>();
+        if (sourcePath != null && !sourcePath.isBlank()) {
+            String normalizedSource = sourcePath.replace('\\', '/').trim();
+            if (normalizedSource.contains("/")) {
+                relCandidates.add(normalizedSource);
+            } else if (!pkgPath.isEmpty()) {
+                relCandidates.add(pkgPath + "/" + normalizedSource);
+            } else {
+                relCandidates.add(normalizedSource);
+            }
+        }
+        String fqnSlash = topLevelFqn.replace('.', '/');
+        relCandidates.add(fqnSlash + ".java");
+        relCandidates.add(fqnSlash + ".kt");
+        if (simpleName.endsWith("Kt") && simpleName.length() > 2) {
+            String ktBase = simpleName.substring(0, simpleName.length() - 2);
+            relCandidates.add((pkgPath.isEmpty() ? "" : pkgPath + "/") + ktBase + ".kt");
+        }
+
+        // 1. Search workspace source/test/generated roots
+        for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+            for (Path root : workspaceIndex.collectAllSourceRoots(ws)) {
+                for (String rel : relCandidates) {
+                    Path candidate = root.resolve(rel);
+                    if (Files.isRegularFile(candidate)) {
+                        return candidate.toAbsolutePath().normalize().toUri().toString();
+                    }
+                }
+            }
+        }
+
+        // 1b. Search currently open standalone / editor documents (covers standalone .java/.kt debugging)
+        if (compilerEngine != null) {
+            String expectedJava = simpleName + ".java";
+            String expectedFile = sourcePath != null && !sourcePath.isBlank() && !sourcePath.contains("/")
+                    ? sourcePath.trim()
+                    : expectedJava;
+            String filenameFallback = null;
+            for (Map.Entry<URI, String> entry : compilerEngine.getOpenDocumentsSnapshot().entrySet()) {
+                URI openUri = entry.getKey();
+                if (openUri == null || !"file".equalsIgnoreCase(openUri.getScheme())) {
+                    continue;
+                }
+                Path openPath;
+                try {
+                    openPath = Path.of(openUri).toAbsolutePath().normalize();
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String fileName = openPath.getFileName() != null ? openPath.getFileName().toString() : "";
+                if (!fileName.equals(expectedFile) && !fileName.equals(expectedJava)) {
+                    continue;
+                }
+                String docPkg = JavaCompilerEngine.extractPackageName(entry.getValue());
+                if (pkg.equals(docPkg) || matchesAbbreviatedPackage(docPkg, pkg)) {
+                    return openPath.toUri().toString();
+                }
+                if (filenameFallback == null) {
+                    filenameFallback = openPath.toUri().toString();
+                }
+            }
+            if (filenameFallback != null) {
+                return filenameFallback;
+            }
+        }
+
+        // 2. Search compiled class directories for a local bytecode virtual document
+        String relClassPath = fqnSlash + ".class";
+        for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+            for (var module : ws.getModules()) {
+                if (module.getOutputDir() != null) {
+                    Path candidate = Path.of(module.getOutputDir()).resolve(relClassPath);
+                    if (Files.isRegularFile(candidate)) {
+                        return JarSourceResolver.toClassUri(candidate);
+                    }
+                }
+                java.util.Set<String> lookupClasspath = new java.util.LinkedHashSet<>(module.getClasspath());
+                lookupClasspath.addAll(module.getRuntimeClasspath());
+                for (String cp : lookupClasspath) {
+                    Path root = Path.of(cp);
+                    if (!Files.isDirectory(root)) {
+                        continue;
+                    }
+                    Path candidate = root.resolve(relClassPath);
+                    if (Files.isRegularFile(candidate)) {
+                        return JarSourceResolver.toClassUri(candidate);
+                    }
+                }
+            }
+        }
+
+        // 3. Search GlobalClassIndex (exact FQN first, then Logback/SLF4J abbreviated package match)
+        GlobalClassIndex.ClassEntry abbreviatedMatch = null;
+        for (GlobalClassIndex.ClassEntry entry : globalClassIndex.findExactBySimpleName(simpleName)) {
+            if (topLevelFqn.equals(entry.fqn())) {
+                return entry.locationUri();
+            }
+            if (abbreviatedMatch == null && !pkg.isEmpty() && matchesAbbreviatedPackage(entry.packageName(), pkg)) {
+                abbreviatedMatch = entry;
+            }
+        }
+        if (abbreviatedMatch != null) {
+            return abbreviatedMatch.locationUri();
+        }
+
+        // 4. Fallback: walk workspace source roots for Logback abbreviated package names (e.g. d.m.s.DefaultGreetingService)
+        if (!pkg.isEmpty() && isLikelyAbbreviatedPackage(pkg)) {
+            String targetJava = simpleName + ".java";
+            String targetKt = simpleName + ".kt";
+            for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+                for (Path root : workspaceIndex.collectAllSourceRoots(ws)) {
+                    if (!Files.isDirectory(root)) {
+                        continue;
+                    }
+                    try (var stream = Files.walk(root, 12)) {
+                        Optional<Path> found = stream
+                                .filter(Files::isRegularFile)
+                                .filter(p -> {
+                                    String fn = p.getFileName().toString();
+                                    if (!fn.equals(targetJava) && !fn.equals(targetKt)) {
+                                        return false;
+                                    }
+                                    Path relParent = root.relativize(p).getParent();
+                                    String candidatePkg = relParent == null ? ""
+                                            : relParent.toString().replace('\\', '/').replace('/', '.');
+                                    return matchesAbbreviatedPackage(candidatePkg, pkg);
+                                })
+                                .findFirst();
+                        if (found.isPresent()) {
+                            return found.get().toAbsolutePath().normalize().toUri().toString();
+                        }
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    static boolean matchesAbbreviatedPackage(String fullPkg, String candidatePkg) {
+        if (fullPkg == null || candidatePkg == null || fullPkg.isEmpty() || candidatePkg.isEmpty()) {
+            return false;
+        }
+        if (fullPkg.equals(candidatePkg)) {
+            return true;
+        }
+        String[] fullSegs = fullPkg.split("\\.");
+        String[] candSegs = candidatePkg.split("\\.");
+        if (fullSegs.length != candSegs.length) {
+            return false;
+        }
+        for (int i = 0; i < fullSegs.length; i++) {
+            String f = fullSegs[i];
+            String c = candSegs[i];
+            if (f.equals(c)) {
+                continue;
+            }
+            if (c.length() == 1 && !f.isEmpty() && f.charAt(0) == c.charAt(0)) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isLikelyAbbreviatedPackage(String pkg) {
+        for (String seg : pkg.split("\\.")) {
+            if (seg.length() == 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private ResolvedStackSource resolveStackTraceSource(String fqn, String fileName) {
+        String uriStr = resolveTypeSourceUri(fqn, fileName);
+        if (uriStr == null || uriStr.isBlank()) {
+            return null;
+        }
+        String dapPath = uriStr;
+        if (uriStr.startsWith("file:")) {
+            try {
+                dapPath = Path.of(URI.create(uriStr)).toAbsolutePath().normalize().toString();
+            } catch (Exception ignored) {
+            }
+        }
+        String displayName = (fileName != null && !fileName.isBlank()) ? fileName : guessFqnFromPath(uriStr);
+        return new ResolvedStackSource(displayName, dapPath);
+    }
+
+    record ResolvedStackSource(String name, String path) {
+    }
+
+    @FunctionalInterface
+    interface StackSourceResolver {
+        ResolvedStackSource resolve(String fqn, String fileName);
+    }
+
+    /**
+     * Wraps the DAP socket {@link java.io.OutputStream} to enrich {@code output} events containing
+     * Java/Kotlin stack trace frames with DAP {@code source} and {@code line} attributes so VS Code's
+     * Debug Console renders clickable jump links on every stack frame.
+     */
+    static final class StackTraceEnrichingOutputStream extends java.io.OutputStream {
+        private static final java.util.regex.Pattern STACK_FRAME_PATTERN = java.util.regex.Pattern.compile(
+                "\\bat\\s+(?:[A-Za-z0-9_.$-]+(?:@[A-Za-z0-9_.$-]+)?/)?([A-Za-z_$][A-Za-z0-9_$.]*)\\.(?:<init>|<clinit>|[A-Za-z_$][A-Za-z0-9_$]*)\\(([^():\\r\\n]+\\.(?:java|kt)):(\\d+)\\)"
+        );
+
+        private final java.io.OutputStream delegate;
+        private final StackSourceResolver resolver;
+        private final java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+
+        StackTraceEnrichingOutputStream(java.io.OutputStream delegate, StackSourceResolver resolver) {
+            this.delegate = delegate;
+            this.resolver = resolver;
+        }
+
+        @Override
+        public synchronized void write(int b) throws IOException {
+            buffer.write(b);
+            drainCompleteFrames();
+        }
+
+        @Override
+        public synchronized void write(byte[] b, int off, int len) throws IOException {
+            buffer.write(b, off, len);
+            drainCompleteFrames();
+        }
+
+        @Override
+        public synchronized void flush() throws IOException {
+            drainCompleteFrames();
+            delegate.flush();
+        }
+
+        @Override
+        public synchronized void close() throws IOException {
+            drainCompleteFrames();
+            if (buffer.size() > 0) {
+                delegate.write(buffer.toByteArray());
+                buffer.reset();
+            }
+            delegate.close();
+        }
+
+        private void drainCompleteFrames() throws IOException {
+            byte[] data = buffer.toByteArray();
+            int offset = 0;
+            while (offset < data.length) {
+                int headerEnd = indexOfHeaderEnd(data, offset);
+                if (headerEnd < 0) {
+                    break;
+                }
+                String header = new String(data, offset, headerEnd - offset, StandardCharsets.US_ASCII);
+                int contentLength = parseContentLength(header);
+                if (contentLength < 0) {
+                    // Malformed frame: pass through raw bytes to avoid stalling stream
+                    delegate.write(data, offset, data.length - offset);
+                    offset = data.length;
+                    break;
+                }
+                int bodyStart = headerEnd + 4;
+                int frameEnd = bodyStart + contentLength;
+                if (frameEnd > data.length) {
+                    break;
+                }
+                processFrame(data, offset, bodyStart, contentLength);
+                offset = frameEnd;
+            }
+            if (offset > 0) {
+                buffer.reset();
+                if (offset < data.length) {
+                    buffer.write(data, offset, data.length - offset);
+                }
+            }
+        }
+
+        private void processFrame(byte[] data, int frameStart, int bodyStart, int contentLength) throws IOException {
+            String json = new String(data, bodyStart, contentLength, StandardCharsets.UTF_8);
+            if (!json.contains("\"output\"") || (!json.contains(".java:") && !json.contains(".kt:"))) {
+                delegate.write(data, frameStart, (bodyStart - frameStart) + contentLength);
+                return;
+            }
+            try {
+                JsonElement parsed = JsonParser.parseString(json);
+                if (!parsed.isJsonObject()) {
+                    delegate.write(data, frameStart, (bodyStart - frameStart) + contentLength);
+                    return;
+                }
+                JsonObject obj = parsed.getAsJsonObject();
+                if (!"event".equals(getAsString(obj, "type")) || !"output".equals(getAsString(obj, "event"))) {
+                    delegate.write(data, frameStart, (bodyStart - frameStart) + contentLength);
+                    return;
+                }
+                JsonObject body = obj.has("body") && obj.get("body").isJsonObject()
+                        ? obj.getAsJsonObject("body")
+                        : null;
+                if (body == null || body.has("source")) {
+                    delegate.write(data, frameStart, (bodyStart - frameStart) + contentLength);
+                    return;
+                }
+                String outputText = getAsString(body, "output");
+                if (outputText == null || outputText.isEmpty() || !STACK_FRAME_PATTERN.matcher(outputText).find()) {
+                    delegate.write(data, frameStart, (bodyStart - frameStart) + contentLength);
+                    return;
+                }
+
+                // Split by lines so every stack frame gets its own DAP source/line anchor without shifting text.
+                List<String> chunks = splitPreservingLineEndings(outputText);
+                for (String chunk : chunks) {
+                    JsonObject clone = obj.deepCopy();
+                    JsonObject cloneBody = clone.getAsJsonObject("body");
+                    cloneBody.addProperty("output", chunk);
+                    java.util.regex.Matcher m = STACK_FRAME_PATTERN.matcher(chunk);
+                    if (m.find()) {
+                        String fqn = m.group(1);
+                        String fileName = m.group(2);
+                        int line = Integer.parseInt(m.group(3));
+                        ResolvedStackSource resolved = resolver.resolve(fqn, fileName);
+                        if (resolved != null && resolved.path() != null && !resolved.path().isBlank()) {
+                            JsonObject src = new JsonObject();
+                            src.addProperty("name", resolved.name());
+                            src.addProperty("path", resolved.path());
+                            cloneBody.add("source", src);
+                            cloneBody.addProperty("line", line);
+                        }
+                    }
+                    writeDapFrame(clone.toString());
+                }
+            } catch (Exception ignored) {
+                delegate.write(data, frameStart, (bodyStart - frameStart) + contentLength);
+            }
+        }
+
+        private void writeDapFrame(String json) throws IOException {
+            byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+            byte[] header = ("Content-Length: " + payload.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+            delegate.write(header);
+            delegate.write(payload);
+        }
+
+        private static List<String> splitPreservingLineEndings(String text) {
+            List<String> out = new ArrayList<>();
+            int start = 0;
+            for (int i = 0; i < text.length(); i++) {
+                if (text.charAt(i) == '\n') {
+                    out.add(text.substring(start, i + 1));
+                    start = i + 1;
+                }
+            }
+            if (start < text.length()) {
+                out.add(text.substring(start));
+            }
+            return out;
+        }
+
+        private static String getAsString(JsonObject obj, String key) {
+            return obj.has(key) && obj.get(key).isJsonPrimitive() ? obj.get(key).getAsString() : null;
+        }
+
+        private static int indexOfHeaderEnd(byte[] data, int from) {
+            for (int i = from; i <= data.length - 4; i++) {
+                if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n') {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private static int parseContentLength(String header) {
+            for (String line : header.split("\r\n")) {
+                int colon = line.indexOf(':');
+                if (colon > 0 && "Content-Length".equalsIgnoreCase(line.substring(0, colon).trim())) {
+                    try {
+                        return Integer.parseInt(line.substring(colon + 1).trim());
+                    } catch (NumberFormatException ignored) {
+                        return -1;
+                    }
+                }
+            }
+            return -1;
+        }
     }
 
     private static String stripInnerClass(String fqn) {

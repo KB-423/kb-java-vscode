@@ -50,6 +50,7 @@ import {
   resolveStandaloneSourceRoot,
 } from './standaloneLaunch';
 import { registerKbTestExplorer, type KbTestExplorerHandle } from './testExplorer';
+import { registerKbTerminalLinkProvider, resolveWorkspaceSourcePath } from './consoleLinks';
 import { createWorkspaceBus } from './workspaceBus';
 
 interface ResolveJarEntryResult {
@@ -1534,7 +1535,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       }
       if (gradlePlan) {
         return new vscode.DebugAdapterInlineImplementation(
-          new GradleLaunchSessionAdapter(session, gradlePlan, outputChannel)
+          new GradleLaunchSessionAdapter(session, gradlePlan, outputChannel, (fqn, fileName) =>
+            resolveWorkspaceSourcePath(pendingWorkspaces.values(), fqn, fileName)
+          )
         );
       }
 
@@ -2195,6 +2198,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       const cmd = noDebug ? 'kb.java.runTest' : 'kb.java.debugTest';
       await vscode.commands.executeCommand(cmd, fileUri, testClass, testMethod);
     },
+  });
+
+  registerKbTerminalLinkProvider(context, {
+    getWorkspaces: () => Array.from(pendingWorkspaces.values()),
+    resolveTypeLocation: async (fqn, fileName) =>
+      sendJavaServerRequest<{ uri?: string; name?: string }>('kb/resolveTypeLocation', {
+        fqn,
+        fileName,
+      }),
   });
 
   await client.start();

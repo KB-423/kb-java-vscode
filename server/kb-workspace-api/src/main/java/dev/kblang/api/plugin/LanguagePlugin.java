@@ -61,6 +61,14 @@ public interface LanguagePlugin extends AutoCloseable {
     }
 
     /**
+     * Optional: resolves a JVM type name (FQN or abbreviated Logback-style package name) and optional
+     * source file name to a workspace {@code file://} or virtual {@code kb-jar://}/{@code kb-class://} URI.
+     */
+    default Optional<String> resolveTypeLocation(String fqn, String fileName) {
+        return Optional.empty();
+    }
+
+    /**
      * Optional: synthesizes lightweight in-memory Java stubs for Kotlin declarations in a module.
      */
     default List<VirtualJavaStub> provideJavaStubs(String workspaceId, String moduleName) {
