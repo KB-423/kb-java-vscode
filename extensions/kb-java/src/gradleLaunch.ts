@@ -339,6 +339,8 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         this.sendResponse(request, {
           supportsTerminateRequest: true,
           supportTerminateDebuggee: true,
+          supportsCompletionsRequest: true,
+          supportsEvaluateForHovers: true,
         });
         this.sendEvent('initialized');
         break;
@@ -368,9 +370,41 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       case 'threads':
         this.sendResponse(request, { threads: [] });
         break;
+      case 'evaluate':
+        void this.forwardChildRequest(request, 'evaluate', {
+          result: '',
+          variablesReference: 0,
+        });
+        break;
+      case 'completions':
+        void this.forwardChildRequest(request, 'completions', {
+          targets: [],
+        });
+        break;
       default:
         this.sendResponse(request, {});
         break;
+    }
+  }
+
+  private async forwardChildRequest(
+    request: { seq?: number; command?: string; arguments?: Record<string, unknown> },
+    command: string,
+    fallbackBody: Record<string, unknown>
+  ): Promise<void> {
+    if (!this.childSession || this.stopped || this.disposed) {
+      this.sendErrorResponse(
+        request,
+        `Java debug session is not attached yet for '${command}'.`
+      );
+      return;
+    }
+    try {
+      const response = await this.childSession.customRequest(command, request.arguments);
+      this.sendResponse(request, response ?? fallbackBody);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.sendErrorResponse(request, message);
     }
   }
 
@@ -592,7 +626,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         lifecycleManagedByParent: true,
         suppressDebugToolbar: true,
         compact: false,
-        consoleMode: vscode.DebugConsoleMode.MergeWithParent,
+        consoleMode: vscode.DebugConsoleMode.Separate,
       }
     );
     if (!started) {
@@ -738,6 +772,23 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       success: true,
       command: request.command ?? '',
       body,
+    });
+  }
+
+  private sendErrorResponse(
+    request: { seq?: number; command?: string },
+    message: string
+  ): void {
+    if (this.disposed) {
+      return;
+    }
+    this.sendEmitter.fire({
+      seq: this.seq++,
+      type: 'response',
+      request_seq: request.seq ?? 0,
+      success: false,
+      command: request.command ?? '',
+      message,
     });
   }
 
