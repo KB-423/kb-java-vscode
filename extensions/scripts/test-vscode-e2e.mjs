@@ -378,6 +378,28 @@ async function verifyExtensionHostWiring() {
             onDidDeleteFiles: () => ({ dispose() {} }),
             onDidRenameFiles: () => ({ dispose() {} }),
           },
+          tasks: {
+            registerTaskProvider: () => ({ dispose() {} }),
+          },
+          TaskGroup: { Build: 'Build', Test: 'Test', Clean: 'Clean' },
+          TaskScope: { Workspace: 2 },
+          ShellExecution: class ShellExecution {
+            constructor(command, args, options) {
+              this.command = command;
+              this.args = args;
+              this.options = options;
+            }
+          },
+          Task: class Task {
+            constructor(definition, scope, name, source, execution, problemMatchers) {
+              this.definition = definition;
+              this.scope = scope;
+              this.name = name;
+              this.source = source;
+              this.execution = execution;
+              this.problemMatchers = problemMatchers;
+            }
+          },
           window: {
             createOutputChannel: () => ({ appendLine() {}, append() {}, show() {}, dispose() {} }),
             createStatusBarItem: () => ({ text: '', tooltip: '', show() {}, dispose() {} }),
