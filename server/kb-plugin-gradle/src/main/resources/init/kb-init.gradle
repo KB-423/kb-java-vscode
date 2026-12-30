@@ -221,14 +221,127 @@ class KbJsonModelBuilder implements ToolingModelBuilder {
             }
         }
 
+        def langVersions = collectLanguageVersions(project)
         def payload = [
             projectPath: project.path,
             projectDir: project.projectDir.absolutePath,
+            targetJavaVersion: langVersions.targetJavaVersion,
+            sourceJavaVersion: langVersions.sourceJavaVersion,
+            enablePreview: langVersions.enablePreview,
+            kotlinLanguageVersion: langVersions.kotlinLanguageVersion,
+            kotlinJvmTarget: langVersions.kotlinJvmTarget,
             sourceSets: sourceSetsOut,
             configurations: configurationsOut,
             groovyDsl: collectGroovyDslMetadata(project)
         ]
         return new KbJsonModelImpl(JsonOutput.toJson(payload))
+    }
+
+    private static Map collectLanguageVersions(Project project) {
+        String targetJava = null
+        String sourceJava = null
+        boolean enablePreview = false
+        String kotlinLangVer = null
+        String kotlinJvmTarget = null
+        try {
+            def compileJava = project.tasks.findByName('compileJava')
+            if (compileJava != null) {
+                try {
+                    def rel = compileJava.options?.release?.orNull
+                    if (rel != null) {
+                        targetJava = rel.toString()
+                        sourceJava = rel.toString()
+                    }
+                } catch (Throwable ignored) {
+                }
+                try {
+                    def args = compileJava.options?.compilerArgs
+                    if (args != null && args.any { it != null && it.toString().contains('--enable-preview') }) {
+                        enablePreview = true
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (targetJava == null) {
+                    try {
+                        def tc = compileJava.targetCompatibility
+                        if (tc != null && !tc.toString().trim().isEmpty()) {
+                            targetJava = tc.toString().trim()
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (sourceJava == null) {
+                    try {
+                        def sc = compileJava.sourceCompatibility
+                        if (sc != null && !sc.toString().trim().isEmpty()) {
+                            sourceJava = sc.toString().trim()
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            def javaExt = project.extensions.findByName('java')
+            if (javaExt != null) {
+                if (targetJava == null) {
+                    try {
+                        def tcVer = javaExt.toolchain?.languageVersion?.orNull
+                        if (tcVer != null) {
+                            targetJava = tcVer.toString()
+                            if (sourceJava == null) sourceJava = targetJava
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (targetJava == null) {
+                    try {
+                        def tc = javaExt.targetCompatibility
+                        if (tc != null) targetJava = tc.toString()
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (sourceJava == null) {
+                    try {
+                        def sc = javaExt.sourceCompatibility
+                        if (sc != null) sourceJava = sc.toString()
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            def compileKotlin = project.tasks.findByName('compileKotlin')
+            if (compileKotlin != null) {
+                try {
+                    def co = compileKotlin.compilerOptions
+                    if (co != null) {
+                        def lv = co.languageVersion?.orNull
+                        if (lv != null) kotlinLangVer = lv.hasProperty('version') ? lv.version.toString() : lv.toString()
+                        def jt = co.jvmTarget?.orNull
+                        if (jt != null) kotlinJvmTarget = jt.hasProperty('target') ? jt.target.toString() : jt.toString()
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (kotlinLangVer == null || kotlinJvmTarget == null) {
+                    try {
+                        def ko = compileKotlin.kotlinOptions
+                        if (ko != null) {
+                            if (kotlinLangVer == null && ko.languageVersion != null) kotlinLangVer = ko.languageVersion.toString()
+                            if (kotlinJvmTarget == null && ko.jvmTarget != null) kotlinJvmTarget = ko.jvmTarget.toString()
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return [
+            targetJavaVersion: targetJava,
+            sourceJavaVersion: sourceJava ?: targetJava,
+            enablePreview: enablePreview,
+            kotlinLanguageVersion: kotlinLangVer,
+            kotlinJvmTarget: kotlinJvmTarget
+        ]
     }
 
     private static Map collectGroovyDslMetadata(Project project) {

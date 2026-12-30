@@ -8,6 +8,11 @@ import java.util.List;
 final class KbProjectJsonData {
     String projectPath;
     String projectDir;
+    String targetJavaVersion;
+    String sourceJavaVersion;
+    boolean enablePreview;
+    String kotlinLanguageVersion;
+    String kotlinJvmTarget;
     List<SourceSetData> sourceSets = new ArrayList<>();
     List<ConfigurationData> configurations = new ArrayList<>();
     GroovyDslMetadata groovyDsl;

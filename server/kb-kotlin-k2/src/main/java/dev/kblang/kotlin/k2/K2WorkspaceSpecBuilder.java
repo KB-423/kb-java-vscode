@@ -91,8 +91,14 @@ public final class K2WorkspaceSpecBuilder {
             List<String> mainDeps = resolveWorkspaceDeps(mod, byName, byGa, false);
             List<Path> mainBins = collectBinaryRoots(mod.getClasspath(), extraStdlibJars);
 
+            String effectiveJvmTarget = (mod.getKotlinJvmTarget() != null && !mod.getKotlinJvmTarget().isBlank())
+                    ? mod.getKotlinJvmTarget()
+                    : (mod.getTargetJavaVersion() != null && !mod.getTargetJavaVersion().isBlank()
+                            ? mod.getTargetJavaVersion()
+                            : context.getTargetJavaVersion());
+
             if (!mainSources.isEmpty() || !testSources.isEmpty()) {
-                k2Modules.add(new K2ModuleSpec(modName, mainSources, mainBins, mainDeps));
+                k2Modules.add(new K2ModuleSpec(modName, mainSources, mainBins, mainDeps, effectiveJvmTarget));
             }
 
             if (!testSources.isEmpty()) {
@@ -107,7 +113,7 @@ public final class K2WorkspaceSpecBuilder {
                         testBins.add(p);
                     }
                 }
-                k2Modules.add(new K2ModuleSpec(modName + ":test", testSources, testBins, new ArrayList<>(testDeps)));
+                k2Modules.add(new K2ModuleSpec(modName + ":test", testSources, testBins, new ArrayList<>(testDeps), effectiveJvmTarget));
             }
         }
 

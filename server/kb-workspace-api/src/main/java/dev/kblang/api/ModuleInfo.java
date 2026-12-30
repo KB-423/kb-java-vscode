@@ -36,6 +36,11 @@ public class ModuleInfo {
     private List<String> languages = new ArrayList<>();
     private String outputDir;
     private GroovyDslMetadata groovyDsl;
+    private String targetJavaVersion;
+    private String sourceJavaVersion;
+    private boolean enablePreview;
+    private String kotlinLanguageVersion;
+    private String kotlinJvmTarget;
 
     public ModuleInfo() {
     }
@@ -301,7 +306,52 @@ public class ModuleInfo {
                 && Objects.equals(availableVariants, that.availableVariants)
                 && Objects.equals(languages, that.languages)
                 && Objects.equals(outputDir, that.outputDir)
-                && Objects.equals(groovyDsl, that.groovyDsl);
+                && Objects.equals(groovyDsl, that.groovyDsl)
+                && Objects.equals(targetJavaVersion, that.targetJavaVersion)
+                && Objects.equals(sourceJavaVersion, that.sourceJavaVersion)
+                && enablePreview == that.enablePreview
+                && Objects.equals(kotlinLanguageVersion, that.kotlinLanguageVersion)
+                && Objects.equals(kotlinJvmTarget, that.kotlinJvmTarget);
+    }
+
+    public String getTargetJavaVersion() {
+        return targetJavaVersion;
+    }
+
+    public void setTargetJavaVersion(String targetJavaVersion) {
+        this.targetJavaVersion = targetJavaVersion;
+    }
+
+    public String getSourceJavaVersion() {
+        return sourceJavaVersion;
+    }
+
+    public void setSourceJavaVersion(String sourceJavaVersion) {
+        this.sourceJavaVersion = sourceJavaVersion;
+    }
+
+    public boolean isEnablePreview() {
+        return enablePreview;
+    }
+
+    public void setEnablePreview(boolean enablePreview) {
+        this.enablePreview = enablePreview;
+    }
+
+    public String getKotlinLanguageVersion() {
+        return kotlinLanguageVersion;
+    }
+
+    public void setKotlinLanguageVersion(String kotlinLanguageVersion) {
+        this.kotlinLanguageVersion = kotlinLanguageVersion;
+    }
+
+    public String getKotlinJvmTarget() {
+        return kotlinJvmTarget;
+    }
+
+    public void setKotlinJvmTarget(String kotlinJvmTarget) {
+        this.kotlinJvmTarget = kotlinJvmTarget;
     }
 
     @Override
@@ -334,7 +384,12 @@ public class ModuleInfo {
                 availableVariants,
                 languages,
                 outputDir,
-                groovyDsl
+                groovyDsl,
+                targetJavaVersion,
+                sourceJavaVersion,
+                enablePreview,
+                kotlinLanguageVersion,
+                kotlinJvmTarget
         );
     }
 }

@@ -550,6 +550,19 @@ public class GradleProjectImporter implements ProjectImporter {
         if (data.groovyDsl != null) {
             module.setGroovyDsl(data.groovyDsl);
         }
+        if (data.targetJavaVersion != null && !data.targetJavaVersion.isBlank()) {
+            module.setTargetJavaVersion(data.targetJavaVersion.trim());
+        }
+        if (data.sourceJavaVersion != null && !data.sourceJavaVersion.isBlank()) {
+            module.setSourceJavaVersion(data.sourceJavaVersion.trim());
+        }
+        module.setEnablePreview(data.enablePreview);
+        if (data.kotlinLanguageVersion != null && !data.kotlinLanguageVersion.isBlank()) {
+            module.setKotlinLanguageVersion(data.kotlinLanguageVersion.trim());
+        }
+        if (data.kotlinJvmTarget != null && !data.kotlinJvmTarget.isBlank()) {
+            module.setKotlinJvmTarget(data.kotlinJvmTarget.trim());
+        }
         if (!sourceRoots.isEmpty() && mainClassesDirs.isEmpty()) {
             module.getDiagnostics().add(diagnostic(
                     DIAGNOSTIC_OUTPUT,

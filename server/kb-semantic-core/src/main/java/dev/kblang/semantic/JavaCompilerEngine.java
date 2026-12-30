@@ -481,7 +481,7 @@ public class JavaCompilerEngine {
             Path outDir
     ) {
         String effectiveTargetVersion = resolveIncrementalTargetVersion(
-                outDir, dirtyFiles, modSourceRoots, workspace.getTargetJavaVersion()
+                outDir, dirtyFiles, modSourceRoots, resolveEffectiveTargetJavaVersion(workspace, mod)
         );
         Path externalJavac = resolveExternalJavac();
         if (externalJavac != null) {
@@ -530,6 +530,9 @@ public class JavaCompilerEngine {
                 if (ver != null) {
                     opts.add("--release");
                     opts.add(ver);
+                    if (mod != null && mod.isEnablePreview() && Integer.parseInt(ver) == Runtime.version().feature()) {
+                        opts.add("--enable-preview");
+                    }
                 }
             }
             if (inProcessLombokJars.isEmpty()) {
@@ -1076,6 +1079,27 @@ public class JavaCompilerEngine {
                             "javac"
                     );
                     result.computeIfAbsent(diagUri, k -> new ArrayList<>()).add(lspDiag);
+                }
+
+                // Warn explicitly when module targets a newer Java version than the running backend JDK
+                ModuleInfo diagModule = workspace != null
+                        ? workspaceIndex.findModuleForFile(workspace, targetPath).orElse(null)
+                        : null;
+                String requestedJavaVer = resolveEffectiveTargetJavaVersion(workspace, diagModule);
+                String requestedFeature = parseTargetJavaFeature(requestedJavaVer);
+                if (requestedFeature != null) {
+                    int requestedNum = Integer.parseInt(requestedFeature);
+                    int backendNum = Runtime.version().feature();
+                    if (requestedNum > backendNum) {
+                        org.eclipse.lsp4j.Diagnostic jdkDiag = new org.eclipse.lsp4j.Diagnostic(
+                                new Range(new Position(0, 0), new Position(0, 1)),
+                                "Module targets Java " + requestedNum + ", but KB Java backend is running on JDK "
+                                        + backendNum + ". Set kb.backend.javaHome to JDK " + requestedNum + "+ for full syntax support.",
+                                DiagnosticSeverity.Warning,
+                                "kb-java"
+                        );
+                        result.computeIfAbsent(normalizedUri, k -> new ArrayList<>()).add(jdkDiag);
+                    }
                 }
 
                 // Detect package-path mismatch & unused / duplicate / redundant imports
@@ -3242,11 +3266,16 @@ public class JavaCompilerEngine {
 
         List<String> baseOptions = new ArrayList<>();
         baseOptions.add("-Xlint:none");
-        if (workspace != null && workspace.getTargetJavaVersion() != null) {
-            String ver = normalizeReleaseVersion(workspace.getTargetJavaVersion());
+        String effectiveTargetJava = resolveEffectiveTargetJavaVersion(workspace, targetModule);
+        if (effectiveTargetJava != null) {
+            String ver = normalizeReleaseVersion(effectiveTargetJava);
             if (ver != null) {
                 baseOptions.add("--release");
                 baseOptions.add(ver);
+                if (targetModule != null && targetModule.isEnablePreview()
+                        && Integer.parseInt(ver) == Runtime.version().feature()) {
+                    baseOptions.add("--enable-preview");
+                }
             }
         }
 
@@ -4215,6 +4244,16 @@ public class JavaCompilerEngine {
         int major = ((header[6] & 0xFF) << 8) | (header[7] & 0xFF);
         int javaFeature = major - 44;
         return javaFeature >= 8 ? String.valueOf(javaFeature) : null;
+    }
+
+    static String resolveEffectiveTargetJavaVersion(WorkspaceContext workspace, ModuleInfo module) {
+        if (module != null && module.getTargetJavaVersion() != null && !module.getTargetJavaVersion().isBlank()) {
+            return module.getTargetJavaVersion().trim();
+        }
+        if (workspace != null && workspace.getTargetJavaVersion() != null && !workspace.getTargetJavaVersion().isBlank()) {
+            return workspace.getTargetJavaVersion().trim();
+        }
+        return null;
     }
 
     private static String parseTargetJavaFeature(String raw) {

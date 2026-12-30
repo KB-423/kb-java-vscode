@@ -155,6 +155,11 @@ export interface ModuleInfo {
   languages?: ModuleLanguage[];
   outputDir?: string;
   groovyDsl?: GroovyDslMetadata;
+  targetJavaVersion?: string;
+  sourceJavaVersion?: string;
+  enablePreview?: boolean;
+  kotlinLanguageVersion?: string;
+  kotlinJvmTarget?: string;
 }
 
 export interface WorkspaceContext {

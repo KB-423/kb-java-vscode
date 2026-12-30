@@ -63,6 +63,7 @@ import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtScriptModu
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSdkModule
 import org.jetbrains.kotlin.analysis.project.structure.builder.buildKtSourceModule
 import org.jetbrains.kotlin.builtins.jvm.JavaToKotlinClassMap
+import org.jetbrains.kotlin.config.JvmTarget
 import org.jetbrains.kotlin.idea.references.KtReference
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -216,8 +217,12 @@ class K2AnalysisFacade private constructor(
                             val modSpec = moduleByName[name] ?: return null
                             if (!visiting.add(name)) return null
                             val depModules = modSpec.moduleDependencies.mapNotNull { buildModule(it) }
+                            val modPlatform = modSpec.jvmTarget?.let { raw ->
+                                val normalized = if (raw == "8") "1.8" else raw
+                                JvmTarget.fromString(normalized)?.let { JvmPlatforms.jvmPlatformByTargetVersion(it) }
+                            } ?: jvmPlatform
                             val built = addModule(buildKtSourceModule {
-                                platform = jvmPlatform
+                                platform = modPlatform
                                 moduleName = modSpec.name
                                 for (root in modSpec.sourceRoots) {
                                     val normRoot = root.toAbsolutePath().normalize()

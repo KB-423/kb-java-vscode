@@ -245,6 +245,14 @@ public class MavenProjectImporter implements ProjectImporter {
                         downloadSources,
                         workerModel
                 );
+                String modTargetJava = extractJavaVersion(model, moduleDir, settingsProperties);
+                String modSourceJava = extractSourceJavaVersion(model, moduleDir, settingsProperties);
+                moduleInfo.setTargetJavaVersion(modTargetJava);
+                moduleInfo.setSourceJavaVersion(modSourceJava != null ? modSourceJava : modTargetJava);
+                moduleInfo.setEnablePreview(extractEnablePreview(model, moduleDir, settingsProperties));
+                if (context.getTargetJavaVersion() == null && modTargetJava != null) {
+                    context.setTargetJavaVersion(modTargetJava);
+                }
                 mergeRepositories(context, model, settings, localRepoDir);
                 context.getModules().add(moduleInfo);
             }
@@ -1462,44 +1470,97 @@ public class MavenProjectImporter implements ProjectImporter {
     }
 
     private static String extractJavaVersion(Model model, Path moduleDir, Properties extraProps) {
+        String fromPlugin = extractCompilerPluginTag(model, moduleDir, extraProps, List.of("release", "target", "source"));
+        if (fromPlugin != null) {
+            return fromPlugin;
+        }
         Properties props = model.getProperties();
         if (props != null) {
-            String release = interpolateProperties(props.getProperty("maven.compiler.release"), model, moduleDir, extraProps);
-            if (release != null && !release.isBlank()) {
-                return release.trim();
-            }
-            String target = interpolateProperties(props.getProperty("maven.compiler.target"), model, moduleDir, extraProps);
-            if (target != null && !target.isBlank()) {
-                return target.trim();
-            }
-            String source = interpolateProperties(props.getProperty("maven.compiler.source"), model, moduleDir, extraProps);
-            if (source != null && !source.isBlank()) {
-                return source.trim();
-            }
-            String javaVersion = interpolateProperties(props.getProperty("java.version"), model, moduleDir, extraProps);
-            if (javaVersion != null && !javaVersion.isBlank()) {
-                return javaVersion.trim();
+            for (String propKey : List.of("maven.compiler.release", "maven.compiler.target", "maven.compiler.source", "java.version")) {
+                String val = interpolateProperties(props.getProperty(propKey), model, moduleDir, extraProps);
+                if (val != null && !val.isBlank()) {
+                    return val.trim();
+                }
             }
         }
-        if (model.getBuild() != null && model.getBuild().getPlugins() != null) {
-            for (Plugin plugin : model.getBuild().getPlugins()) {
-                if (!"maven-compiler-plugin".equals(plugin.getArtifactId())) {
-                    continue;
+        return null;
+    }
+
+    private static String extractSourceJavaVersion(Model model, Path moduleDir, Properties extraProps) {
+        String fromPlugin = extractCompilerPluginTag(model, moduleDir, extraProps, List.of("release", "source"));
+        if (fromPlugin != null) {
+            return fromPlugin;
+        }
+        Properties props = model.getProperties();
+        if (props != null) {
+            for (String propKey : List.of("maven.compiler.release", "maven.compiler.source", "java.version")) {
+                String val = interpolateProperties(props.getProperty(propKey), model, moduleDir, extraProps);
+                if (val != null && !val.isBlank()) {
+                    return val.trim();
                 }
-                if (plugin.getConfiguration() instanceof org.codehaus.plexus.util.xml.Xpp3Dom dom) {
-                    for (String tag : List.of("release", "target", "source")) {
-                        org.codehaus.plexus.util.xml.Xpp3Dom child = dom.getChild(tag);
-                        if (child != null && child.getValue() != null && !child.getValue().isBlank()) {
-                            String val = interpolateProperties(child.getValue().trim(), model, moduleDir, extraProps);
-                            if (val != null && !val.isBlank()) {
-                                return val.trim();
-                            }
+            }
+        }
+        return null;
+    }
+
+    private static String extractCompilerPluginTag(
+            Model model,
+            Path moduleDir,
+            Properties extraProps,
+            List<String> tags
+    ) {
+        if (model.getBuild() == null || model.getBuild().getPlugins() == null) {
+            return null;
+        }
+        for (Plugin plugin : model.getBuild().getPlugins()) {
+            if (!"maven-compiler-plugin".equals(plugin.getArtifactId())) {
+                continue;
+            }
+            if (plugin.getConfiguration() instanceof org.codehaus.plexus.util.xml.Xpp3Dom dom) {
+                for (String tag : tags) {
+                    org.codehaus.plexus.util.xml.Xpp3Dom child = dom.getChild(tag);
+                    if (child != null && child.getValue() != null && !child.getValue().isBlank()) {
+                        String val = interpolateProperties(child.getValue().trim(), model, moduleDir, extraProps);
+                        if (val != null && !val.isBlank()) {
+                            return val.trim();
                         }
                     }
                 }
             }
         }
         return null;
+    }
+
+    private static boolean extractEnablePreview(Model model, Path moduleDir, Properties extraProps) {
+        if (model.getBuild() == null || model.getBuild().getPlugins() == null) {
+            return false;
+        }
+        for (Plugin plugin : model.getBuild().getPlugins()) {
+            if (!"maven-compiler-plugin".equals(plugin.getArtifactId())) {
+                continue;
+            }
+            if (plugin.getConfiguration() instanceof org.codehaus.plexus.util.xml.Xpp3Dom dom) {
+                org.codehaus.plexus.util.xml.Xpp3Dom singleArg = dom.getChild("compilerArgument");
+                if (singleArg != null && singleArg.getValue() != null) {
+                    String val = interpolateProperties(singleArg.getValue(), model, moduleDir, extraProps);
+                    if (val != null && val.contains("--enable-preview")) {
+                        return true;
+                    }
+                }
+                org.codehaus.plexus.util.xml.Xpp3Dom argsNode = dom.getChild("compilerArgs");
+                if (argsNode != null) {
+                    for (org.codehaus.plexus.util.xml.Xpp3Dom child : argsNode.getChildren()) {
+                        if (child.getValue() != null) {
+                            String val = interpolateProperties(child.getValue(), model, moduleDir, extraProps);
+                            if (val != null && val.contains("--enable-preview")) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     static String interpolateProperties(String raw, Model model, Path moduleDir, Properties extraProps) {

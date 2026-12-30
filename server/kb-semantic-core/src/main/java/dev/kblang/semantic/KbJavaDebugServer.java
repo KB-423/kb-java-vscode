@@ -29,6 +29,7 @@ import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
 import com.sun.source.util.TreeScanner;
 import com.sun.source.util.Trees;
+import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 
 import javax.tools.JavaCompiler;
@@ -284,8 +285,17 @@ public final class KbJavaDebugServer {
                     return fromHome;
                 }
             }
-            // 2. Fall back to workspace targetJavaVersion
+            // 2. Prefer matching module targetJavaVersion, then fall back to workspace targetJavaVersion
             for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+                if (projectName != null && !projectName.isBlank()) {
+                    for (ModuleInfo m : ws.getModules()) {
+                        if (projectName.equals(m.getName())
+                                && m.getTargetJavaVersion() != null && !m.getTargetJavaVersion().isBlank()) {
+                            String ver = m.getTargetJavaVersion().trim();
+                            return "8".equals(ver) ? "1.8" : ver;
+                        }
+                    }
+                }
                 boolean matches = projectName == null || projectName.isBlank()
                         || ws.getModules().stream().anyMatch(m -> projectName.equals(m.getName()));
                 if (matches && ws.getTargetJavaVersion() != null && !ws.getTargetJavaVersion().isBlank()) {
