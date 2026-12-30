@@ -708,6 +708,30 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     if (emitTerminated) {
       this.emitTerminatedOnce();
     }
+    if (isRestart) {
+      // VS Code's restart flow can wait for the old session to finish teardown before opening
+      // the replacement session; defer a clean re-launch fallback if no new session starts.
+      const wsFolder = this.session.workspaceFolder;
+      const restartConfig: vscode.DebugConfiguration = {
+        ...this.session.configuration,
+        request: 'launch',
+        __planToken: undefined,
+        __gradleLaunchPlan: undefined,
+      };
+      setTimeout(() => {
+        if (this.disposed) {
+          return;
+        }
+        const stillRunning =
+          vscode.debug.activeDebugSession?.configuration?.__gradleLaunchRequest &&
+          vscode.debug.activeDebugSession.id !== this.session.id;
+        if (!stillRunning) {
+          void vscode.debug.startDebugging(wsFolder, restartConfig, {
+            noDebug: Boolean(this.plan.noDebug),
+          });
+        }
+      }, 250).unref?.();
+    }
   }
 
   private emitTerminatedOnce(): void {
