@@ -229,6 +229,11 @@ async function runSpec(specPath) {
           classpath: [],
           testClasspath: [],
           languages: m.languages ?? ['java'],
+          targetJavaVersion: m.targetJavaVersion,
+          sourceJavaVersion: m.sourceJavaVersion,
+          enablePreview: Boolean(m.enablePreview),
+          kotlinLanguageVersion: m.kotlinLanguageVersion,
+          kotlinJvmTarget: m.kotlinJvmTarget,
           dependencies: (m.dependsOn ?? []).map((depName) => ({
             groupId: 'project',
             artifactId: depName,

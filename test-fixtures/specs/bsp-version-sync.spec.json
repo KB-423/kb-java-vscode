@@ -1,0 +1,40 @@
+{
+  "name": "BSP B-VER: Multi-Module Mixed Java 8 & 21 Sync (version-sync-matrix)",
+  "fixtureDir": "version-sync-matrix",
+  "buildTool": "maven",
+  "javaRelease": "17",
+  "modules": [
+    {
+      "name": "mod-java8",
+      "rootRel": "mod-java8",
+      "sourceRoots": ["src/main/java"],
+      "targetJavaVersion": "8",
+      "sourceJavaVersion": "8"
+    },
+    {
+      "name": "mod-java21",
+      "rootRel": "mod-java21",
+      "sourceRoots": ["src/main/java"],
+      "targetJavaVersion": "21",
+      "sourceJavaVersion": "21"
+    }
+  ],
+  "validFiles": [
+    "mod-java8/src/main/java/demo/sync/v8/LegacyJava8Service.java",
+    "mod-java21/src/main/java/demo/sync/v21/ModernJava21Service.java"
+  ],
+  "brokenFiles": [
+    {
+      "file": "mod-java8/src/main/java/demo/sync/v8/BrokenVarInJava8.java",
+      "minErrors": 1
+    }
+  ],
+  "hover": [
+    {
+      "file": "mod-java21/src/main/java/demo/sync/v21/ModernJava21Service.java",
+      "anchor": "case Pair(var k, var v) when v > 0 -> k + \"=\" + v;",
+      "token": "k",
+      "contains": "String"
+    }
+  ]
+}
