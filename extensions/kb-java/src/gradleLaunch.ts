@@ -194,10 +194,12 @@ function spawnOwnedProcess(
 }
 
 interface ReusableTerminalEntry {
+  key: string;
   terminal: vscode.Terminal;
   writeEmitter: vscode.EventEmitter<string>;
   closeEmitter: vscode.EventEmitter<number | void>;
   pty: vscode.Pseudoterminal;
+  opened: boolean;
   closed: boolean;
   activeOwner: GradleLaunchSessionAdapter | undefined;
 }
@@ -209,34 +211,27 @@ function buildTerminalReuseKey(plan: GradleMainLaunchPlan): string {
   return `${scope}::${plan.mainClass}`;
 }
 
-function detachTerminalListeners(entry: ReusableTerminalEntry): void {
-  entry.pty.onDidWrite = entry.writeEmitter.event;
-  entry.pty.onDidClose = entry.closeEmitter.event;
-}
-
-function getOrCreateReusableTerminal(
+function acquireReusableTerminal(
   adapter: GradleLaunchSessionAdapter,
-  plan: GradleMainLaunchPlan,
-  onOpen: (entry: ReusableTerminalEntry) => void,
-  onClose: (entry: ReusableTerminalEntry) => void,
-  onInput: (entry: ReusableTerminalEntry, data: string) => void
+  plan: GradleMainLaunchPlan
 ): ReusableTerminalEntry {
   const key = buildTerminalReuseKey(plan);
   const existing = reusableTerminalsByKey.get(key);
   if (existing && !existing.closed && existing.activeOwner === undefined) {
     existing.activeOwner = adapter;
     existing.terminal.show(true);
-    onOpen(existing);
     return existing;
   }
 
   const writeEmitter = new vscode.EventEmitter<string>();
   const closeEmitter = new vscode.EventEmitter<number | void>();
   const entry: ReusableTerminalEntry = {
+    key,
     terminal: undefined as unknown as vscode.Terminal,
     writeEmitter,
     closeEmitter,
     pty: undefined as unknown as vscode.Pseudoterminal,
+    opened: false,
     closed: false,
     activeOwner: adapter,
   };
@@ -247,7 +242,8 @@ function getOrCreateReusableTerminal(
       if (entry.closed) {
         return;
       }
-      onOpen(entry);
+      entry.opened = true;
+      entry.activeOwner?.onTerminalOpened(entry);
     },
     close: () => {
       entry.closed = true;
@@ -256,10 +252,7 @@ function getOrCreateReusableTerminal(
       }
       const owner = entry.activeOwner;
       entry.activeOwner = undefined;
-      onClose(entry);
-      if (owner) {
-        owner.onTerminalTabClosed(entry);
-      }
+      owner?.onTerminalTabClosed(entry);
       writeEmitter.dispose();
       closeEmitter.dispose();
     },
@@ -267,13 +260,17 @@ function getOrCreateReusableTerminal(
       if (entry.closed) {
         return;
       }
-      onInput(entry, data);
+      entry.activeOwner?.onTerminalInput(entry, data);
     },
   };
   entry.pty = pty;
   const terminal = vscode.window.createTerminal({ name: plan.title, pty });
   entry.terminal = terminal;
-  reusableTerminalsByKey.set(key, entry);
+  // Keep any currently-active primary terminal mapped; otherwise register this terminal for future reuse.
+  const currentMapped = reusableTerminalsByKey.get(key);
+  if (!currentMapped || currentMapped.closed) {
+    reusableTerminalsByKey.set(key, entry);
+  }
   terminal.show(true);
   return entry;
 }
@@ -287,11 +284,12 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   private terminalEntry: ReusableTerminalEntry | undefined;
   private ptyClosed = false;
   private childSession: vscode.DebugSession | undefined;
+  private readonly childTerminatedWaiters: Array<() => void> = [];
   private readonly disposables: vscode.Disposable[] = [];
   private stopped = false;
   private disposed = false;
   private terminatedSent = false;
-  private restartInProgress = false;
+  private restarting = false;
   private stopPromise: Promise<void> | undefined;
   private attachStarted = false;
   private recentOutput = '';
@@ -299,12 +297,13 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
 
   constructor(
     private readonly session: vscode.DebugSession,
-    private readonly plan: GradleMainLaunchPlan,
+    private plan: GradleMainLaunchPlan,
     private readonly output: vscode.OutputChannel,
     private readonly resolveStackSource?: (
       fqn: string,
       fileName: string
-    ) => { name: string; path: string } | undefined
+    ) => { name: string; path: string } | undefined,
+    private readonly prepareRestartPlan?: () => Promise<GradleMainLaunchPlan | undefined>
   ) {
     this.disposables.push(
       vscode.debug.onDidStartDebugSession((child) => {
@@ -314,8 +313,14 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       }),
       vscode.debug.onDidTerminateDebugSession((child) => {
         if (child.parentSession?.id === this.session.id) {
-          this.childSession = undefined;
-          if (!this.stopped) {
+          if (this.childSession?.id === child.id) {
+            this.childSession = undefined;
+          }
+          const waiters = this.childTerminatedWaiters.splice(0);
+          for (const resolve of waiters) {
+            resolve();
+          }
+          if (!this.stopped && !this.restarting) {
             this.finish(0);
           }
         }
@@ -339,6 +344,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         this.sendResponse(request, {
           supportsTerminateRequest: true,
           supportTerminateDebuggee: true,
+          supportsRestartRequest: Boolean(this.prepareRestartPlan),
           supportsCompletionsRequest: true,
           supportsEvaluateForHovers: true,
         });
@@ -347,6 +353,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       case 'launch':
         this.sendResponse(request, {});
         this.startProcess();
+        break;
+      case 'restart':
+        void this.handleRestart(request);
         break;
       case 'setBreakpoints': {
         const args = request.arguments as {
@@ -362,10 +371,10 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         break;
       }
       case 'terminate':
-        void this.handleTerminateOrDisconnect(request, true, Boolean((request.arguments as { restart?: boolean } | undefined)?.restart));
+        void this.handleTerminateOrDisconnect(request, true);
         break;
       case 'disconnect':
-        void this.handleTerminateOrDisconnect(request, false, Boolean((request.arguments as { restart?: boolean } | undefined)?.restart));
+        void this.handleTerminateOrDisconnect(request, false);
         break;
       case 'threads':
         this.sendResponse(request, { threads: [] });
@@ -439,74 +448,74 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
 
   private startInTerminal(): void {
     this.ptyClosed = false;
-    const attachChildToEntry = (entry: ReusableTerminalEntry) => {
-      const { writeEmitter } = entry;
-      writeEmitter.fire(
-        `\r\n\x1b[36m[KB Gradle] > ${this.plan.command} ${this.plan.args.join(' ')}\x1b[0m\r\n`
-      );
-      const child = spawnOwnedProcess(this.plan.command, this.plan.args, {
-        cwd: this.plan.cwd,
-        env: this.plan.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      this.process = child;
-      child.stdout?.on('data', (chunk: Buffer) =>
-        this.handleTerminalOutput('stdout', chunk.toString('utf8'), writeEmitter)
-      );
-      child.stderr?.on('data', (chunk: Buffer) =>
-        this.handleTerminalOutput('stderr', chunk.toString('utf8'), writeEmitter)
-      );
-      this.bindProcessLifecycle(child, writeEmitter);
-    };
-
-    const entry = getOrCreateReusableTerminal(
-      this,
-      this.plan,
-      (openedEntry) => {
-        if (this.process || this.stopped) {
-          return;
-        }
-        attachChildToEntry(openedEntry);
-      },
-      () => {
-        this.ptyClosed = true;
-        this.terminal = undefined;
-        this.terminalEntry = undefined;
-      },
-      (inputEntry, data) => {
-        if (this.stopped || this.ptyClosed) {
-          return;
-        }
-        if (data === '\u0003') {
-          inputEntry.writeEmitter.fire('^C\r\n');
-          const wasStopped = this.stopped;
-          void this.stopOwnedSession().finally(() => {
-            if (!wasStopped) {
-              this.emitTerminatedOnce();
-            }
-          });
-        } else if (
-          this.process?.stdin &&
-          !this.process.killed &&
-          !this.process.stdin.destroyed &&
-          this.process.exitCode === null &&
-          this.process.signalCode === null
-        ) {
-          this.process.stdin.write(data);
-          inputEntry.writeEmitter.fire(data === '\r' ? '\r\n' : data);
-        }
+    if (this.terminalEntry && !this.terminalEntry.closed) {
+      this.terminalEntry.activeOwner = this;
+      this.terminalEntry.terminal.show(true);
+      if (this.terminalEntry.opened) {
+        this.spawnProcessInTerminal(this.terminalEntry);
       }
-    );
+      return;
+    }
+
+    const entry = acquireReusableTerminal(this, this.plan);
     this.terminalEntry = entry;
     this.terminal = entry.terminal;
-    // When reusing an existing live terminal, VS Code does not re-fire pty.open(), so start immediately.
-    if (!this.process && !this.stopped && entry.activeOwner === this) {
-      // Defer one microtask so `this.terminalEntry` is set before `bindProcessLifecycle` runs.
-      queueMicrotask(() => {
-        if (!this.process && !this.stopped && this.terminalEntry === entry) {
-          attachChildToEntry(entry);
+    if (entry.opened) {
+      this.spawnProcessInTerminal(entry);
+    }
+  }
+
+  private spawnProcessInTerminal(entry: ReusableTerminalEntry): void {
+    if (this.process || this.stopped || this.disposed || entry.closed) {
+      return;
+    }
+    const { writeEmitter } = entry;
+    writeEmitter.fire(
+      `\r\n\x1b[36m[KB Gradle] > ${this.plan.command} ${this.plan.args.join(' ')}\x1b[0m\r\n`
+    );
+    const child = spawnOwnedProcess(this.plan.command, this.plan.args, {
+      cwd: this.plan.cwd,
+      env: this.plan.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.process = child;
+    child.stdout?.on('data', (chunk: Buffer) =>
+      this.handleTerminalOutput('stdout', chunk.toString('utf8'), writeEmitter)
+    );
+    child.stderr?.on('data', (chunk: Buffer) =>
+      this.handleTerminalOutput('stderr', chunk.toString('utf8'), writeEmitter)
+    );
+    this.bindProcessLifecycle(child, writeEmitter);
+  }
+
+  onTerminalOpened(entry: ReusableTerminalEntry): void {
+    if (this.terminalEntry !== entry) {
+      return;
+    }
+    this.spawnProcessInTerminal(entry);
+  }
+
+  onTerminalInput(entry: ReusableTerminalEntry, data: string): void {
+    if (this.terminalEntry !== entry || this.stopped || this.ptyClosed || this.restarting) {
+      return;
+    }
+    if (data === '\u0003') {
+      entry.writeEmitter.fire('^C\r\n');
+      const wasStopped = this.stopped;
+      void this.stopOwnedSession().finally(() => {
+        if (!wasStopped) {
+          this.emitTerminatedOnce();
         }
       });
+    } else if (
+      this.process?.stdin &&
+      !this.process.killed &&
+      !this.process.stdin.destroyed &&
+      this.process.exitCode === null &&
+      this.process.signalCode === null
+    ) {
+      this.process.stdin.write(data);
+      entry.writeEmitter.fire(data === '\r' ? '\r\n' : data);
     }
   }
 
@@ -651,6 +660,10 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         clearTimeout(exitDrainTimer);
         exitDrainTimer = undefined;
       }
+      // Ignore teardown events from the previous process while a two-step restart is swapping processes.
+      if (this.restarting || this.process !== child) {
+        return;
+      }
       this.output.appendLine(`\n${reasonText}`);
       if (writeEmitter && !this.ptyClosed) {
         const color = isError ? '31' : '36';
@@ -663,6 +676,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     };
 
     child.on('error', (error) => {
+      if (this.restarting || this.process !== child) {
+        return;
+      }
       const msg = `[KB Gradle] Failed to start: ${error.message}`;
       this.output.show(true);
       this.sendEvent('output', {
@@ -672,6 +688,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       finalizeProcess(1, msg, true);
     });
     child.on('exit', (code, signal) => {
+      if (this.restarting || this.process !== child) {
+        return;
+      }
       const exitCode = code ?? (signal ? 1 : 0);
       const msg = `[KB Gradle] Process exited with code ${exitCode}${signal ? ` (${signal})` : ''}`;
       if (!exitDrainTimer && !finished) {
@@ -680,6 +699,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       }
     });
     child.on('close', (code, signal) => {
+      if (this.restarting || this.process !== child) {
+        return;
+      }
       const exitCode = code ?? (signal ? 1 : 0);
       const msg = `[KB Gradle] Process exited with code ${exitCode}${signal ? ` (${signal})` : ''}`;
       finalizeProcess(exitCode, msg, exitCode !== 0);
@@ -692,45 +714,130 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     this.terminal = undefined;
     if (entry && entry.activeOwner === this) {
       entry.activeOwner = undefined;
+      if (!entry.closed) {
+        const mapped = reusableTerminalsByKey.get(entry.key);
+        if (!mapped || mapped.closed || mapped.activeOwner !== undefined) {
+          reusableTerminalsByKey.set(entry.key, entry);
+        }
+      }
+    }
+  }
+
+  private stopChildSessionAndWait(
+    childSession: vscode.DebugSession | undefined,
+    timeoutMs = 3000
+  ): Promise<void> {
+    if (!childSession) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        const idx = this.childTerminatedWaiters.indexOf(done);
+        if (idx >= 0) {
+          this.childTerminatedWaiters.splice(idx, 1);
+        }
+        resolve();
+      };
+      this.childTerminatedWaiters.push(done);
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      Promise.resolve(vscode.debug.stopDebugging(childSession))
+        .then(() => {
+          // If the child session had already detached before stopDebugging resolved, don't hang.
+          if (this.childSession?.id !== childSession.id) {
+            done();
+          }
+        })
+        .catch(() => done());
+    });
+  }
+
+  private async handleRestart(request: { seq?: number; command?: string }): Promise<void> {
+    if (this.stopped || this.disposed) {
+      this.sendErrorResponse(request, 'Debug session has already stopped.');
+      return;
+    }
+    if (this.restarting) {
+      this.sendErrorResponse(request, 'Restart is already in progress.');
+      return;
+    }
+    if (!this.prepareRestartPlan) {
+      this.sendErrorResponse(request, 'Restart is not supported for this session.');
+      return;
+    }
+
+    this.restarting = true;
+    try {
+      // Step 1: Deterministic teardown barrier — wait for both the process tree and attached Java child session to exit.
+      const oldProcess = this.process;
+      this.process = undefined;
+      const oldChild = this.childSession;
+      const oldInitScript = this.plan.initScriptPath;
+      await Promise.all([
+        killProcessTreeAndWait(oldProcess),
+        this.stopChildSessionAndWait(oldChild),
+      ]);
+      this.childSession = undefined;
+      safeUnlink(oldInitScript);
+      this.flushOutputBuffers();
+      this.attachStarted = false;
+      this.recentOutput = '';
+      this.lineBuffers.stdout = '';
+      this.lineBuffers.stderr = '';
+
+      if (this.stopped || this.disposed) {
+        this.restarting = false;
+        this.sendResponse(request, {});
+        return;
+      }
+
+      // Step 2: Callback to regenerate a fresh launch plan (new JDWP port + fresh init script) and relaunch in the same terminal.
+      if (this.terminalEntry && !this.terminalEntry.closed && this.terminalEntry.opened) {
+        this.terminalEntry.writeEmitter.fire('\r\n\x1b[36m[KB Gradle] Restarting...\x1b[0m\r\n');
+      }
+      const nextPlan = await this.prepareRestartPlan();
+      if (this.stopped || this.disposed) {
+        safeUnlink(nextPlan?.initScriptPath);
+        this.restarting = false;
+        this.sendResponse(request, {});
+        return;
+      }
+      if (!nextPlan) {
+        this.restarting = false;
+        this.sendErrorResponse(request, 'Failed to prepare restart launch plan.');
+        this.finish(1);
+        return;
+      }
+
+      this.plan = nextPlan;
+      if (this.session.configuration) {
+        this.session.configuration.__gradleLaunchPlan = nextPlan;
+      }
+      this.restarting = false;
+      this.startProcess();
+      this.sendResponse(request, {});
+    } catch (err) {
+      this.restarting = false;
+      const message = err instanceof Error ? err.message : String(err);
+      this.sendErrorResponse(request, `Restart failed: ${message}`);
+      this.finish(1);
     }
   }
 
   private async handleTerminateOrDisconnect(
     request: { seq?: number; command?: string },
-    emitTerminated: boolean,
-    isRestart = false
+    emitTerminated: boolean
   ): Promise<void> {
-    if (isRestart) {
-      this.restartInProgress = true;
-    }
     await this.stopOwnedSession();
     this.sendResponse(request, {});
     if (emitTerminated) {
       this.emitTerminatedOnce();
-    }
-    if (isRestart) {
-      // VS Code's restart flow can wait for the old session to finish teardown before opening
-      // the replacement session; defer a clean re-launch fallback if no new session starts.
-      const wsFolder = this.session.workspaceFolder;
-      const restartConfig: vscode.DebugConfiguration = {
-        ...this.session.configuration,
-        request: 'launch',
-        __planToken: undefined,
-        __gradleLaunchPlan: undefined,
-      };
-      setTimeout(() => {
-        if (this.disposed) {
-          return;
-        }
-        const stillRunning =
-          vscode.debug.activeDebugSession?.configuration?.__gradleLaunchRequest &&
-          vscode.debug.activeDebugSession.id !== this.session.id;
-        if (!stillRunning) {
-          void vscode.debug.startDebugging(wsFolder, restartConfig, {
-            noDebug: Boolean(this.plan.noDebug),
-          });
-        }
-      }, 250).unref?.();
     }
   }
 
@@ -772,7 +879,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     this.stopped = true;
     const childSession = this.childSession;
     this.childSession = undefined;
-    if (childSession && !this.restartInProgress) {
+    if (childSession) {
       void vscode.debug.stopDebugging(childSession);
     }
     safeUnlink(this.plan.initScriptPath);

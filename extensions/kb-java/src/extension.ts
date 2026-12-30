@@ -1510,33 +1510,47 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       let gradlePlan = session.configuration.__gradleLaunchPlan as
         | GradleMainLaunchPlan
         | undefined;
+      const regeneratePlan = async (): Promise<GradleMainLaunchPlan | undefined> => {
+        await vscode.workspace.saveAll(false);
+        let freshPlan: GradleMainLaunchPlan | undefined;
+        if (gradleReq) {
+          freshPlan = await prepareGradleMainLaunch(gradleReq);
+        } else if (gradleTestReq) {
+          freshPlan = await prepareGradleTestLaunch(gradleTestReq);
+        } else if (mavenTestReq) {
+          freshPlan = await prepareMavenTestLaunch(mavenTestReq);
+        }
+        if (!freshPlan) {
+          return undefined;
+        }
+        session.configuration.__gradleLaunchPlan = freshPlan;
+        session.configuration.__planToken = nextLaunchPlanToken();
+        session.configuration.__preparedAt = Date.now();
+        markLaunchPlanConsumed(session.configuration.__planToken);
+        return freshPlan;
+      };
       if (gradleReq || gradleTestReq || mavenTestReq) {
         const usable = isLaunchPlanUsable(gradlePlan, session.configuration.__planToken);
         if (!usable) {
           // Restart (Ctrl+Shift+F5) can invoke createDebugAdapterDescriptor directly without
           // re-running resolveDebugConfigurationWithSubstitutedVariables: save & regenerate plan
           // so every restart gets a fresh JDWP port and a fresh temporary init script.
-          await vscode.workspace.saveAll(false);
-          if (gradleReq) {
-            gradlePlan = await prepareGradleMainLaunch(gradleReq);
-          } else if (gradleTestReq) {
-            gradlePlan = await prepareGradleTestLaunch(gradleTestReq);
-          } else if (mavenTestReq) {
-            gradlePlan = await prepareMavenTestLaunch(mavenTestReq);
-          }
+          gradlePlan = await regeneratePlan();
           if (!gradlePlan) {
             return undefined;
           }
-          session.configuration.__gradleLaunchPlan = gradlePlan;
-          session.configuration.__planToken = nextLaunchPlanToken();
-          session.configuration.__preparedAt = Date.now();
+        } else {
+          markLaunchPlanConsumed(session.configuration.__planToken);
         }
-        markLaunchPlanConsumed(session.configuration.__planToken);
       }
       if (gradlePlan) {
         return new vscode.DebugAdapterInlineImplementation(
-          new GradleLaunchSessionAdapter(session, gradlePlan, outputChannel, (fqn, fileName) =>
-            resolveWorkspaceSourcePath(pendingWorkspaces.values(), fqn, fileName)
+          new GradleLaunchSessionAdapter(
+            session,
+            gradlePlan,
+            outputChannel,
+            (fqn, fileName) => resolveWorkspaceSourcePath(pendingWorkspaces.values(), fqn, fileName),
+            gradleReq || gradleTestReq || mavenTestReq ? regeneratePlan : undefined
           )
         );
       }

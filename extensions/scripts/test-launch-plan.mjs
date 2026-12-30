@@ -76,6 +76,9 @@ try {
     }),
   ]);
 
+  const startDebugSessionEmitter = new MockEventEmitter();
+  const terminateDebugSessionEmitter = new MockEventEmitter();
+
   moduleLoader._load = function loadWithVscodeStub(request, parent, isMain) {
     if (request === 'vscode') {
       return {
@@ -87,10 +90,20 @@ try {
           }),
         },
         debug: {
-          onDidStartDebugSession: () => ({ dispose() {} }),
-          onDidTerminateDebugSession: () => ({ dispose() {} }),
-          startDebugging: async () => true,
-          stopDebugging: async () => true,
+          onDidStartDebugSession: startDebugSessionEmitter.event,
+          onDidTerminateDebugSession: terminateDebugSessionEmitter.event,
+          startDebugging: async (folder, config, opts) => {
+            if (typeof globalThis.__onMockStartDebugging === 'function') {
+              return globalThis.__onMockStartDebugging(folder, config, opts);
+            }
+            return true;
+          },
+          stopDebugging: async (session) => {
+            if (typeof globalThis.__onMockStopDebugging === 'function') {
+              return globalThis.__onMockStopDebugging(session);
+            }
+            return true;
+          },
         },
         window: {
           createTerminal: (opts) => {
@@ -312,6 +325,318 @@ try {
     1
   );
   console.log('[test] integratedTerminal stays open on runtime crash and spawn error with full error output');
+
+  // Verify two-step DAP supportsRestartRequest:
+  // Step 1 tears down old process + child session + initScript BEFORE Step 2 prepareRestartPlan() runs,
+  // reuses the same integratedTerminal without emitting terminated, and forwards evaluate/completions to new child.
+  {
+    const initScript1 = path.join(tempDir, 'restart-init-1.gradle');
+    const initScript2 = path.join(tempDir, 'restart-init-2.gradle');
+    fs.writeFileSync(initScript1, '// init 1');
+    fs.writeFileSync(initScript2, '// init 2');
+
+    let createTerminalCount = 0;
+    let sharedPty;
+    let terminalOutput = '';
+    const eventsOrder = [];
+    const childConsoleModes = [];
+    let childSeq = 0;
+    let startedChildCount = 0;
+
+    globalThis.__onMockCreateTerminal = (opts) => {
+      createTerminalCount++;
+      sharedPty = opts.pty;
+      sharedPty.onDidWrite((chunk) => {
+        terminalOutput += chunk;
+      });
+      return { show() {}, dispose() {} };
+    };
+    globalThis.__onMockStartDebugging = async (_folder, config, opts) => {
+      childConsoleModes.push(opts?.consoleMode);
+      const id = `child-${++childSeq}`;
+      const childSession = {
+        id,
+        name: config.name,
+        parentSession: opts?.parentSession,
+        customRequest: async (command, args) => {
+          if (command === 'evaluate') {
+            return { result: `eval(${id}):${args?.expression}`, variablesReference: 0 };
+          }
+          if (command === 'completions') {
+            return { targets: [{ label: `comp_${id}`, type: 'field' }] };
+          }
+          return {};
+        },
+      };
+      setTimeout(() => {
+        startDebugSessionEmitter.fire(childSession);
+        startedChildCount++;
+      }, 10);
+      return true;
+    };
+    globalThis.__onMockStopDebugging = async (child) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      eventsOrder.push(`${child.id}-terminated`);
+      terminateDebugSessionEmitter.fire(child);
+      return true;
+    };
+
+    const restartSession = { id: 'restart-parent', workspaceFolder: undefined, configuration: {} };
+    const restartEvents = [];
+    let prepareCalls = 0;
+    const restartAdapter = new GradleLaunchSessionAdapter(
+      restartSession,
+      {
+        title: 'Debug RestartDemo (Gradle)',
+        command: process.execPath,
+        args: [
+          '-e',
+          'console.log("Listening for transport dt_socket at address: 127.0.0.1:50001"); console.log("RUN_1_ALIVE"); setInterval(() => {}, 1000);',
+        ],
+        cwd: tempDir,
+        env: {},
+        debugPort: 50001,
+        initScriptPath: initScript1,
+        mainClass: 'demo.RestartDemo',
+        projectName: 'restart-mod',
+        consoleMode: 'integratedTerminal',
+        noDebug: false,
+      },
+      { append() {}, appendLine() {}, show() {} },
+      undefined,
+      async () => {
+        prepareCalls++;
+        eventsOrder.push('prepare-restart-plan');
+        if (fs.existsSync(initScript1)) {
+          throw new Error('Old initScript1 must be cleaned up before prepareRestartPlan runs');
+        }
+        return {
+          title: 'Debug RestartDemo (Gradle)',
+          command: process.execPath,
+          args: [
+            '-e',
+            'console.log("Listening for transport dt_socket at address: 127.0.0.1:50002"); console.log("RUN_2_ALIVE"); setInterval(() => {}, 1000);',
+          ],
+          cwd: tempDir,
+          env: {},
+          debugPort: 50002,
+          initScriptPath: initScript2,
+          mainClass: 'demo.RestartDemo',
+          projectName: 'restart-mod',
+          consoleMode: 'integratedTerminal',
+          noDebug: false,
+        };
+      }
+    );
+
+    const waitFor = async (pred, label, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`Timed out waiting for ${label}. terminalOutput:\n${terminalOutput}`);
+    };
+
+    try {
+      restartAdapter.onDidSendMessage((msg) => restartEvents.push(msg));
+      restartAdapter.handleMessage({ seq: 1, type: 'request', command: 'initialize' });
+      const initResp = restartEvents.find((e) => e.type === 'response' && e.command === 'initialize');
+      if (
+        !initResp?.body?.supportsRestartRequest ||
+        !initResp?.body?.supportsCompletionsRequest ||
+        !initResp?.body?.supportsEvaluateForHovers
+      ) {
+        throw new Error(`Unexpected initialize capabilities: ${JSON.stringify(initResp?.body)}`);
+      }
+
+      restartAdapter.handleMessage({ seq: 2, type: 'request', command: 'launch' });
+      sharedPty.open();
+      await waitFor(() => terminalOutput.includes('RUN_1_ALIVE') && startedChildCount === 1, 'Run 1 alive + child-1');
+
+      restartAdapter.handleMessage({ seq: 3, type: 'request', command: 'restart' });
+      await waitFor(
+        () => restartEvents.some((e) => e.type === 'response' && e.command === 'restart'),
+        'restart response'
+      );
+      const restartResp = restartEvents.find((e) => e.type === 'response' && e.command === 'restart');
+      if (!restartResp?.success) {
+        throw new Error(`Restart failed: ${JSON.stringify(restartResp)}`);
+      }
+      await waitFor(() => terminalOutput.includes('RUN_2_ALIVE') && startedChildCount === 2, 'Run 2 alive + child-2');
+
+      if (prepareCalls !== 1) {
+        throw new Error(`Expected prepareRestartPlan to run once, got ${prepareCalls}`);
+      }
+      if (eventsOrder[0] !== 'child-1-terminated' || eventsOrder[1] !== 'prepare-restart-plan') {
+        throw new Error(`Expected teardown before prepareRestartPlan, got order: ${JSON.stringify(eventsOrder)}`);
+      }
+      if (createTerminalCount !== 1) {
+        throw new Error(`Expected single reused terminal across restart, got ${createTerminalCount}`);
+      }
+      if (restartEvents.some((e) => e.type === 'event' && e.event === 'terminated')) {
+        throw new Error('Two-step in-place restart must not emit terminated event');
+      }
+      if (!childConsoleModes.every((m) => m === 0)) {
+        throw new Error(`Expected Separate (0) consoleMode for Java attach sessions, got ${JSON.stringify(childConsoleModes)}`);
+      }
+
+      // Forward evaluate & completions to child-2
+      restartAdapter.handleMessage({
+        seq: 4,
+        type: 'request',
+        command: 'evaluate',
+        arguments: { expression: '1+1' },
+      });
+      restartAdapter.handleMessage({
+        seq: 5,
+        type: 'request',
+        command: 'completions',
+        arguments: { text: 'c', column: 2 },
+      });
+      await waitFor(
+        () =>
+          restartEvents.some((e) => e.type === 'response' && e.command === 'evaluate') &&
+          restartEvents.some((e) => e.type === 'response' && e.command === 'completions'),
+        'evaluate & completions forwarding'
+      );
+      const evalResp = restartEvents.find((e) => e.type === 'response' && e.command === 'evaluate');
+      const compResp = restartEvents.find((e) => e.type === 'response' && e.command === 'completions');
+      if (evalResp?.body?.result !== 'eval(child-2):1+1') {
+        throw new Error(`Unexpected forwarded evaluate result: ${JSON.stringify(evalResp)}`);
+      }
+      if (compResp?.body?.targets?.[0]?.label !== 'comp_child-2') {
+        throw new Error(`Unexpected forwarded completions result: ${JSON.stringify(compResp)}`);
+      }
+
+      restartAdapter.handleMessage({ seq: 6, type: 'request', command: 'terminate' });
+      await waitFor(
+        () => restartEvents.some((e) => e.type === 'event' && e.event === 'terminated'),
+        'final terminate'
+      );
+      restartAdapter.dispose();
+      sharedPty.close();
+    } finally {
+      delete globalThis.__onMockCreateTerminal;
+      delete globalThis.__onMockStartDebugging;
+      delete globalThis.__onMockStopDebugging;
+    }
+  }
+  console.log('[test] two-step supportsRestartRequest (teardown barrier -> relaunch in same terminal) & evaluate/completions forwarding passed');
+
+  // Verify reusable integratedTerminal dynamic activeOwner routing (stdin + Ctrl+C) and multi-session isolation
+  {
+    const terminals = [];
+    globalThis.__onMockCreateTerminal = (opts) => {
+      const record = { pty: opts.pty, output: '' };
+      opts.pty.onDidWrite((chunk) => {
+        record.output += chunk;
+      });
+      terminals.push(record);
+      return { show() {}, dispose() {} };
+    };
+
+    const makeReusePlan = (args) => ({
+      title: 'Run ReuseDemo (Gradle)',
+      command: process.execPath,
+      args,
+      cwd: tempDir,
+      env: {},
+      initScriptPath: '',
+      mainClass: 'demo.ReuseDemo',
+      projectName: 'reuse-mod',
+      consoleMode: 'integratedTerminal',
+      noDebug: true,
+    });
+    const noopOut = { append() {}, appendLine() {}, show() {} };
+
+    try {
+      // Session A runs and exits naturally, keeping its terminal open & idle for reuse
+      const eventsA = [];
+      const adapterA = new GradleLaunchSessionAdapter(
+        { id: 'reuse-A', workspaceFolder: undefined },
+        makeReusePlan(['-e', 'console.log("SESSION_A_DONE");']),
+        noopOut
+      );
+      adapterA.onDidSendMessage((e) => eventsA.push(e));
+      adapterA.handleMessage({ seq: 1, type: 'request', command: 'launch' });
+      terminals[0].pty.open();
+      for (let i = 0; i < 80 && !eventsA.some((e) => e.type === 'event' && e.event === 'terminated'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      adapterA.dispose();
+      if (terminals.length !== 1 || !terminals[0].output.includes('SESSION_A_DONE')) {
+        throw new Error(`Session A did not complete on terminal 0: ${terminals[0]?.output}`);
+      }
+
+      // Session B reuses terminal 0 and must receive stdin via dynamic activeOwner routing
+      const eventsB = [];
+      const adapterB = new GradleLaunchSessionAdapter(
+        { id: 'reuse-B', workspaceFolder: undefined },
+        makeReusePlan([
+          '-e',
+          'process.stdin.setEncoding("utf8"); console.log("SESSION_B_READY"); process.stdin.on("data", (d) => console.log("ECHO_B:" + d.trim())); setInterval(() => {}, 1000);',
+        ]),
+        noopOut
+      );
+      adapterB.onDidSendMessage((e) => eventsB.push(e));
+      adapterB.handleMessage({ seq: 1, type: 'request', command: 'launch' });
+      if (terminals.length !== 1) {
+        throw new Error(`Expected Session B to reuse terminal 0, got ${terminals.length} terminals`);
+      }
+      for (let i = 0; i < 80 && !terminals[0].output.includes('SESSION_B_READY'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      terminals[0].pty.handleInput('ping\r');
+      for (let i = 0; i < 80 && !terminals[0].output.includes('ECHO_B:ping'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (!terminals[0].output.includes('ECHO_B:ping')) {
+        throw new Error(`Expected reused terminal stdin to route to Session B, got:\n${terminals[0].output}`);
+      }
+
+      // Concurrent Session C while Session B is still active must open a separate terminal (multi-session isolation)
+      const eventsC = [];
+      const adapterC = new GradleLaunchSessionAdapter(
+        { id: 'reuse-C', workspaceFolder: undefined },
+        makeReusePlan(['-e', 'console.log("SESSION_C_READY"); setInterval(() => {}, 1000);']),
+        noopOut
+      );
+      adapterC.onDidSendMessage((e) => eventsC.push(e));
+      adapterC.handleMessage({ seq: 1, type: 'request', command: 'launch' });
+      if (terminals.length !== 2) {
+        throw new Error(`Expected concurrent Session C to create a second terminal, got ${terminals.length}`);
+      }
+      terminals[1].pty.open();
+      for (let i = 0; i < 80 && !terminals[1].output.includes('SESSION_C_READY'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Ctrl+C on terminal 0 must terminate Session B without touching Session C
+      terminals[0].pty.handleInput('\u0003');
+      for (let i = 0; i < 80 && !eventsB.some((e) => e.type === 'event' && e.event === 'terminated'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (!eventsB.some((e) => e.type === 'event' && e.event === 'terminated')) {
+        throw new Error('Expected Ctrl+C on reused terminal to terminate Session B');
+      }
+      if (eventsC.some((e) => e.type === 'event' && e.event === 'terminated')) {
+        throw new Error('Ctrl+C on terminal 0 must not affect concurrent Session C');
+      }
+
+      adapterC.handleMessage({ seq: 2, type: 'request', command: 'terminate' });
+      for (let i = 0; i < 80 && !eventsC.some((e) => e.type === 'event' && e.event === 'terminated'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      adapterB.dispose();
+      adapterC.dispose();
+      terminals[0].pty.close();
+      terminals[1].pty.close();
+    } finally {
+      delete globalThis.__onMockCreateTerminal;
+    }
+  }
+  console.log('[test] reusable integratedTerminal activeOwner stdin/Ctrl+C routing & multi-session isolation passed');
 
   // Verify multi-module Maven classpath isolation & test-classes inclusion
   const { collectLaunchClassPaths } = nodeRequire(cpBundleFile);
