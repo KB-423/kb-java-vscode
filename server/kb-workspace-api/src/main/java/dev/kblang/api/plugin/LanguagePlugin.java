@@ -69,6 +69,14 @@ public interface LanguagePlugin extends AutoCloseable {
     }
 
     /**
+     * Optional: resolves a JVM type name with an optional JAR filename hint (e.g. from Logback
+     * {@code ~[netty-common-4.1.123.Final.jar:4.1.123.Final]} frames) to handle runtime-only JARs.
+     */
+    default Optional<String> resolveTypeLocation(String fqn, String fileName, String jarFileName) {
+        return resolveTypeLocation(fqn, fileName);
+    }
+
+    /**
      * Optional: synthesizes lightweight in-memory Java stubs for Kotlin declarations in a module.
      */
     default List<VirtualJavaStub> provideJavaStubs(String workspaceId, String moduleName) {

@@ -90,24 +90,56 @@ try {
     registerKbTerminalLinkProvider,
   } = nodeRequire(bundleFile);
 
-  // 1. Stack trace parsing (Java, Kotlin, <init>, module prefix)
+  // 1. Stack trace parsing (Java, Kotlin, <init>, module prefix, Logback JAR hint)
   const st1 = parseJavaStackTraceLine('\tat com.demo.OrderService.process(OrderService.java:88)');
   assert.equal(st1?.fqn, 'com.demo.OrderService');
   assert.equal(st1?.fileName, 'OrderService.java');
   assert.equal(st1?.line, 88);
+  assert.equal(st1?.jarFileName, undefined);
 
   const st2 = parseJavaStackTraceLine('    at app/demo.HelperKt.<init>(Helper.kt:15)');
   assert.equal(st2?.fqn, 'demo.HelperKt');
   assert.equal(st2?.fileName, 'Helper.kt');
   assert.equal(st2?.line, 15);
 
+  const nettyLine =
+    '        at io.netty.util.internal.ThreadExecutorMap$2.run(ThreadExecutorMap.java:74) ~[netty-common-4.1.123.Final.jar:4.1.123.Final]';
+  const stNetty = parseJavaStackTraceLine(nettyLine);
+  assert.equal(stNetty?.fqn, 'io.netty.util.internal.ThreadExecutorMap$2');
+  assert.equal(stNetty?.fileName, 'ThreadExecutorMap.java');
+  assert.equal(stNetty?.line, 74);
+  assert.equal(stNetty?.jarFileName, 'netty-common-4.1.123.Final.jar');
+
   assert.equal(parseJavaStackTraceLine('INFO Starting application on localhost:8080'), undefined);
 
-  // 2. Terminal link extraction: stacktrace, bare local URLs, FQN, Logback abbreviated names, ignored file names
+  // 2. Terminal link extraction: stacktrace (both FQN.method and File.java:line), JAR, bare local URLs, Logback abbreviated names
   const stackLinks = extractTerminalLinks('\tat com.demo.OrderService.process(OrderService.java:88)');
-  assert.equal(stackLinks.length, 1);
-  assert.equal(stackLinks[0].kind, 'stacktrace');
-  assert.equal(stackLinks[0].line, 88);
+  assert.equal(stackLinks.length, 2);
+  assert.deepEqual(
+    stackLinks.map((l) => [l.kind, '\tat com.demo.OrderService.process(OrderService.java:88)'.slice(l.startIndex, l.startIndex + l.length), l.line]),
+    [
+      ['stacktrace', 'com.demo.OrderService.process', 88],
+      ['stacktrace', 'OrderService.java:88', 88],
+    ]
+  );
+
+  const nettyLinks = extractTerminalLinks(nettyLine);
+  assert.deepEqual(
+    nettyLinks.map((l) => [l.kind, nettyLine.slice(l.startIndex, l.startIndex + l.length), l.jarFileName, l.line]),
+    [
+      ['stacktrace', 'io.netty.util.internal.ThreadExecutorMap$2.run', 'netty-common-4.1.123.Final.jar', 74],
+      ['stacktrace', 'ThreadExecutorMap.java:74', 'netty-common-4.1.123.Final.jar', 74],
+      ['jar', 'netty-common-4.1.123.Final.jar:4.1.123.Final', 'netty-common-4.1.123.Final.jar', undefined],
+    ]
+  );
+
+  // Standalone JAR filename should also be clickable while skipping absolute paths
+  const standaloneJarLine = 'Loaded plugin-core-2.0.jar (not /opt/libs/other-1.0.jar)';
+  const standaloneJarLinks = extractTerminalLinks(standaloneJarLine);
+  assert.deepEqual(
+    standaloneJarLinks.map((l) => [l.kind, l.jarFileName]),
+    [['jar', 'plugin-core-2.0.jar']]
+  );
 
   const logLinks = extractTerminalLinks(
     '2026-12-30 INFO c.e.s.OrderService - Listening at localhost:8080/api and 0.0.0.0:9090 (config: application.yml)'
@@ -147,16 +179,33 @@ try {
   );
   assert.equal(resolveWorkspaceSourcePath(workspaces, 'com.demo.HelperKt')?.path, helperKt);
 
-  // 4. TerminalLinkProvider end-to-end handling (URL, local file + line, remote kb-jar:// fallback)
+  // 4. TerminalLinkProvider end-to-end handling (URL, local file + line, remote kb-jar:// with jarFileName hint, revealJar)
   const subs = [];
+  const resolveCalls = [];
+  const revealedJars = [];
   registerKbTerminalLinkProvider(
     { subscriptions: subs },
     {
       getWorkspaces: () => workspaces,
-      resolveTypeLocation: async (fqn) =>
-        fqn === 'org.springframework.boot.SpringApplication'
-          ? { uri: 'kb-jar:///spring-boot.jar!/org/springframework/boot/SpringApplication.class' }
-          : undefined,
+      resolveTypeLocation: async (fqn, fileName, jarFileName) => {
+        resolveCalls.push({ fqn, fileName, jarFileName });
+        if (fqn === 'org.springframework.boot.SpringApplication') {
+          return { uri: 'kb-jar:///spring-boot.jar!/org/springframework/boot/SpringApplication.class' };
+        }
+        if (
+          fqn === 'io.netty.util.internal.ThreadExecutorMap$2' &&
+          jarFileName === 'netty-common-4.1.123.Final.jar'
+        ) {
+          return {
+            uri: 'kb-jar:///netty-common-4.1.123.Final.jar!/io/netty/util/internal/ThreadExecutorMap.class',
+          };
+        }
+        return undefined;
+      },
+      revealJar: async (jarFileName) => {
+        revealedJars.push(jarFileName);
+        return jarFileName === 'netty-common-4.1.123.Final.jar';
+      },
     }
   );
   assert.ok(registeredProvider, 'TerminalLinkProvider must be registered');
@@ -182,7 +231,33 @@ try {
   );
   assert.equal(shownDocs.at(-1)?.line, 0);
 
-  console.log('[PASS] consoleLinks: stacktrace, class/Logback FQN, localhost URL, and TerminalLinkProvider verified');
+  const nettyProvided = registeredProvider.provideTerminalLinks({ line: nettyLine });
+  assert.equal(nettyProvided.length, 3);
+  await registeredProvider.handleTerminalLink(nettyProvided[0]);
+  assert.equal(
+    shownDocs.at(-1)?.uri,
+    'kb-jar:///netty-common-4.1.123.Final.jar!/io/netty/util/internal/ThreadExecutorMap.class'
+  );
+  assert.equal(shownDocs.at(-1)?.line, 73);
+  assert.deepEqual(resolveCalls.at(-1), {
+    fqn: 'io.netty.util.internal.ThreadExecutorMap$2',
+    fileName: 'ThreadExecutorMap.java',
+    jarFileName: 'netty-common-4.1.123.Final.jar',
+  });
+
+  await registeredProvider.handleTerminalLink(nettyProvided[2]);
+  assert.deepEqual(revealedJars, ['netty-common-4.1.123.Final.jar']);
+
+  // Missing JAR must report status bar message instead of throwing or silently succeeding
+  const missingJarLink = registeredProvider.provideTerminalLinks({
+    line: '        at com.missing.Foo.bar(Foo.java:10) ~[missing-1.0.jar:1.0]',
+  })[2];
+  await registeredProvider.handleTerminalLink(missingJarLink);
+  assert.ok(statusMessages.some((m) => m.includes('missing-1.0.jar')));
+
+  console.log(
+    '[PASS] consoleLinks: stacktrace (FQN + File:line), Logback JAR hint/reveal, class/Logback FQN, localhost URL, and TerminalLinkProvider verified'
+  );
 } finally {
   moduleLoader._load = originalLoad;
   fs.rmSync(tempDir, { recursive: true, force: true });

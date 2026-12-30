@@ -1041,6 +1041,78 @@ class KbJavaDebugServerTest {
         assertFalse(KbJavaDebugServer.matchesAbbreviatedPackage("org.springframework.boot", "o.x.boot"));
     }
 
+    @Test
+    void resolvesRuntimeClasspathClassUsingJarFileNameHintAndPassesHintInDapOutput(@TempDir Path tmp) throws Exception {
+        Path runtimeJar = tmp.resolve("netty-common-4.1.123.Final.jar");
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(runtimeJar))) {
+            jos.putNextEntry(new JarEntry("io/netty/util/internal/ThreadExecutorMap.class"));
+            jos.write(new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE});
+            jos.closeEntry();
+        }
+
+        ModuleInfo mod = new ModuleInfo("demo", tmp.toString());
+        mod.setRuntimeClasspath(List.of(runtimeJar.toString()));
+        WorkspaceContext ws = new WorkspaceContext(tmp.toString(), tmp.toString(), "maven");
+        ws.setModules(List.of(mod));
+
+        WorkspaceIndex wsIndex = new WorkspaceIndex();
+        wsIndex.updateWorkspace(ws);
+        GlobalClassIndex classIndex = new GlobalClassIndex();
+        JarSourceResolver jarResolver = new JarSourceResolver(wsIndex);
+        KbJavaDebugServer server = new KbJavaDebugServer(wsIndex, classIndex, jarResolver, null);
+
+        String expectedUri = JarSourceResolver.toJarUri(runtimeJar, "io/netty/util/internal/ThreadExecutorMap.class");
+        assertEquals(expectedUri, server.resolveTypeSourceUri(
+                "io.netty.util.internal.ThreadExecutorMap$2",
+                "ThreadExecutorMap.java",
+                "netty-common-4.1.123.Final.jar"
+        ));
+        // Wrong JAR name must not falsely match
+        assertNull(server.resolveTypeSourceUri(
+                "io.netty.util.internal.ThreadExecutorMap$2",
+                "ThreadExecutorMap.java",
+                "other-1.0.0.jar"
+        ));
+
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        KbJavaDebugServer.StackTraceEnrichingOutputStream out =
+                new KbJavaDebugServer.StackTraceEnrichingOutputStream(sink, new KbJavaDebugServer.StackSourceResolver() {
+                    @Override
+                    public KbJavaDebugServer.ResolvedStackSource resolve(String fqn, String fileName) {
+                        return null;
+                    }
+
+                    @Override
+                    public KbJavaDebugServer.ResolvedStackSource resolve(String fqn, String fileName, String jarFileName) {
+                        String uri = server.resolveTypeSourceUri(fqn, fileName, jarFileName);
+                        return uri != null ? new KbJavaDebugServer.ResolvedStackSource(fileName, uri) : null;
+                    }
+                });
+
+        JsonObject body = new JsonObject();
+        body.addProperty("category", "stderr");
+        body.addProperty("output",
+                "        at io.netty.util.internal.ThreadExecutorMap$2.run(ThreadExecutorMap.java:74) ~[netty-common-4.1.123.Final.jar:4.1.123.Final]\n");
+        JsonObject event = new JsonObject();
+        event.addProperty("seq", 9);
+        event.addProperty("type", "event");
+        event.addProperty("event", "output");
+        event.add("body", body);
+
+        byte[] payload = event.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] header = ("Content-Length: " + payload.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+        out.write(header);
+        out.write(payload);
+        out.flush();
+
+        BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new java.io.ByteArrayInputStream(sink.toByteArray()), StandardCharsets.UTF_8));
+        JsonObject enriched = readDap(reader, "event", -1, "output");
+        JsonObject enrichedBody = enriched.getAsJsonObject("body");
+        assertEquals(74, enrichedBody.get("line").getAsInt());
+        assertEquals(expectedUri, enrichedBody.getAsJsonObject("source").get("path").getAsString());
+    }
+
     private static JsonObject readDap(BufferedReader reader, String type, int requestSequence)
             throws Exception {
         return readDap(reader, type, requestSequence, null);

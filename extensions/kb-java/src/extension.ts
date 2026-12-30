@@ -2202,11 +2202,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
 
   registerKbTerminalLinkProvider(context, {
     getWorkspaces: () => Array.from(pendingWorkspaces.values()),
-    resolveTypeLocation: async (fqn, fileName) =>
+    resolveTypeLocation: async (fqn, fileName, jarFileName) =>
       sendJavaServerRequest<{ uri?: string; name?: string }>('kb/resolveTypeLocation', {
         fqn,
         fileName,
+        ...(jarFileName ? { jarFileName } : {}),
       }),
+    revealJar: async (jarFileName) => {
+      const found = await externalLibrariesProvider.resolveRevealJarByFileName(jarFileName);
+      if (!found) {
+        return false;
+      }
+      if (found.switchedWorkspace) {
+        void vscode.window.showInformationMessage(
+          `External Libraries switched to ${path.basename(found.switchedWorkspace.projectRoot)}.`
+        );
+      }
+      await externalLibsTreeView.reveal(found.node, {
+        select: true,
+        focus: true,
+        expand: true,
+      });
+      return true;
+    },
   });
 
   await client.start();

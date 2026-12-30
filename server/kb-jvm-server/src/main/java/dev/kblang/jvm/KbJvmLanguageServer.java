@@ -385,6 +385,7 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
         return CompletableFuture.supplyAsync(() -> {
             String fqn = params != null && params.get("fqn") instanceof String s ? s.trim() : null;
             String fileName = params != null && params.get("fileName") instanceof String s ? s.trim() : null;
+            String jarFileName = params != null && params.get("jarFileName") instanceof String s ? s.trim() : null;
             if (fqn == null || fqn.isBlank()) {
                 return Map.of();
             }
@@ -392,7 +393,9 @@ public class KbJvmLanguageServer implements LanguageServer, LanguageClientAware 
             if (javaPlugin.isEmpty()) {
                 return Map.of();
             }
-            Optional<String> resolved = javaPlugin.get().resolveTypeLocation(fqn, fileName);
+            Optional<String> resolved = (jarFileName != null && !jarFileName.isBlank())
+                    ? javaPlugin.get().resolveTypeLocation(fqn, fileName, jarFileName)
+                    : javaPlugin.get().resolveTypeLocation(fqn, fileName);
             if (resolved.isEmpty() || resolved.get().isBlank()) {
                 return Map.of();
             }

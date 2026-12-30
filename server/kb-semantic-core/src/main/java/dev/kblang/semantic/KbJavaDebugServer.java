@@ -54,6 +54,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.jar.JarFile;
 
 /**
  * Hosts Microsoft's official {@code com.microsoft.java.debug.core} DAP {@link ProtocolServer}
@@ -92,7 +93,17 @@ public final class KbJavaDebugServer {
                 IProviderContext context = createProviderContext();
                 java.io.OutputStream enrichedOut = new StackTraceEnrichingOutputStream(
                         client.getOutputStream(),
-                        this::resolveStackTraceSource
+                        new StackSourceResolver() {
+                            @Override
+                            public ResolvedStackSource resolve(String fqn, String fileName) {
+                                return resolveStackTraceSource(fqn, fileName, null);
+                            }
+
+                            @Override
+                            public ResolvedStackSource resolve(String fqn, String fileName, String jarFileName) {
+                                return resolveStackTraceSource(fqn, fileName, jarFileName);
+                            }
+                        }
                 );
                 ProtocolServer protocolServer = new ProtocolServer(
                         client.getInputStream(),
@@ -701,6 +712,10 @@ public final class KbJavaDebugServer {
     }
 
     public String resolveTypeSourceUri(String fullyQualifiedName, String sourcePath) {
+        return resolveTypeSourceUri(fullyQualifiedName, sourcePath, null);
+    }
+
+    public String resolveTypeSourceUri(String fullyQualifiedName, String sourcePath, String jarFileName) {
         if (fullyQualifiedName == null || fullyQualifiedName.isBlank()) {
             return null;
         }
@@ -801,6 +816,15 @@ public final class KbJavaDebugServer {
             }
         }
 
+        // 2b. If the caller provided a JAR filename hint (e.g. from Logback `~[foo.jar:ver]`),
+        // look directly inside matching workspace JARs across compile/runtime/test scopes.
+        if (jarFileName != null && !jarFileName.isBlank()) {
+            String hintMatch = findClassInNamedWorkspaceJar(relClassPath, jarFileName.trim());
+            if (hintMatch != null) {
+                return hintMatch;
+            }
+        }
+
         // 3. Search GlobalClassIndex (exact FQN first, then Logback/SLF4J abbreviated package match)
         GlobalClassIndex.ClassEntry abbreviatedMatch = null;
         for (GlobalClassIndex.ClassEntry entry : globalClassIndex.findExactBySimpleName(simpleName)) {
@@ -884,8 +908,48 @@ public final class KbJavaDebugServer {
         return false;
     }
 
-    private ResolvedStackSource resolveStackTraceSource(String fqn, String fileName) {
-        String uriStr = resolveTypeSourceUri(fqn, fileName);
+    private String findClassInNamedWorkspaceJar(String relClassPath, String jarFileName) {
+        String targetName = Path.of(jarFileName).getFileName().toString();
+        java.util.Set<Path> checked = new java.util.LinkedHashSet<>();
+        for (WorkspaceContext ws : workspaceIndex.getWorkspaces()) {
+            for (var module : ws.getModules()) {
+                List<List<String>> lists = List.of(
+                        module.getClasspath(),
+                        module.getRuntimeClasspath(),
+                        module.getTestClasspath(),
+                        module.getTestRuntimeClasspath()
+                );
+                for (List<String> list : lists) {
+                    if (list == null) {
+                        continue;
+                    }
+                    for (String entry : list) {
+                        if (entry == null || entry.isBlank()) {
+                            continue;
+                        }
+                        Path jarPath = Path.of(entry);
+                        Path fileName = jarPath.getFileName();
+                        if (fileName == null || !fileName.toString().equalsIgnoreCase(targetName)) {
+                            continue;
+                        }
+                        if (!checked.add(jarPath.toAbsolutePath().normalize()) || !Files.isRegularFile(jarPath)) {
+                            continue;
+                        }
+                        try (JarFile jf = new JarFile(jarPath.toFile())) {
+                            if (jf.getJarEntry(relClassPath) != null) {
+                                return JarSourceResolver.toJarUri(jarPath, relClassPath);
+                            }
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private ResolvedStackSource resolveStackTraceSource(String fqn, String fileName, String jarFileName) {
+        String uriStr = resolveTypeSourceUri(fqn, fileName, jarFileName);
         if (uriStr == null || uriStr.isBlank()) {
             return null;
         }
@@ -906,6 +970,10 @@ public final class KbJavaDebugServer {
     @FunctionalInterface
     interface StackSourceResolver {
         ResolvedStackSource resolve(String fqn, String fileName);
+
+        default ResolvedStackSource resolve(String fqn, String fileName, String jarFileName) {
+            return resolve(fqn, fileName);
+        }
     }
 
     /**
@@ -915,7 +983,7 @@ public final class KbJavaDebugServer {
      */
     static final class StackTraceEnrichingOutputStream extends java.io.OutputStream {
         private static final java.util.regex.Pattern STACK_FRAME_PATTERN = java.util.regex.Pattern.compile(
-                "\\bat\\s+(?:[A-Za-z0-9_.$-]+(?:@[A-Za-z0-9_.$-]+)?/)?([A-Za-z_$][A-Za-z0-9_$.]*)\\.(?:<init>|<clinit>|[A-Za-z_$][A-Za-z0-9_$]*)\\(([^():\\r\\n]+\\.(?:java|kt)):(\\d+)\\)"
+                "\\bat\\s+(?:[A-Za-z0-9_.$-]+(?:@[A-Za-z0-9_.$-]+)?/)?([A-Za-z_$][A-Za-z0-9_$.]*)\\.(?:<init>|<clinit>|[A-Za-z_$][A-Za-z0-9_$]*)\\(([^():\\r\\n]+\\.(?:java|kt)):(\\d+)\\)(?=(?:\\s+~?\\[([A-Za-z0-9._-]+\\.jar)(?:!/)?:[^\\]]*\\])?)"
         );
 
         private final java.io.OutputStream delegate;
@@ -1028,7 +1096,8 @@ public final class KbJavaDebugServer {
                         String fqn = m.group(1);
                         String fileName = m.group(2);
                         int line = Integer.parseInt(m.group(3));
-                        ResolvedStackSource resolved = resolver.resolve(fqn, fileName);
+                        String jarFileName = m.group(4);
+                        ResolvedStackSource resolved = resolver.resolve(fqn, fileName, jarFileName);
                         if (resolved != null && resolved.path() != null && !resolved.path().isBlank()) {
                             JsonObject src = new JsonObject();
                             src.addProperty("name", resolved.name());

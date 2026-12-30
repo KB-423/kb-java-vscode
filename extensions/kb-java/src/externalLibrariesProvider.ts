@@ -1105,4 +1105,45 @@ export class ExternalLibrariesTreeProvider implements vscode.TreeDataProvider<Ex
 
     return undefined;
   }
+
+  async resolveRevealJarByFileName(
+    jarFileName: string
+  ): Promise<{ node: ExternalLibNode; switchedWorkspace?: WorkspaceContext } | undefined> {
+    const clean = jarFileName.trim();
+    if (!clean) {
+      return undefined;
+    }
+    const targetName = path.basename(clean).toLowerCase();
+    const matchesFileName = (jarPath: string): boolean =>
+      path.basename(jarPath).toLowerCase() === targetName;
+
+    this.ensureRootNodes();
+    for (const jarNode of this.jarNodesByKey.values()) {
+      if (matchesFileName(jarNode.jarPath)) {
+        return { node: jarNode };
+      }
+    }
+
+    for (const ws of this.workspaces) {
+      const libs = collectLibrariesFromWorkspaces([ws]);
+      const match = libs.find((l) => matchesFileName(l.jarPath));
+      if (!match) {
+        continue;
+      }
+      if (this.selectionMode === 'auto') {
+        this.autoWorkspaceId = ws.workspaceId;
+      } else {
+        this.selectionMode = ws.workspaceId;
+      }
+      this.clearViewCaches();
+      this.fireRefresh();
+      this.ensureRootNodes();
+      const jarNode = this.jarNodesByKey.get(match.resolvedKey);
+      if (jarNode) {
+        return { node: jarNode, switchedWorkspace: ws };
+      }
+    }
+
+    return undefined;
+  }
 }
