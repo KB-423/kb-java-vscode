@@ -2,7 +2,7 @@
 
 面向 VS Code 的分布式 Java / Kotlin / KTS 语言平台与构建工具套件（`Java/Kotlin 语义核心 + Gradle / Maven 独立插件`），采用类似 `clangd` 的独立后端进程架构，围绕**毫秒级 LSP 响应**与 **IntelliJ IDEA 级 Maven / Gradle 工具链体验**设计。
 
-详细架构与通信契约见 [docs/architecture.md](docs/architecture.md)。
+详细架构与通信契约见 [docs/architecture.md](docs/architecture.md)，全模块树形功能清单见 [docs/feature-tree.md](docs/feature-tree.md)。
 
 ---
 

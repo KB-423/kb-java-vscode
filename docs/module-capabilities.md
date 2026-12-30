@@ -1,6 +1,6 @@
 # KB JVM Platform — 各模块详细功能规格说明书
 
-本文档按模块拆解 **LSP（Java、Kotlin）** 与 **BSP（Maven、Gradle）** 以及共享平台底座应支持的完整能力清单，细化到协议行为、语言语义、边界容错、缓存失效与 VS Code 交互细节，作为研发实现、Code Review 与端到端验收的权威基线。
+本文档按模块拆解 **LSP（Java、Kotlin）** 与 **BSP（Maven、Gradle）** 以及共享平台底座应支持的完整能力清单，细化到协议行为、语言语义、边界容错、缓存失效与 VS Code 交互细节，作为研发实现、Code Review 与端到端验收的权威基线。按代码模块组织的最细粒度树形能力清单见 [docs/feature-tree.md](feature-tree.md)。
 
 > **架构与平台支持边界**：
 > * **前端 3 插件架构**：取消“Java/Kotlin LSP 拆分下载 + 外部 JAR 动态加载”方案。后端继续保持清晰的 Gradle 多模块拆分，前端最终只分发 **3 个 VS Code 扩展**：
