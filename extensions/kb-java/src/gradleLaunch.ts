@@ -199,6 +199,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   private seq = 1;
   private process: cp.ChildProcess | undefined;
   private terminal: vscode.Terminal | undefined;
+  private ptyClosed = false;
   private childSession: vscode.DebugSession | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private stopped = false;
@@ -318,6 +319,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   private startInTerminal(): void {
     const writeEmitter = new vscode.EventEmitter<string>();
     const closeEmitter = new vscode.EventEmitter<number | void>();
+    this.ptyClosed = false;
     const pty: vscode.Pseudoterminal = {
       onDidWrite: writeEmitter.event,
       onDidClose: closeEmitter.event,
@@ -337,9 +339,11 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         child.stderr?.on('data', (chunk: Buffer) =>
           this.handleTerminalOutput('stderr', chunk.toString('utf8'), writeEmitter)
         );
-        this.bindProcessLifecycle(child, writeEmitter, closeEmitter);
+        this.bindProcessLifecycle(child, writeEmitter);
       },
       close: () => {
+        this.ptyClosed = true;
+        this.terminal = undefined;
         const wasStopped = this.stopped;
         void this.stopOwnedSession().finally(() => {
           if (!wasStopped) {
@@ -350,6 +354,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         });
       },
       handleInput: (data) => {
+        if (this.stopped || this.ptyClosed) {
+          return;
+        }
         if (data === '\u0003') {
           writeEmitter.fire('^C\r\n');
           const wasStopped = this.stopped;
@@ -358,7 +365,13 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
               this.emitTerminatedOnce();
             }
           });
-        } else if (this.process?.stdin && !this.process.killed) {
+        } else if (
+          this.process?.stdin &&
+          !this.process.killed &&
+          !this.process.stdin.destroyed &&
+          this.process.exitCode === null &&
+          this.process.signalCode === null
+        ) {
           this.process.stdin.write(data);
           writeEmitter.fire(data === '\r' ? '\r\n' : data);
         }
@@ -424,7 +437,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     writeEmitter: vscode.EventEmitter<string>
   ): void {
     this.output.append(text);
-    writeEmitter.fire(text.replace(/\r?\n/g, '\r\n'));
+    if (!this.ptyClosed) {
+      writeEmitter.fire(text.replace(/\r?\n/g, '\r\n'));
+    }
     this.detectJdwp(text);
   }
 
@@ -479,28 +494,51 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
 
   private bindProcessLifecycle(
     child: cp.ChildProcess,
-    writeEmitter?: vscode.EventEmitter<string>,
-    closeEmitter?: vscode.EventEmitter<number | void>
+    writeEmitter?: vscode.EventEmitter<string>
   ): void {
+    let finished = false;
+    let exitDrainTimer: NodeJS.Timeout | undefined;
+    const finalizeProcess = (exitCode: number, reasonText: string, isError: boolean) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      if (exitDrainTimer) {
+        clearTimeout(exitDrainTimer);
+        exitDrainTimer = undefined;
+      }
+      this.output.appendLine(`\n${reasonText}`);
+      if (writeEmitter && !this.ptyClosed) {
+        const color = isError ? '31' : '36';
+        writeEmitter.fire(`\r\n\x1b[${color}m${reasonText}\x1b[0m\r\n`);
+        writeEmitter.fire(
+          '\x1b[90m(Terminal kept open for inspection. Close this tab when done.)\x1b[0m\r\n'
+        );
+      }
+      this.finish(exitCode);
+    };
+
     child.on('error', (error) => {
-      this.output.appendLine(`[KB Gradle] Failed to start: ${error.message}`);
+      const msg = `[KB Gradle] Failed to start: ${error.message}`;
       this.output.show(true);
       this.sendEvent('output', {
         category: 'stderr',
-        output: `[KB Gradle] Failed to start: ${error.message}\n`,
+        output: `${msg}\n`,
       });
-      this.finish(1);
+      finalizeProcess(1, msg, true);
     });
     child.on('exit', (code, signal) => {
       const exitCode = code ?? (signal ? 1 : 0);
-      this.output.appendLine(
-        `\n[KB Gradle] Process exited with code ${exitCode}${signal ? ` (${signal})` : ''}`
-      );
-      writeEmitter?.fire(
-        `\r\n\x1b[36m[KB Gradle] Process exited with code ${exitCode}\x1b[0m\r\n`
-      );
-      closeEmitter?.fire(exitCode);
-      this.finish(exitCode);
+      const msg = `[KB Gradle] Process exited with code ${exitCode}${signal ? ` (${signal})` : ''}`;
+      if (!exitDrainTimer && !finished) {
+        exitDrainTimer = setTimeout(() => finalizeProcess(exitCode, msg, exitCode !== 0), 150);
+        exitDrainTimer.unref?.();
+      }
+    });
+    child.on('close', (code, signal) => {
+      const exitCode = code ?? (signal ? 1 : 0);
+      const msg = `[KB Gradle] Process exited with code ${exitCode}${signal ? ` (${signal})` : ''}`;
+      finalizeProcess(exitCode, msg, exitCode !== 0);
     });
   }
 
@@ -528,8 +566,6 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       return this.stopPromise;
     }
     this.stopped = true;
-    this.terminal?.dispose();
-    this.terminal = undefined;
     const childSession = this.childSession;
     this.childSession = undefined;
     const ownedProcess = this.process;
@@ -551,8 +587,6 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       return;
     }
     this.stopped = true;
-    this.terminal?.dispose();
-    this.terminal = undefined;
     const childSession = this.childSession;
     this.childSession = undefined;
     if (childSession) {

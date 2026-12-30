@@ -93,7 +93,12 @@ try {
           stopDebugging: async () => true,
         },
         window: {
-          createTerminal: () => ({ show() {}, dispose() {} }),
+          createTerminal: (opts) => {
+            if (typeof globalThis.__onMockCreateTerminal === 'function') {
+              return globalThis.__onMockCreateTerminal(opts);
+            }
+            return { show() {}, dispose() {} };
+          },
         },
       };
     }
@@ -212,6 +217,101 @@ try {
   }
   adapter.dispose();
   console.log('[test] Gradle launch adapter lifecycle & single-terminated restart handshake passed');
+
+  // Verify integratedTerminal stays open on error exit AND spawn error so users can read error output
+  const verifyTerminalKeptOpen = async (label, command, args, expectSubstring, expectExitCode) => {
+    let createdPty;
+    let disposeCalls = 0;
+    let closeEventCount = 0;
+    let written = '';
+    globalThis.__onMockCreateTerminal = (opts) => {
+      createdPty = opts.pty;
+      createdPty.onDidWrite((chunk) => {
+        written += chunk;
+      });
+      createdPty.onDidClose(() => {
+        closeEventCount++;
+      });
+      return {
+        show() {},
+        dispose() {
+          disposeCalls++;
+        },
+      };
+    };
+    const termEvents = [];
+    const termAdapter = new GradleLaunchSessionAdapter(
+      { id: `term-session-${label}`, workspaceFolder: undefined },
+      {
+        title: `Terminal keep-open (${label})`,
+        command,
+        args,
+        cwd: tempDir,
+        env: {},
+        initScriptPath: '',
+        mainClass: 'demo.App',
+        consoleMode: 'integratedTerminal',
+        noDebug: true,
+      },
+      {
+        append() {},
+        appendLine() {},
+        show() {},
+      }
+    );
+    try {
+      termAdapter.onDidSendMessage((event) => termEvents.push(event));
+      termAdapter.handleMessage({ seq: 1, type: 'request', command: 'launch' });
+      if (!createdPty) {
+        throw new Error(`[${label}] Expected Pseudoterminal to be created`);
+      }
+      createdPty.open();
+      const deadline = Date.now() + 2000;
+      while (
+        Date.now() < deadline &&
+        !termEvents.some((e) => e.type === 'event' && e.event === 'terminated')
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      termAdapter.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      if (disposeCalls !== 0) {
+        throw new Error(`[${label}] Terminal must stay open on error (disposeCalls=${disposeCalls})`);
+      }
+      if (closeEventCount !== 0) {
+        throw new Error(`[${label}] Terminal PTY closeEmitter must not fire on error (count=${closeEventCount})`);
+      }
+      if (!written.includes(expectSubstring)) {
+        throw new Error(`[${label}] Expected terminal output to contain '${expectSubstring}', got:\n${written}`);
+      }
+      const exitedEvent = termEvents.find((e) => e.type === 'event' && e.event === 'exited');
+      const terminatedEvent = termEvents.find((e) => e.type === 'event' && e.event === 'terminated');
+      if (exitedEvent?.body?.exitCode !== expectExitCode || !terminatedEvent) {
+        throw new Error(`[${label}] Expected exited(${expectExitCode}) and terminated, got: ${JSON.stringify(termEvents)}`);
+      }
+      // User explicitly closing the tab should clean up cleanly without throwing
+      createdPty.close();
+    } finally {
+      delete globalThis.__onMockCreateTerminal;
+    }
+  };
+
+  await verifyTerminalKeptOpen(
+    'stderr-crash',
+    process.execPath,
+    ['-e', 'console.error("BOOM_ERROR_TRACE"); process.exit(1);'],
+    'BOOM_ERROR_TRACE',
+    1
+  );
+  await verifyTerminalKeptOpen(
+    'spawn-error',
+    path.join(tempDir, 'nonexistent-gradle-bin'),
+    [],
+    'Failed to start:',
+    1
+  );
+  console.log('[test] integratedTerminal stays open on runtime crash and spawn error with full error output');
 
   // Verify multi-module Maven classpath isolation & test-classes inclusion
   const { collectLaunchClassPaths } = nodeRequire(cpBundleFile);
