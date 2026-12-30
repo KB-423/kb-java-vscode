@@ -1647,6 +1647,61 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbGrad
   watcher.onDidDelete((uri) => handleExternalBuildFileEvent(uri, 'deleted'));
   context.subscriptions.push(watcher);
 
+  const createGradleTask = (
+    taskName: string,
+    projectRoot: string,
+    group?: vscode.TaskGroup
+  ): vscode.Task => {
+    const def: vscode.TaskDefinition = { type: 'kb-gradle', task: taskName, projectRoot };
+    const gradlew = path.join(projectRoot, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+    const cmd = fs.existsSync(gradlew) ? gradlew : (process.platform === 'win32' ? 'gradle.bat' : 'gradle');
+    const execution = new vscode.ShellExecution(cmd, [taskName], { cwd: projectRoot });
+    const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(projectRoot));
+    const task = new vscode.Task(
+      def,
+      folder ?? vscode.TaskScope.Workspace,
+      `${taskName} (${path.basename(projectRoot)})`,
+      'kb-gradle',
+      execution,
+      '$kb-gradle'
+    );
+    if (group) {
+      task.group = group;
+    }
+    return task;
+  };
+  context.subscriptions.push(
+    vscode.tasks.registerTaskProvider('kb-gradle', {
+      provideTasks() {
+        const dirs = resolveConfiguredProjectDirs();
+        const tasks: vscode.Task[] = [];
+        for (const root of dirs) {
+          tasks.push(
+            createGradleTask('build', root, vscode.TaskGroup.Build),
+            createGradleTask('assemble', root, vscode.TaskGroup.Build),
+            createGradleTask('test', root, vscode.TaskGroup.Test),
+            createGradleTask('clean', root, vscode.TaskGroup.Clean)
+          );
+        }
+        return tasks;
+      },
+      resolveTask(task) {
+        const taskName = typeof task.definition.task === 'string' ? task.definition.task.trim() : '';
+        if (!taskName) {
+          return undefined;
+        }
+        const root =
+          typeof task.definition.projectRoot === 'string' && task.definition.projectRoot
+            ? task.definition.projectRoot
+            : resolveConfiguredProjectDirs()[0];
+        if (!root) {
+          return undefined;
+        }
+        return createGradleTask(taskName, root, task.group);
+      },
+    })
+  );
+
   // Set sidebar visibility synchronously so activate() never blocks VS Code's Activity Bar / View
   // rendering while Gradle Tooling API imports run in the background.
   const initialGradleDirs = resolveConfiguredProjectDirs();

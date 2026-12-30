@@ -117,6 +117,16 @@
         "category": "KB Java"
       },
       {
+        "command": "kb.java.toggleInlayHintsMode",
+        "title": "Toggle Inlay Hints Mode (Literals / All)",
+        "category": "KB Java"
+      },
+      {
+        "command": "kb.java.showStatusMenu",
+        "title": "Show KB Java Quick Actions",
+        "category": "KB Java"
+      },
+      {
         "command": "kb.java.hotCodeReplace",
         "title": "Reload Changed Classes (Hot Code Replace)",
         "category": "KB Java",

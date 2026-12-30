@@ -545,7 +545,40 @@
           "description": "Optional TCP port to connect to a running kb-maven-server --socket instance (0 uses stdio)."
         }
       }
-    }
+    },
+    "taskDefinitions": [
+      {
+        "type": "kb-maven",
+        "required": ["goal"],
+        "properties": {
+          "goal": {
+            "type": "string",
+            "description": "Maven lifecycle phase or goal to execute (e.g. compile, test, package, clean)."
+          },
+          "projectRoot": {
+            "type": "string",
+            "description": "Optional Maven project root directory."
+          }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "kb-maven",
+        "owner": "kb-maven",
+        "fileLocation": ["autoDetect", "${workspaceFolder}"],
+        "pattern": [
+          {
+            "regexp": "^\\[(ERROR|WARNING)\\]\\s+(.+\\.(?:java|kt)):\\[(\\d+),(\\d+)\\]\\s+(.*)$",
+            "severity": 1,
+            "file": 2,
+            "line": 3,
+            "column": 4,
+            "message": 5
+          }
+        ]
+      }
+    ]
   },
   "scripts": {
     "build": "tsc --noEmit -p tsconfig.json && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",

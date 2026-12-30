@@ -366,6 +366,39 @@
         "type": "kb-gradle-run",
         "label": "KB Gradle Run"
       }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "kb-gradle",
+        "required": ["task"],
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "Gradle task path to execute (e.g. build, assemble, test, clean)."
+          },
+          "projectRoot": {
+            "type": "string",
+            "description": "Optional Gradle project root directory."
+          }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "kb-gradle",
+        "owner": "kb-gradle",
+        "fileLocation": ["autoDetect", "${workspaceFolder}"],
+        "pattern": [
+          {
+            "regexp": "^(?:e:\\s+)?(.+\\.(?:java|kt|kts|groovy|gradle)):(\\d+)(?::(\\d+))?:\\s+(error|warning):\\s+(.*)$",
+            "file": 1,
+            "line": 2,
+            "column": 3,
+            "severity": 4,
+            "message": 5
+          }
+        ]
+      }
     ]
   },
   "scripts": {

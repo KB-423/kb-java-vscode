@@ -49,6 +49,7 @@ import {
   resolveStandaloneOutputDir,
   resolveStandaloneSourceRoot,
 } from './standaloneLaunch';
+import { registerKbTestExplorer } from './testExplorer';
 import { createWorkspaceBus } from './workspaceBus';
 
 interface ResolveJarEntryResult {
@@ -1235,6 +1236,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
   };
 
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  statusBarItem.command = 'kb.java.showStatusMenu';
   updateStatusBar();
   statusBarItem.show();
 
@@ -1656,6 +1658,62 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
     jvmWatcher,
     vscode.commands.registerCommand('kb.java.recheckWorkspace', () => {
       sendJavaServerNotification('kb/recheckWorkspace');
+    }),
+    vscode.commands.registerCommand('kb.java.toggleInlayHintsMode', async () => {
+      const cfg = vscode.workspace.getConfiguration('kb.java');
+      const current = cfg.get<string>('inlayHints.parameterNames', 'literals');
+      const next = current === 'all' ? 'literals' : 'all';
+      const target = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0
+        ? vscode.ConfigurationTarget.Workspace
+        : vscode.ConfigurationTarget.Global;
+      await cfg.update('inlayHints.parameterNames', next, target);
+      void vscode.window.setStatusBarMessage(
+        `KB Java: Parameter inlay hints set to "${next}"`,
+        2500
+      );
+    }),
+    vscode.commands.registerCommand('kb.java.showStatusMenu', async () => {
+      const cfg = vscode.workspace.getConfiguration('kb.java');
+      const currentHints = cfg.get<string>('inlayHints.parameterNames', 'literals');
+      const nextHints = currentHints === 'all' ? 'literals' : 'all';
+      const javaHome = cfg.get<string>('javaHome', '').trim();
+      const picks: Array<vscode.QuickPickItem & { action: string }> = [
+        {
+          label: '$(refresh) Recheck Workspace Diagnostics',
+          description: 'kb.java.recheckWorkspace',
+          action: 'recheck',
+        },
+        {
+          label: `$(lightbulb) Inlay Hints: ${currentHints} → ${nextHints}`,
+          description: 'Switch parameter name hints between literals and all',
+          action: 'toggleHints',
+        },
+        {
+          label: '$(output) Show KB Java & Kotlin Output',
+          description: 'Open backend and build log output channel',
+          action: 'output',
+        },
+        {
+          label: '$(settings-gear) Open KB Java Settings',
+          description: javaHome ? `Project JDK: ${javaHome}` : 'Configure kb.java.javaHome, referencedLibraries, etc.',
+          action: 'settings',
+        },
+      ];
+      const chosen = await vscode.window.showQuickPick(picks, {
+        placeHolder: clientReady ? 'KB Java & Kotlin is ready' : 'KB Java & Kotlin is starting...',
+      });
+      if (!chosen) {
+        return;
+      }
+      if (chosen.action === 'recheck') {
+        await vscode.commands.executeCommand('kb.java.recheckWorkspace');
+      } else if (chosen.action === 'toggleHints') {
+        await vscode.commands.executeCommand('kb.java.toggleInlayHintsMode');
+      } else if (chosen.action === 'output') {
+        outputChannel.show(true);
+      } else if (chosen.action === 'settings') {
+        await vscode.commands.executeCommand('workbench.action.openSettings', 'kb.java');
+      }
     }),
     vscode.commands.registerCommand('kb.java.hotCodeReplace', async () => {
       await hotCodeReplace.triggerManual();
@@ -2127,6 +2185,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       })
     );
   }
+
+  registerKbTestExplorer(context, {
+    getWorkspaces: () => Array.from(pendingWorkspaces.values()),
+    runTest: async (fileUri, testClass, testMethod, noDebug = true) => {
+      const cmd = noDebug ? 'kb.java.runTest' : 'kb.java.debugTest';
+      await vscode.commands.executeCommand(cmd, fileUri, testClass, testMethod);
+    },
+  });
 
   await client.start();
   hasStartedOnce = true;

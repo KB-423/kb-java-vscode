@@ -2457,6 +2457,61 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbMave
     getWorkspaces: () => treeProvider.getWorkspaces(),
   });
 
+  const createMavenTask = (
+    goal: string,
+    projectRoot: string,
+    group?: vscode.TaskGroup
+  ): vscode.Task => {
+    const def: vscode.TaskDefinition = { type: 'kb-maven', goal, projectRoot };
+    const mvnw = path.join(projectRoot, process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw');
+    const cmd = fs.existsSync(mvnw) ? mvnw : (process.platform === 'win32' ? 'mvn.cmd' : 'mvn');
+    const execution = new vscode.ShellExecution(cmd, [goal], { cwd: projectRoot });
+    const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(projectRoot));
+    const task = new vscode.Task(
+      def,
+      folder ?? vscode.TaskScope.Workspace,
+      `${goal} (${path.basename(projectRoot)})`,
+      'kb-maven',
+      execution,
+      '$kb-maven'
+    );
+    if (group) {
+      task.group = group;
+    }
+    return task;
+  };
+  context.subscriptions.push(
+    vscode.tasks.registerTaskProvider('kb-maven', {
+      provideTasks() {
+        const dirs = resolveConfiguredProjectDirs();
+        const tasks: vscode.Task[] = [];
+        for (const root of dirs) {
+          tasks.push(
+            createMavenTask('compile', root, vscode.TaskGroup.Build),
+            createMavenTask('package', root, vscode.TaskGroup.Build),
+            createMavenTask('test', root, vscode.TaskGroup.Test),
+            createMavenTask('clean', root, vscode.TaskGroup.Clean)
+          );
+        }
+        return tasks;
+      },
+      resolveTask(task) {
+        const goal = typeof task.definition.goal === 'string' ? task.definition.goal.trim() : '';
+        if (!goal) {
+          return undefined;
+        }
+        const root =
+          typeof task.definition.projectRoot === 'string' && task.definition.projectRoot
+            ? task.definition.projectRoot
+            : resolveConfiguredProjectDirs()[0];
+        if (!root) {
+          return undefined;
+        }
+        return createMavenTask(goal, root, task.group);
+      },
+    })
+  );
+
   const initialMavenDirs = resolveConfiguredProjectDirs();
   void vscode.commands.executeCommand('setContext', 'kb.maven.hasProjects', initialMavenDirs.length > 0);
   if (initialMavenDirs.length > 0) {
