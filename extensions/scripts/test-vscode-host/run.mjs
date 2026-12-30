@@ -7,8 +7,20 @@ import { fileURLToPath } from 'node:url';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const extensionsRoot = path.resolve(scriptDir, '..', '..');
 const repoRoot = path.resolve(extensionsRoot, '..');
-const fixtureDir = path.join(repoRoot, 'test-fixtures', 'maven-java-multi');
 const suitePath = path.join(scriptDir, 'suite.cjs');
+
+const SCENARIOS = [
+  {
+    id: 'maven',
+    label: 'Maven Multi-Module (F1 maven-java-multi)',
+    fixtureDir: path.join(repoRoot, 'test-fixtures', 'maven-java-multi'),
+  },
+  {
+    id: 'gradle',
+    label: 'Gradle Java/Kotlin Mixed (F4 kb-ecosystem-fixture)',
+    fixtureDir: path.join(repoRoot, 'test-fixtures', 'kb-ecosystem-fixture'),
+  },
+];
 
 function resolveVsCodeExecutable() {
   if (process.env.KB_VSCODE_EXECUTABLE && fs.existsSync(process.env.KB_VSCODE_EXECUTABLE)) {
@@ -45,9 +57,9 @@ function resolveVsCodeExecutable() {
   );
 }
 
-async function main() {
-  const codeExe = resolveVsCodeExecutable();
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kb-vscode-host-test-'));
+async function runScenario(codeExe, scenario) {
+  const { id, label, fixtureDir } = scenario;
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `kb-vscode-host-${id}-`));
   const userDataDir = path.join(tempRoot, 'user-data');
   const extensionsDir = path.join(tempRoot, 'extensions');
   fs.mkdirSync(userDataDir, { recursive: true });
@@ -91,10 +103,11 @@ async function main() {
   const childEnv = { ...process.env };
   delete childEnv.ELECTRON_RUN_AS_NODE;
   delete childEnv.VSCODE_IPC_HOOK_CLI;
+  childEnv.KB_HOST_TEST_SCENARIO = id;
   childEnv.KB_HOST_TEST_FIXTURE = fixtureDir;
   childEnv.KB_HOST_TEST_REPORT = reportPath;
 
-  console.log(`[test-vscode-host] Launching VS Code Electron (${codeExe}) against ${fixtureDir}`);
+  console.log(`\n[test-vscode-host] Running scenario "${label}" against ${fixtureDir}`);
   const child = spawn(codeExe, args, {
     stdio: 'inherit',
     env: childEnv,
@@ -133,15 +146,31 @@ async function main() {
 
   if (timedOut || exitCode !== 0 || !report || report.status !== 'passed') {
     console.error(
-      `[FAIL] Layer 2 VS Code Extension Host suite failed (exitCode=${exitCode}, timedOut=${timedOut}, report=${JSON.stringify(report)})`
+      `[FAIL] Scenario "${label}" failed (exitCode=${exitCode}, timedOut=${timedOut}, report=${JSON.stringify(report)})`
     );
-    process.exit(exitCode || 1);
+    return false;
   }
   for (const step of report.steps ?? []) {
-    console.log(`  [PASS] ${step}`);
+    console.log(`  [PASS] [${id}] ${step}`);
+  }
+  return true;
+}
+
+async function main() {
+  const codeExe = resolveVsCodeExecutable();
+  const filter = (process.env.KB_HOST_SCENARIO ?? '').trim();
+  const selected = filter ? SCENARIOS.filter((s) => s.id === filter) : SCENARIOS;
+  if (selected.length === 0) {
+    throw new Error(`No matching scenario for KB_HOST_SCENARIO=${filter}`);
+  }
+  for (const scenario of selected) {
+    const ok = await runScenario(codeExe, scenario);
+    if (!ok) {
+      process.exit(1);
+    }
   }
   console.log(
-    `[PASS] Layer 2 VS Code Extension Host integration suite passed (${report.steps.length} checks)`
+    `\n[PASS] Layer 2 VS Code Extension Host integration suite passed (${selected.length}/${selected.length} scenarios)`
   );
 }
 

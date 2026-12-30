@@ -1,5 +1,6 @@
 package dev.kblang.maven;
 
+import dev.kblang.api.ModuleInfo;
 import dev.kblang.api.WorkspaceContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -636,6 +637,80 @@ class MavenProjectImporterTest {
         assertEquals(java.util.List.of("gauss-driver"), ctx.getAvailableProfiles());
         assertEquals(java.util.List.of("gauss-driver"), ctx.getActiveProfiles(),
                 "Deleted profile 'local-pg' must be filtered out of activeProfiles");
+    }
+
+    @Test
+    void extractsPerModuleJavaVersionsAndEnablePreview(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>dev.kblang.verdemo</groupId>
+                    <artifactId>ver-parent</artifactId>
+                    <version>1.0.0</version>
+                    <packaging>pom</packaging>
+                    <modules>
+                        <module>mod-v8</module>
+                        <module>mod-v21-preview</module>
+                    </modules>
+                </project>
+                """);
+        Path mod8 = tempDir.resolve("mod-v8");
+        Files.createDirectories(mod8.resolve("src/main/java"));
+        Files.writeString(mod8.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>dev.kblang.verdemo</groupId>
+                        <artifactId>ver-parent</artifactId>
+                        <version>1.0.0</version>
+                    </parent>
+                    <artifactId>mod-v8</artifactId>
+                    <properties>
+                        <maven.compiler.release>8</maven.compiler.release>
+                    </properties>
+                </project>
+                """);
+        Path mod21 = tempDir.resolve("mod-v21-preview");
+        Files.createDirectories(mod21.resolve("src/main/java"));
+        Files.writeString(mod21.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>dev.kblang.verdemo</groupId>
+                        <artifactId>ver-parent</artifactId>
+                        <version>1.0.0</version>
+                    </parent>
+                    <artifactId>mod-v21-preview</artifactId>
+                    <build>
+                        <plugins>
+                            <plugin>
+                                <artifactId>maven-compiler-plugin</artifactId>
+                                <configuration>
+                                    <release>21</release>
+                                    <compilerArgs>
+                                        <arg>--enable-preview</arg>
+                                    </compilerArgs>
+                                </configuration>
+                            </plugin>
+                        </plugins>
+                    </build>
+                </project>
+                """);
+
+        var params = new dev.kblang.api.rpc.ImportProjectParams(tempDir.toString());
+        params.setForceRefresh(true);
+        WorkspaceContext ctx = newImporter().importProject(tempDir, params);
+
+        ModuleInfo m8 = ctx.getModules().stream().filter(m -> "mod-v8".equals(m.getName())).findFirst().orElseThrow();
+        ModuleInfo m21 = ctx.getModules().stream().filter(m -> "mod-v21-preview".equals(m.getName())).findFirst().orElseThrow();
+
+        assertEquals("8", m8.getTargetJavaVersion());
+        assertEquals("8", m8.getSourceJavaVersion());
+        assertFalse(m8.isEnablePreview());
+
+        assertEquals("21", m21.getTargetJavaVersion());
+        assertEquals("21", m21.getSourceJavaVersion());
+        assertTrue(m21.isEnablePreview());
     }
 
     private static MavenProjectImporter newImporter() {
