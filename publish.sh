@@ -29,7 +29,7 @@ Options:
   --allow-dirty                    Allow running with uncommitted git changes
   --tag                            Create and push annotated git tag v<version> before publishing
   --oidc                           Use GitHub Actions Trusted Publishing (--oidc) for VS Code Marketplace
-  --wait-timeout <seconds>         Max wait for kb423.kb-java to appear on Marketplace (default: 900)
+  --wait-timeout <seconds>         Max wait on first-ever kb423.kb-java publish (default: 900; skipped if prior version exists)
   -h, --help                       Show this help message
 
 Environment variables:
@@ -213,80 +213,176 @@ if [[ "$CREATE_TAG" == true ]]; then
     run_cmd git -C "$ROOT" push origin main --follow-tags
 fi
 
-marketplace_version_exists() {
-    local ext_name="$1"
-    local target_ver="$2"
-    "${VSCE_CMD[@]}" show "$PUBLISHER.$ext_name" --json 2>/dev/null \
-        | node -e '
-            const chunks = [];
-            process.stdin.on("data", c => chunks.push(c));
-            process.stdin.on("end", () => {
-              try {
-                const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-                const versions = (data.versions || []).map(v => v.version);
-                process.exit(versions.includes(process.argv[1]) ? 0 : 1);
-              } catch {
-                process.exit(1);
-              }
-            });
-        ' "$target_ver"
-}
-
-ovsx_version_exists() {
-    local ext_name="$1"
-    local target_ver="$2"
+classify_registry_error() {
+    local output="$1"
     node -e '
-        const [pub, ext, ver] = process.argv.slice(1);
-        fetch(`https://open-vsx.org/api/${encodeURIComponent(pub)}/${encodeURIComponent(ext)}/${encodeURIComponent(ver)}`)
-          .then(async res => {
-            if (!res.ok) process.exit(1);
-            const data = await res.json();
-            process.exit(data && !data.error && data.version === ver ? 0 : 1);
-          })
-          .catch(() => process.exit(1));
-    ' "$PUBLISHER" "$ext_name" "$target_ver"
+        const raw = process.argv[1] || "";
+        const text = raw.toLowerCase();
+        if (/\b(401|403)\b|unauthorized|forbidden|access denied|not authorized|personal access token|invalid token|oidc|jwt|permission|tf400813/.test(text)) {
+            console.log("AUTH_FAILED");
+        } else if (/\b409\b|already exists|version .* already|duplicate version/.test(text)) {
+            console.log("VERSION_CONFLICT");
+        } else if (/\b(429|500|502|503|504)\b|service unavailable|bad gateway|gateway timeout|too many requests|econnrefused|enotfound|etimedout|econnreset|ehostunreach|socket hang up|network|fetch failed|unable to get local issuer/.test(text)) {
+            console.log("SERVICE_UNAVAILABLE");
+        } else if (/\b400\b|validation|invalid|malformed|manifest|extensiondependencies|missing required|package\.json|bad request/.test(text)) {
+            console.log("VALIDATION_FAILED");
+        } else if (/\b404\b|not found|does not exist/.test(text)) {
+            console.log("NOT_FOUND");
+        } else {
+            console.log("UNKNOWN_ERROR");
+        }
+    ' "$output"
 }
 
-wait_for_marketplace_java() {
+# Echoes one of: VERSION_EXISTS | EXTENSION_EXISTS | NOT_FOUND | AUTH_FAILED | SERVICE_UNAVAILABLE | QUERY_ERROR
+# Sets LAST_REGISTRY_OUTPUT with raw vsce output for diagnostics.
+LAST_REGISTRY_OUTPUT=""
+query_marketplace_status() {
+    local ext_name="$1"
+    local target_ver="$2"
+    local out=""
+    local rc=0
+
+    out="$("${VSCE_CMD[@]}" show "$PUBLISHER.$ext_name" --json 2>&1)" || rc=$?
+    LAST_REGISTRY_OUTPUT="$out"
+
+    if [[ $rc -eq 0 ]]; then
+        local parsed=""
+        parsed="$(node -e '
+            const raw = process.argv[1] || "";
+            const target = process.argv[2] || "";
+            try {
+                const start = raw.indexOf("{");
+                const data = JSON.parse(start >= 0 ? raw.slice(start) : raw);
+                const versions = Array.isArray(data.versions) ? data.versions.map(v => v.version) : [];
+                if (versions.includes(target)) {
+                    console.log("VERSION_EXISTS");
+                } else if (versions.length > 0) {
+                    console.log("EXTENSION_EXISTS");
+                } else {
+                    console.log("NOT_FOUND");
+                }
+            } catch {
+                console.log("QUERY_ERROR");
+            }
+        ' "$out" "$target_ver")"
+        echo "$parsed"
+        return 0
+    fi
+
+    local kind
+    kind="$(classify_registry_error "$out")"
+    case "$kind" in
+        NOT_FOUND)           echo "NOT_FOUND" ;;
+        AUTH_FAILED)         echo "AUTH_FAILED" ;;
+        SERVICE_UNAVAILABLE) echo "SERVICE_UNAVAILABLE" ;;
+        *)                   echo "QUERY_ERROR" ;;
+    esac
+}
+
+# Echoes one of: VERSION_EXISTS | NOT_FOUND | AUTH_FAILED | SERVICE_UNAVAILABLE | QUERY_ERROR
+query_ovsx_status() {
+    local ext_name="$1"
+    local target_ver="$2"
+    local res=""
+    res="$(node -e '
+        const [pub, ext, ver] = process.argv.slice(1);
+        const url = `https://open-vsx.org/api/${encodeURIComponent(pub)}/${encodeURIComponent(ext)}/${encodeURIComponent(ver)}`;
+        fetch(url)
+          .then(async r => {
+            const body = await r.text();
+            if (r.status === 404) {
+              console.log("NOT_FOUND");
+              return;
+            }
+            if (r.status === 401 || r.status === 403) {
+              console.log("AUTH_FAILED:" + r.status + " " + body.slice(0, 200));
+              return;
+            }
+            if (r.status === 429 || r.status >= 500) {
+              console.log("SERVICE_UNAVAILABLE:" + r.status + " " + body.slice(0, 200));
+              return;
+            }
+            if (!r.ok) {
+              console.log("QUERY_ERROR:" + r.status + " " + body.slice(0, 200));
+              return;
+            }
+            try {
+              const data = JSON.parse(body);
+              if (data && !data.error && data.version === ver) {
+                console.log("VERSION_EXISTS");
+              } else {
+                console.log("NOT_FOUND");
+              }
+            } catch {
+              console.log("QUERY_ERROR:invalid JSON from Open VSX");
+            }
+          })
+          .catch(err => {
+            console.log("SERVICE_UNAVAILABLE:" + (err && err.message ? err.message : String(err)));
+          });
+    ' "$PUBLISHER" "$ext_name" "$target_ver")"
+    LAST_REGISTRY_OUTPUT="$res"
+    echo "${res%%:*}"
+}
+
+wait_for_marketplace_java_first_publish() {
     if [[ "$DRY_RUN" == true ]]; then
-        log "[dry-run] Would poll Marketplace until $PUBLISHER.kb-java@$VERSION is indexed (timeout=${WAIT_TIMEOUT}s)"
+        log "[dry-run] First-ever publish of $PUBLISHER.kb-java: would poll until indexed (timeout=${WAIT_TIMEOUT}s)"
         return 0
     fi
 
     local elapsed=0
     local interval=10
-    log "Waiting for $PUBLISHER.kb-java@$VERSION to become visible on VS Code Marketplace..."
+    local consecutive_errors=0
+    log "[WAITING_FIRST_INDEX] First-ever publish of $PUBLISHER.kb-java@$VERSION; waiting for initial Marketplace listing..."
     while (( elapsed < WAIT_TIMEOUT )); do
-        if marketplace_version_exists "kb-java" "$VERSION"; then
-            log "$PUBLISHER.kb-java@$VERSION is now live on Marketplace."
-            return 0
-        fi
+        local st
+        st="$(query_marketplace_status "kb-java" "$VERSION")"
+        case "$st" in
+            VERSION_EXISTS|EXTENSION_EXISTS)
+                log "[INDEXED] $PUBLISHER.kb-java is now live on Marketplace."
+                return 0
+                ;;
+            AUTH_FAILED)
+                echo "[publish] [STATUS=AUTH_FAILED] Marketplace query rejected while checking $PUBLISHER.kb-java." >&2
+                echo "$LAST_REGISTRY_OUTPUT" >&2
+                return 1
+                ;;
+            SERVICE_UNAVAILABLE|QUERY_ERROR)
+                consecutive_errors=$((consecutive_errors + 1))
+                echo "[publish] [STATUS=$st] Marketplace query failed ($consecutive_errors/3): $LAST_REGISTRY_OUTPUT" >&2
+                if (( consecutive_errors >= 3 )); then
+                    echo "[publish] [STATUS=$st] Aborting wait due to repeated Marketplace errors." >&2
+                    return 1
+                fi
+                ;;
+            NOT_FOUND)
+                consecutive_errors=0
+                ;;
+        esac
         sleep "$interval"
         elapsed=$((elapsed + interval))
-        log "Still waiting for $PUBLISHER.kb-java@$VERSION (${elapsed}s/${WAIT_TIMEOUT}s)..."
+        log "[WAITING_FIRST_INDEX] Still waiting for initial $PUBLISHER.kb-java listing (${elapsed}s/${WAIT_TIMEOUT}s)..."
     done
 
-    echo "[publish] Timed out waiting for $PUBLISHER.kb-java@$VERSION on Marketplace." >&2
+    echo "[publish] [STATUS=WAIT_TIMEOUT] Timed out waiting for first-ever $PUBLISHER.kb-java listing after ${WAIT_TIMEOUT}s." >&2
     if [[ -t 0 ]]; then
         read -r -p "Press Enter once $PUBLISHER.kb-java is Verified on Marketplace to continue (or Ctrl+C to abort): "
     else
-        exit 1
+        return 1
     fi
 }
 
 publish_marketplace_one() {
     local ext_name="$1"
     local vsix="$2"
-    shift 2
+    local pre_status="$3"
+    shift 3
     local auth_args=("$@")
 
-    if [[ "$DRY_RUN" == false ]] && marketplace_version_exists "$ext_name" "$VERSION"; then
-        log "$PUBLISHER.$ext_name@$VERSION is already live on VS Code Marketplace; skipping."
-        return 10
-    fi
-
-    log "Publishing $(basename "$vsix") to VS Code Marketplace..."
     if [[ "$DRY_RUN" == true ]]; then
+        log "[dry-run] Publishing $(basename "$vsix") to VS Code Marketplace (pre_status=$pre_status)..."
         printf '[dry-run]'
         printf ' %q' "${VSCE_CMD[@]}" publish --packagePath "$vsix"
         if [[ "$USE_OIDC" == true ]]; then
@@ -295,10 +391,69 @@ publish_marketplace_one() {
             printf ' -p ***'
         fi
         printf '\n'
-    else
-        "${VSCE_CMD[@]}" publish --packagePath "$vsix" "${auth_args[@]}"
+        return 0
     fi
-    return 0
+
+    case "$pre_status" in
+        VERSION_EXISTS)
+            log "[STATUS=SKIPPED_ALREADY_PUBLISHED] $PUBLISHER.$ext_name@$VERSION is already live on VS Code Marketplace; skipping."
+            return 10
+            ;;
+        AUTH_FAILED|SERVICE_UNAVAILABLE|QUERY_ERROR)
+            echo "[publish] [STATUS=$pre_status] Failed to query VS Code Marketplace for $PUBLISHER.$ext_name before publish." >&2
+            echo "$LAST_REGISTRY_OUTPUT" >&2
+            return 1
+            ;;
+    esac
+
+    local attempt=1
+    local max_attempts=3
+    while (( attempt <= max_attempts )); do
+        log "Publishing $(basename "$vsix") to VS Code Marketplace (attempt $attempt/$max_attempts)..."
+        local out=""
+        local rc=0
+        out="$("${VSCE_CMD[@]}" publish --packagePath "$vsix" "${auth_args[@]}" 2>&1)" || rc=$?
+        if [[ -n "$out" ]]; then
+            printf '%s\n' "$out"
+        fi
+        if [[ $rc -eq 0 ]]; then
+            log "[STATUS=ACCEPTED_FOR_VERIFICATION] $PUBLISHER.$ext_name@$VERSION uploaded to VS Code Marketplace."
+            return 0
+        fi
+
+        local err_kind
+        err_kind="$(classify_registry_error "$out")"
+        case "$err_kind" in
+            SERVICE_UNAVAILABLE)
+                echo "[publish] [STATUS=SERVICE_UNAVAILABLE] Marketplace transient/network error publishing $PUBLISHER.$ext_name@$VERSION (attempt $attempt/$max_attempts)." >&2
+                if (( attempt < max_attempts )); then
+                    local backoff=$((attempt * 5))
+                    log "Retrying in ${backoff}s..."
+                    sleep "$backoff"
+                    attempt=$((attempt + 1))
+                    continue
+                fi
+                return 1
+                ;;
+            AUTH_FAILED)
+                echo "[publish] [STATUS=AUTH_FAILED] Authentication/authorization failed publishing $PUBLISHER.$ext_name@$VERSION (check OIDC/PAT)." >&2
+                return 1
+                ;;
+            VERSION_CONFLICT)
+                echo "[publish] [STATUS=VERSION_CONFLICT] $PUBLISHER.$ext_name@$VERSION already exists or is pending verification on Marketplace." >&2
+                return 1
+                ;;
+            VALIDATION_FAILED)
+                echo "[publish] [STATUS=VALIDATION_FAILED] Marketplace rejected VSIX/manifest for $PUBLISHER.$ext_name@$VERSION." >&2
+                return 1
+                ;;
+            *)
+                echo "[publish] [STATUS=PUBLISH_FAILED] vsce publish failed for $PUBLISHER.$ext_name@$VERSION (exit=$rc)." >&2
+                return 1
+                ;;
+        esac
+    done
+    return 1
 }
 
 publish_marketplace() {
@@ -310,25 +465,42 @@ publish_marketplace() {
         auth_args=(-p "$VSCE_PAT")
     fi
 
+    local java_status="UNKNOWN"
+    if [[ "$DRY_RUN" == true ]]; then
+        java_status="DRY_RUN"
+    else
+        java_status="$(query_marketplace_status "kb-java" "$VERSION")"
+        log "Marketplace pre-check for $PUBLISHER.kb-java@$VERSION: $java_status"
+    fi
+
     local java_rc=0
-    publish_marketplace_one "kb-java" "$VSIX_JAVA" "${auth_args[@]}" || java_rc=$?
+    publish_marketplace_one "kb-java" "$VSIX_JAVA" "$java_status" "${auth_args[@]}" || java_rc=$?
     if [[ $java_rc -eq 0 ]]; then
-        wait_for_marketplace_java
+        if [[ "$java_status" == "EXTENSION_EXISTS" ]]; then
+            log "[STATUS=SKIP_WAIT] $PUBLISHER.kb-java already has a live prior version on Marketplace; extensionDependencies check is satisfied without waiting."
+        elif [[ "$java_status" == "NOT_FOUND" ]]; then
+            wait_for_marketplace_java_first_publish
+        fi
     elif [[ $java_rc -ne 10 ]]; then
         return "$java_rc"
     fi
 
-    local ext_rc=0
-    publish_marketplace_one "kb-gradle" "$VSIX_GRADLE" "${auth_args[@]}" || ext_rc=$?
-    if [[ $ext_rc -ne 0 && $ext_rc -ne 10 ]]; then
-        return "$ext_rc"
-    fi
-
-    ext_rc=0
-    publish_marketplace_one "kb-maven" "$VSIX_MAVEN" "${auth_args[@]}" || ext_rc=$?
-    if [[ $ext_rc -ne 0 && $ext_rc -ne 10 ]]; then
-        return "$ext_rc"
-    fi
+    local ext_name vsix ext_status ext_rc
+    for pair in "kb-gradle:$VSIX_GRADLE" "kb-maven:$VSIX_MAVEN"; do
+        ext_name="${pair%%:*}"
+        vsix="${pair#*:}"
+        if [[ "$DRY_RUN" == true ]]; then
+            ext_status="DRY_RUN"
+        else
+            ext_status="$(query_marketplace_status "$ext_name" "$VERSION")"
+            log "Marketplace pre-check for $PUBLISHER.$ext_name@$VERSION: $ext_status"
+        fi
+        ext_rc=0
+        publish_marketplace_one "$ext_name" "$vsix" "$ext_status" "${auth_args[@]}" || ext_rc=$?
+        if [[ $ext_rc -ne 0 && $ext_rc -ne 10 ]]; then
+            return "$ext_rc"
+        fi
+    done
 }
 
 publish_ovsx() {
@@ -341,18 +513,55 @@ publish_ovsx() {
     for entry in "${entries[@]}"; do
         local ext_name="${entry%%:*}"
         local vsix="${entry#*:}"
-        if [[ "$DRY_RUN" == false ]] && ovsx_version_exists "$ext_name" "$VERSION"; then
-            log "$PUBLISHER.$ext_name@$VERSION is already live on Open VSX; skipping."
-            continue
-        fi
-        log "Publishing $(basename "$vsix") to Open VSX..."
         if [[ "$DRY_RUN" == true ]]; then
+            log "[dry-run] Publishing $(basename "$vsix") to Open VSX..."
             printf '[dry-run]'
             printf ' %q' "${OVSX_CMD[@]}" publish "$vsix" -p '***'
             printf '\n'
-        else
-            "${OVSX_CMD[@]}" publish "$vsix" -p "$OVSX_PAT"
+            continue
         fi
+
+        local ovsx_status
+        ovsx_status="$(query_ovsx_status "$ext_name" "$VERSION")"
+        log "Open VSX pre-check for $PUBLISHER.$ext_name@$VERSION: $ovsx_status"
+        case "$ovsx_status" in
+            VERSION_EXISTS)
+                log "[STATUS=SKIPPED_ALREADY_PUBLISHED] $PUBLISHER.$ext_name@$VERSION is already live on Open VSX; skipping."
+                continue
+                ;;
+            AUTH_FAILED|SERVICE_UNAVAILABLE|QUERY_ERROR)
+                echo "[publish] [STATUS=$ovsx_status] Failed to query Open VSX for $PUBLISHER.$ext_name: $LAST_REGISTRY_OUTPUT" >&2
+                return 1
+                ;;
+        esac
+
+        local attempt=1
+        local max_attempts=3
+        while (( attempt <= max_attempts )); do
+            log "Publishing $(basename "$vsix") to Open VSX (attempt $attempt/$max_attempts)..."
+            local out=""
+            local rc=0
+            out="$("${OVSX_CMD[@]}" publish "$vsix" -p "$OVSX_PAT" 2>&1)" || rc=$?
+            if [[ -n "$out" ]]; then
+                printf '%s\n' "$out"
+            fi
+            if [[ $rc -eq 0 ]]; then
+                log "[STATUS=PUBLISHED] $PUBLISHER.$ext_name@$VERSION published to Open VSX."
+                break
+            fi
+
+            local err_kind
+            err_kind="$(classify_registry_error "$out")"
+            if [[ "$err_kind" == "SERVICE_UNAVAILABLE" && $attempt -lt $max_attempts ]]; then
+                local backoff=$((attempt * 5))
+                echo "[publish] [STATUS=SERVICE_UNAVAILABLE] Open VSX transient error (attempt $attempt/$max_attempts); retrying in ${backoff}s..." >&2
+                sleep "$backoff"
+                attempt=$((attempt + 1))
+                continue
+            fi
+            echo "[publish] [STATUS=$err_kind] Open VSX publish failed for $PUBLISHER.$ext_name@$VERSION (exit=$rc)." >&2
+            return 1
+        done
     done
 }
 
