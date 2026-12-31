@@ -20,6 +20,12 @@ const SCENARIOS = [
     label: 'Gradle Java/Kotlin Mixed (F4 kb-ecosystem-fixture)',
     fixtureDir: path.join(repoRoot, 'test-fixtures', 'kb-ecosystem-fixture'),
   },
+  {
+    id: 'gradle-debug-restart',
+    label: 'Gradle Debug Restart (F3 gradle-java-multi)',
+    fixtureDir: path.join(repoRoot, 'test-fixtures', 'gradle-java-multi'),
+    timeoutMs: 180000,
+  },
 ];
 
 function resolveVsCodeExecutable() {
@@ -68,18 +74,57 @@ async function runScenario(codeExe, scenario) {
   // Clean user settings to avoid interference from user's personal VS Code profile
   const userSettingsDir = path.join(userDataDir, 'User');
   fs.mkdirSync(userSettingsDir, { recursive: true });
+  const testSettings = {
+    'security.workspace.trust.enabled': false,
+    'telemetry.telemetryLevel': 'off',
+    'update.mode': 'none',
+    'kb.java.inlayHints.parameterNames': 'literals',
+  };
+  if (id === 'gradle-debug-restart') {
+    const wrapperName = process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
+    if (!fs.existsSync(path.join(fixtureDir, wrapperName))) {
+      const distsRoot = path.join(os.homedir(), '.gradle', 'wrapper', 'dists');
+      const propsPath = path.join(fixtureDir, 'gradle', 'wrapper', 'gradle-wrapper.properties');
+      let preferredPrefix = '';
+      if (fs.existsSync(propsPath)) {
+        const propsText = fs.readFileSync(propsPath, 'utf8');
+        const m = /gradle-([0-9][0-9A-Za-z._-]*)-(?:bin|all)\.zip/.exec(propsText);
+        if (m) {
+          preferredPrefix = `gradle-${m[1]}`;
+        }
+      }
+      if (fs.existsSync(distsRoot)) {
+        const distEntries = fs.readdirSync(distsRoot).sort().reverse();
+        const ordered = preferredPrefix
+          ? [
+              ...distEntries.filter((e) => e.startsWith(preferredPrefix)),
+              ...distEntries.filter((e) => !e.startsWith(preferredPrefix)),
+            ]
+          : distEntries;
+        const binName = process.platform === 'win32' ? 'gradle.bat' : 'gradle';
+        for (const distDir of ordered) {
+          const fullDist = path.join(distsRoot, distDir);
+          if (!fs.statSync(fullDist).isDirectory()) continue;
+          for (const hashDir of fs.readdirSync(fullDist)) {
+            const fullHash = path.join(fullDist, hashDir);
+            if (!fs.statSync(fullHash).isDirectory()) continue;
+            for (const sub of fs.readdirSync(fullHash)) {
+              const candidateHome = path.join(fullHash, sub);
+              if (fs.existsSync(path.join(candidateHome, 'bin', binName))) {
+                testSettings['kb.gradle.gradleHome'] = candidateHome;
+                break;
+              }
+            }
+            if (testSettings['kb.gradle.gradleHome']) break;
+          }
+          if (testSettings['kb.gradle.gradleHome']) break;
+        }
+      }
+    }
+  }
   fs.writeFileSync(
     path.join(userSettingsDir, 'settings.json'),
-    JSON.stringify(
-      {
-        'security.workspace.trust.enabled': false,
-        'telemetry.telemetryLevel': 'off',
-        'update.mode': 'none',
-        'kb.java.inlayHints.parameterNames': 'literals',
-      },
-      null,
-      2
-    )
+    JSON.stringify(testSettings, null, 2)
   );
 
   const reportPath = path.join(tempRoot, 'host-test-report.json');
@@ -113,7 +158,7 @@ async function runScenario(codeExe, scenario) {
     env: childEnv,
   });
 
-  const timeoutMs = Number(process.env.KB_VSCODE_HOST_TIMEOUT_MS ?? 120000);
+  const timeoutMs = Number(process.env.KB_VSCODE_HOST_TIMEOUT_MS ?? scenario.timeoutMs ?? 120000);
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
@@ -140,6 +185,11 @@ async function runScenario(codeExe, scenario) {
   }
   try {
     fs.rmSync(tempRoot, { recursive: true, force: true });
+    if (id === 'gradle-debug-restart') {
+      for (const rel of ['app-cli/build', 'app-lib/build']) {
+        fs.rmSync(path.join(fixtureDir, rel), { recursive: true, force: true });
+      }
+    }
   } catch {
     // ignore cleanup errors
   }

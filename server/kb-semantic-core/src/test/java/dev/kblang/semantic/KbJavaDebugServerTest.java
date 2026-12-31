@@ -1113,6 +1113,38 @@ class KbJavaDebugServerTest {
         assertEquals(expectedUri, enrichedBody.getAsJsonObject("source").get("path").getAsString());
     }
 
+    @Test
+    void disconnectClosesSingleSessionSocketCleanly() throws Exception {
+        WorkspaceIndex workspaceIndex = new WorkspaceIndex();
+        GlobalClassIndex globalClassIndex = new GlobalClassIndex();
+        JarSourceResolver jarSourceResolver = new JarSourceResolver(workspaceIndex);
+        JavaCompilerEngine compilerEngine =
+                new JavaCompilerEngine(workspaceIndex, jarSourceResolver, globalClassIndex);
+        KbJavaDebugServer server =
+                new KbJavaDebugServer(workspaceIndex, globalClassIndex, jarSourceResolver, compilerEngine);
+        int port = server.startDebugSession();
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(3000);
+            BufferedWriter writer = new BufferedWriter(
+                    new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+
+            sendDap(writer, 1, "initialize", new JsonObject());
+            JsonObject initResp = readDap(reader, "response", 1);
+            assertTrue(initResp.get("success").getAsBoolean(), initResp.toString());
+
+            JsonObject disconnectArgs = new JsonObject();
+            disconnectArgs.addProperty("terminateDebuggee", false);
+            sendDap(writer, 2, "disconnect", disconnectArgs);
+            JsonObject disconnectResp = readDap(reader, "response", 2);
+            assertTrue(disconnectResp.get("success").getAsBoolean(), disconnectResp.toString());
+
+            // Single-session DAP server must close the socket right after flushing disconnect response.
+            assertEquals(-1, reader.read(), "Expected clean EOF after disconnect response");
+        }
+    }
+
     private static JsonObject readDap(BufferedReader reader, String type, int requestSequence)
             throws Exception {
         return readDap(reader, type, requestSequence, null);

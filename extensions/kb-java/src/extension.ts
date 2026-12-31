@@ -33,6 +33,7 @@ import {
   GradleLaunchSessionAdapter,
   GradleMainLaunchPlan,
   GradleMainLaunchRequest,
+  GradleTaskDebugRequest,
   GradleTestLaunchRequest,
   KbGradleExtensionApi,
   KbMavenExtensionApi,
@@ -601,6 +602,27 @@ async function prepareGradleTestLaunch(
     return undefined;
   }
   return api.prepareTestLaunch(req);
+}
+
+async function prepareGradleTaskDebugLaunch(
+  req: GradleTaskDebugRequest
+): Promise<GradleMainLaunchPlan | undefined> {
+  const gradleExt =
+    vscode.extensions.getExtension<KbGradleExtensionApi>('kb423.kb-gradle');
+  if (!gradleExt) {
+    void vscode.window.showErrorMessage(
+      'KB Java: Debugging Gradle tasks requires the KB Gradle extension (kb423.kb-gradle) to be installed.'
+    );
+    return undefined;
+  }
+  const api = await gradleExt.activate();
+  if (!api || api.apiVersion < 1 || typeof api.prepareTaskDebugLaunch !== 'function') {
+    void vscode.window.showErrorMessage(
+      'KB Java: the installed KB Gradle extension does not support Gradle task debug launch plans. Update all KB extensions together.'
+    );
+    return undefined;
+  }
+  return api.prepareTaskDebugLaunch(req);
 }
 
 async function prepareMavenTestLaunch(
@@ -1301,6 +1323,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       if (
         config.__gradleLaunchRequest ||
         config.__gradleTestRequest ||
+        config.__gradleTaskDebugRequest ||
         config.__mavenTestRequest
       ) {
         const existingPlan = config.__gradleLaunchPlan as GradleMainLaunchPlan | undefined;
@@ -1314,6 +1337,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           } else if (config.__gradleTestRequest) {
             freshPlan = await prepareGradleTestLaunch(
               config.__gradleTestRequest as GradleTestLaunchRequest
+            );
+          } else if (config.__gradleTaskDebugRequest) {
+            freshPlan = await prepareGradleTaskDebugLaunch(
+              config.__gradleTaskDebugRequest as GradleTaskDebugRequest
             );
           } else if (config.__mavenTestRequest) {
             freshPlan = await prepareMavenTestLaunch(
@@ -1504,6 +1531,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
       const gradleTestReq = session.configuration.__gradleTestRequest as
         | GradleTestLaunchRequest
         | undefined;
+      const gradleTaskDebugReq = session.configuration.__gradleTaskDebugRequest as
+        | GradleTaskDebugRequest
+        | undefined;
       const mavenTestReq = session.configuration.__mavenTestRequest as
         | MavenTestLaunchRequest
         | undefined;
@@ -1517,6 +1547,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
           freshPlan = await prepareGradleMainLaunch(gradleReq);
         } else if (gradleTestReq) {
           freshPlan = await prepareGradleTestLaunch(gradleTestReq);
+        } else if (gradleTaskDebugReq) {
+          freshPlan = await prepareGradleTaskDebugLaunch(gradleTaskDebugReq);
         } else if (mavenTestReq) {
           freshPlan = await prepareMavenTestLaunch(mavenTestReq);
         }
@@ -1529,7 +1561,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
         markLaunchPlanConsumed(session.configuration.__planToken);
         return freshPlan;
       };
-      if (gradleReq || gradleTestReq || mavenTestReq) {
+      if (gradleReq || gradleTestReq || gradleTaskDebugReq || mavenTestReq) {
         const usable = isLaunchPlanUsable(gradlePlan, session.configuration.__planToken);
         if (!usable) {
           // Restart (Ctrl+Shift+F5) can invoke createDebugAdapterDescriptor directly without
@@ -1550,7 +1582,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KbWork
             gradlePlan,
             outputChannel,
             (fqn, fileName) => resolveWorkspaceSourcePath(pendingWorkspaces.values(), fqn, fileName),
-            gradleReq || gradleTestReq || mavenTestReq ? regeneratePlan : undefined
+            gradleReq || gradleTestReq || gradleTaskDebugReq || mavenTestReq
+              ? regeneratePlan
+              : undefined
           )
         );
       }

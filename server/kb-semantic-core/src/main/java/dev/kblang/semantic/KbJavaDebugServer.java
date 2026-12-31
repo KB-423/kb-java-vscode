@@ -109,7 +109,35 @@ public final class KbJavaDebugServer {
                         client.getInputStream(),
                         enrichedOut,
                         context
-                );
+                ) {
+                    @Override
+                    protected void dispatchRequest(com.microsoft.java.debug.core.protocol.Messages.Request request) {
+                        super.dispatchRequest(request);
+                        if ("disconnect".equals(request.command)) {
+                            stop();
+                            try {
+                                enrichedOut.flush();
+                            } catch (IOException ignored) {
+                                // Peer may already have closed the stream.
+                            }
+                            try {
+                                client.shutdownOutput();
+                            } catch (IOException ignored) {
+                                // Peer may already have closed the output half.
+                            }
+                            try {
+                                client.shutdownInput();
+                            } catch (IOException ignored) {
+                                // Peer may already have closed the input half.
+                            }
+                            try {
+                                client.close();
+                            } catch (IOException ignored) {
+                                // Peer may already have closed the socket.
+                            }
+                        }
+                    }
+                };
                 protocolServer.run();
             } catch (Exception e) {
                 System.err.println("[kb-java-debug] Debug session ended: " + e.getMessage());

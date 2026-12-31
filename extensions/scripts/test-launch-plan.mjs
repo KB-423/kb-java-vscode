@@ -118,7 +118,7 @@ try {
     return originalLoad.call(this, request, parent, isMain);
   };
 
-  const { prepareMainLaunch, prepareTestLaunch } = nodeRequire(bundledFile);
+  const { prepareMainLaunch, prepareTestLaunch, prepareTaskDebugLaunch } = nodeRequire(bundledFile);
   const runnerHelpers = {
     resolveGradleExecutable: () => 'gradlew',
     buildGradleEnv: () => ({ JAVA_HOME: '/opt/jdk-21', PATH: '/usr/bin' }),
@@ -184,6 +184,29 @@ try {
   }
   fs.unlinkSync(testPlan.initScriptPath);
   console.log('[test] Gradle test launch plan generated successfully');
+
+  const taskPlan = await prepareTaskDebugLaunch(
+    {
+      projectRoot: path.join(tempDir, 'project'),
+      moduleRootDir: path.join(tempDir, 'project', 'mod-a'),
+      projectName: 'mod-a',
+      taskName: 'run',
+      taskPath: ':mod-a:run',
+    },
+    runnerHelpers
+  );
+  if (!taskPlan.debugPort || taskPlan.debugPort <= 0) {
+    throw new Error('Gradle task debug launch plan did not allocate a JDWP port');
+  }
+  if (taskPlan.args[0] !== ':mod-a:run' || !taskPlan.initScriptPath || !fs.existsSync(taskPlan.initScriptPath)) {
+    throw new Error(`Unexpected Gradle task debug plan: ${JSON.stringify(taskPlan)}`);
+  }
+  const taskInitContent = fs.readFileSync(taskPlan.initScriptPath, 'utf8');
+  if (!taskInitContent.includes(`address=127.0.0.1:${taskPlan.debugPort}`)) {
+    throw new Error('Gradle task debug init script missing JDWP debug port');
+  }
+  fs.unlinkSync(taskPlan.initScriptPath);
+  console.log('[test] Gradle task debug launch plan generated successfully');
 
   const { GradleLaunchSessionAdapter } = nodeRequire(adapterBundleFile);
   const events = [];
@@ -326,203 +349,379 @@ try {
   );
   console.log('[test] integratedTerminal stays open on runtime crash and spawn error with full error output');
 
-  // Verify two-step DAP supportsRestartRequest:
-  // Step 1 tears down old process + child session + initScript BEFORE Step 2 prepareRestartPlan() runs,
-  // reuses the same integratedTerminal without emitting terminated, and forwards evaluate/completions to new child.
+  // Verify two-step DAP supportsRestartRequest WITHOUT ever calling stopDebugging(child)
+  // on a lifecycleManagedByParent: true child session (which would boomerang to parent.disconnect()).
   {
-    const initScript1 = path.join(tempDir, 'restart-init-1.gradle');
-    const initScript2 = path.join(tempDir, 'restart-init-2.gradle');
-    fs.writeFileSync(initScript1, '// init 1');
-    fs.writeFileSync(initScript2, '// init 2');
-
-    let createTerminalCount = 0;
-    let sharedPty;
-    let terminalOutput = '';
-    const eventsOrder = [];
-    const childConsoleModes = [];
-    let childSeq = 0;
-    let startedChildCount = 0;
-
-    globalThis.__onMockCreateTerminal = (opts) => {
-      createTerminalCount++;
-      sharedPty = opts.pty;
-      sharedPty.onDidWrite((chunk) => {
-        terminalOutput += chunk;
-      });
-      return { show() {}, dispose() {} };
-    };
-    globalThis.__onMockStartDebugging = async (_folder, config, opts) => {
-      childConsoleModes.push(opts?.consoleMode);
-      const id = `child-${++childSeq}`;
-      const childSession = {
-        id,
-        name: config.name,
-        parentSession: opts?.parentSession,
-        customRequest: async (command, args) => {
-          if (command === 'evaluate') {
-            return { result: `eval(${id}):${args?.expression}`, variablesReference: 0 };
-          }
-          if (command === 'completions') {
-            return { targets: [{ label: `comp_${id}`, type: 'field' }] };
-          }
-          return {};
-        },
-      };
-      setTimeout(() => {
-        startDebugSessionEmitter.fire(childSession);
-        startedChildCount++;
-      }, 10);
-      return true;
-    };
-    globalThis.__onMockStopDebugging = async (child) => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      eventsOrder.push(`${child.id}-terminated`);
-      terminateDebugSessionEmitter.fire(child);
-      return true;
-    };
-
-    const restartSession = { id: 'restart-parent', workspaceFolder: undefined, configuration: {} };
-    const restartEvents = [];
-    let prepareCalls = 0;
-    const restartAdapter = new GradleLaunchSessionAdapter(
-      restartSession,
-      {
-        title: 'Debug RestartDemo (Gradle)',
-        command: process.execPath,
-        args: [
-          '-e',
-          'console.log("Listening for transport dt_socket at address: 127.0.0.1:50001"); console.log("RUN_1_ALIVE"); setInterval(() => {}, 1000);',
-        ],
-        cwd: tempDir,
-        env: {},
-        debugPort: 50001,
-        initScriptPath: initScript1,
-        mainClass: 'demo.RestartDemo',
-        projectName: 'restart-mod',
-        consoleMode: 'integratedTerminal',
-        noDebug: false,
-      },
-      { append() {}, appendLine() {}, show() {} },
-      undefined,
-      async () => {
-        prepareCalls++;
-        eventsOrder.push('prepare-restart-plan');
-        if (fs.existsSync(initScript1)) {
-          throw new Error('Old initScript1 must be cleaned up before prepareRestartPlan runs');
-        }
-        return {
-          title: 'Debug RestartDemo (Gradle)',
-          command: process.execPath,
-          args: [
-            '-e',
-            'console.log("Listening for transport dt_socket at address: 127.0.0.1:50002"); console.log("RUN_2_ALIVE"); setInterval(() => {}, 1000);',
-          ],
-          cwd: tempDir,
-          env: {},
-          debugPort: 50002,
-          initScriptPath: initScript2,
-          mainClass: 'demo.RestartDemo',
-          projectName: 'restart-mod',
-          consoleMode: 'integratedTerminal',
-          noDebug: false,
-        };
-      }
-    );
-
-    const waitFor = async (pred, label, timeoutMs = 3000) => {
+    const waitFor = async (pred, label, outputRef = () => '', timeoutMs = 4000) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         if (pred()) return;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      throw new Error(`Timed out waiting for ${label}. terminalOutput:\n${terminalOutput}`);
+      throw new Error(`Timed out waiting for ${label}. terminalOutput:\n${outputRef()}`);
     };
 
-    try {
-      restartAdapter.onDidSendMessage((msg) => restartEvents.push(msg));
-      restartAdapter.handleMessage({ seq: 1, type: 'request', command: 'initialize' });
-      const initResp = restartEvents.find((e) => e.type === 'response' && e.command === 'initialize');
-      if (
-        !initResp?.body?.supportsRestartRequest ||
-        !initResp?.body?.supportsCompletionsRequest ||
-        !initResp?.body?.supportsEvaluateForHovers
-      ) {
-        throw new Error(`Unexpected initialize capabilities: ${JSON.stringify(initResp?.body)}`);
-      }
+    const runTwoStepRestartScenario = async ({ scenarioName, childBehavior }) => {
+      const initScript1 = path.join(tempDir, `restart-${scenarioName}-init-1.gradle`);
+      const initScript2 = path.join(tempDir, `restart-${scenarioName}-init-2.gradle`);
+      fs.writeFileSync(initScript1, '// init 1');
+      fs.writeFileSync(initScript2, '// init 2');
 
-      restartAdapter.handleMessage({ seq: 2, type: 'request', command: 'launch' });
-      sharedPty.open();
-      await waitFor(() => terminalOutput.includes('RUN_1_ALIVE') && startedChildCount === 1, 'Run 1 alive + child-1');
+      let createTerminalCount = 0;
+      let sharedPty;
+      let terminalOutput = '';
+      const eventsOrder = [];
+      const childConsoleModes = [];
+      const directDisconnects = [];
+      let childSeq = 0;
+      let startedChildCount = 0;
+      let stopDebuggingCalledOnChild = false;
+      const childSessions = new Map();
 
-      restartAdapter.handleMessage({ seq: 3, type: 'request', command: 'restart' });
-      await waitFor(
-        () => restartEvents.some((e) => e.type === 'response' && e.command === 'restart'),
-        'restart response'
+      const restartSession = { id: `restart-parent-${scenarioName}`, workspaceFolder: undefined, configuration: {} };
+      const restartEvents = [];
+      let prepareCalls = 0;
+      const restartAdapter = new GradleLaunchSessionAdapter(
+        restartSession,
+        {
+          title: 'Debug RestartDemo (Gradle)',
+          command: process.execPath,
+          args: [
+            '-e',
+            'console.log("Listening for transport dt_socket at address: 127.0.0.1:50001"); console.log("RUN_1_ALIVE"); setInterval(() => {}, 1000);',
+          ],
+          cwd: tempDir,
+          env: {},
+          debugPort: 50001,
+          initScriptPath: initScript1,
+          mainClass: 'demo.RestartDemo',
+          projectName: 'restart-mod',
+          consoleMode: 'integratedTerminal',
+          noDebug: false,
+        },
+        { append() {}, appendLine() {}, show() {} },
+        undefined,
+        async () => {
+          prepareCalls++;
+          eventsOrder.push('prepare-restart-plan');
+          if (fs.existsSync(initScript1)) {
+            throw new Error(`[${scenarioName}] Old initScript1 must be cleaned up before prepareRestartPlan runs`);
+          }
+          return {
+            title: 'Debug RestartDemo (Gradle)',
+            command: process.execPath,
+            args: [
+              '-e',
+              'console.log("Listening for transport dt_socket at address: 127.0.0.1:50002"); console.log("RUN_2_ALIVE"); setInterval(() => {}, 1000);',
+            ],
+            cwd: tempDir,
+            env: {},
+            debugPort: 50002,
+            initScriptPath: initScript2,
+            mainClass: 'demo.RestartDemo',
+            projectName: 'restart-mod',
+            consoleMode: 'integratedTerminal',
+            noDebug: false,
+          };
+        }
       );
-      const restartResp = restartEvents.find((e) => e.type === 'response' && e.command === 'restart');
-      if (!restartResp?.success) {
-        throw new Error(`Restart failed: ${JSON.stringify(restartResp)}`);
-      }
-      await waitFor(() => terminalOutput.includes('RUN_2_ALIVE') && startedChildCount === 2, 'Run 2 alive + child-2');
 
-      if (prepareCalls !== 1) {
-        throw new Error(`Expected prepareRestartPlan to run once, got ${prepareCalls}`);
-      }
-      if (eventsOrder[0] !== 'child-1-terminated' || eventsOrder[1] !== 'prepare-restart-plan') {
-        throw new Error(`Expected teardown before prepareRestartPlan, got order: ${JSON.stringify(eventsOrder)}`);
-      }
-      if (createTerminalCount !== 1) {
-        throw new Error(`Expected single reused terminal across restart, got ${createTerminalCount}`);
-      }
-      if (restartEvents.some((e) => e.type === 'event' && e.event === 'terminated')) {
-        throw new Error('Two-step in-place restart must not emit terminated event');
-      }
-      if (!childConsoleModes.every((m) => m === 0)) {
-        throw new Error(`Expected Separate (0) consoleMode for Java attach sessions, got ${JSON.stringify(childConsoleModes)}`);
-      }
+      globalThis.__onMockCreateTerminal = (opts) => {
+        createTerminalCount++;
+        sharedPty = opts.pty;
+        sharedPty.onDidWrite((chunk) => {
+          terminalOutput += chunk;
+        });
+        return { show() {}, dispose() {} };
+      };
+      globalThis.__onMockStartDebugging = async (_folder, config, opts) => {
+        childConsoleModes.push(opts?.consoleMode);
+        const id = `child-${scenarioName}-${++childSeq}`;
+        const childSession = {
+          id,
+          name: config.name,
+          parentSession: opts?.parentSession,
+          lifecycleManagedByParent: Boolean(opts?.lifecycleManagedByParent),
+          configuration: { ...config },
+          customRequest: async (command, args) => {
+            if (command === 'disconnect') {
+              directDisconnects.push({ id, args });
+              eventsOrder.push(`${id}-direct-disconnect`);
+              setTimeout(() => {
+                eventsOrder.push(`${id}-terminated`);
+                terminateDebugSessionEmitter.fire(childSession);
+              }, 20);
+              return {};
+            }
+            if (command === 'evaluate') {
+              return { result: `eval(${id}):${args?.expression}`, variablesReference: 0 };
+            }
+            if (command === 'completions') {
+              return { targets: [{ label: `comp_${id}`, type: 'field' }] };
+            }
+            return {};
+          },
+        };
+        childSessions.set(id, childSession);
+        setTimeout(() => {
+          startDebugSessionEmitter.fire(childSession);
+          startedChildCount++;
+        }, 10);
+        return true;
+      };
+      // Faithfully simulate VS Code's lifecycleManagedByParent boomerang!
+      globalThis.__onMockStopDebugging = async (target) => {
+        if (target?.lifecycleManagedByParent && target?.parentSession?.id === restartSession.id) {
+          stopDebuggingCalledOnChild = true;
+          restartAdapter.handleMessage({ seq: 999, type: 'request', command: 'disconnect' });
+          throw new Error(
+            `[${scenarioName}] Regression: stopDebugging() must NEVER be called on a lifecycleManagedByParent child session`
+          );
+        }
+        return true;
+      };
 
-      // Forward evaluate & completions to child-2
-      restartAdapter.handleMessage({
-        seq: 4,
-        type: 'request',
-        command: 'evaluate',
-        arguments: { expression: '1+1' },
-      });
-      restartAdapter.handleMessage({
-        seq: 5,
-        type: 'request',
-        command: 'completions',
-        arguments: { text: 'c', column: 2 },
-      });
-      await waitFor(
-        () =>
-          restartEvents.some((e) => e.type === 'response' && e.command === 'evaluate') &&
-          restartEvents.some((e) => e.type === 'response' && e.command === 'completions'),
-        'evaluate & completions forwarding'
+      try {
+        restartAdapter.onDidSendMessage((msg) => restartEvents.push(msg));
+        restartAdapter.handleMessage({ seq: 1, type: 'request', command: 'initialize' });
+        const initResp = restartEvents.find((e) => e.type === 'response' && e.command === 'initialize');
+        if (
+          !initResp?.body?.supportsRestartRequest ||
+          !initResp?.body?.supportsCompletionsRequest ||
+          !initResp?.body?.supportsEvaluateForHovers
+        ) {
+          throw new Error(`[${scenarioName}] Unexpected initialize capabilities: ${JSON.stringify(initResp?.body)}`);
+        }
+
+        restartAdapter.handleMessage({ seq: 2, type: 'request', command: 'launch' });
+        sharedPty.open();
+        await waitFor(
+          () => terminalOutput.includes('RUN_1_ALIVE') && startedChildCount === 1,
+          `${scenarioName} Run 1 alive + child-1`,
+          () => terminalOutput
+        );
+
+        const firstChild = childSessions.get(`child-${scenarioName}-1`);
+        if (childBehavior === 'natural-exit') {
+          // Simulate JVM VMDisconnectEvent terminating child-1 naturally shortly after restart starts.
+          setTimeout(() => {
+            eventsOrder.push(`${firstChild.id}-terminated`);
+            terminateDebugSessionEmitter.fire(firstChild);
+          }, 80);
+        }
+
+        restartAdapter.handleMessage({ seq: 3, type: 'request', command: 'restart' });
+        await waitFor(
+          () => restartEvents.some((e) => e.type === 'response' && e.command === 'restart'),
+          `${scenarioName} restart response`,
+          () => terminalOutput
+        );
+        const restartResp = restartEvents.find((e) => e.type === 'response' && e.command === 'restart');
+        if (!restartResp?.success) {
+          throw new Error(`[${scenarioName}] Restart failed: ${JSON.stringify(restartResp)}`);
+        }
+        await waitFor(
+          () => terminalOutput.includes('RUN_2_ALIVE') && startedChildCount === 2,
+          `${scenarioName} Run 2 alive + child-2`,
+          () => terminalOutput
+        );
+
+        if (stopDebuggingCalledOnChild) {
+          throw new Error(`[${scenarioName}] stopDebugging was called on child session`);
+        }
+        if (prepareCalls !== 1) {
+          throw new Error(`[${scenarioName}] Expected prepareRestartPlan to run once, got ${prepareCalls}`);
+        }
+        if (childBehavior === 'lingering-child' && directDisconnects.length !== 1) {
+          throw new Error(
+            `[${scenarioName}] Expected direct customRequest('disconnect') on lingering child, got ${JSON.stringify(directDisconnects)}`
+          );
+        }
+        if (childBehavior === 'lingering-child' && directDisconnects[0]?.args?.terminateDebuggee !== false) {
+          throw new Error(`[${scenarioName}] Expected terminateDebuggee: false on direct disconnect`);
+        }
+        const termIdx = eventsOrder.indexOf(`${firstChild.id}-terminated`);
+        const prepIdx = eventsOrder.indexOf('prepare-restart-plan');
+        if (termIdx < 0 || prepIdx < 0 || termIdx >= prepIdx) {
+          throw new Error(`[${scenarioName}] Expected teardown before prepareRestartPlan, got order: ${JSON.stringify(eventsOrder)}`);
+        }
+        if (createTerminalCount !== 1) {
+          throw new Error(`[${scenarioName}] Expected single reused terminal across restart, got ${createTerminalCount}`);
+        }
+        if (restartEvents.some((e) => e.type === 'event' && e.event === 'terminated')) {
+          throw new Error(`[${scenarioName}] Two-step in-place restart must not emit terminated event`);
+        }
+        if (!childConsoleModes.every((m) => m === 0)) {
+          throw new Error(`[${scenarioName}] Expected Separate (0) consoleMode for Java attach sessions, got ${JSON.stringify(childConsoleModes)}`);
+        }
+
+        // Forward evaluate & completions to child-2
+        const secondChildId = `child-${scenarioName}-2`;
+        restartAdapter.handleMessage({
+          seq: 4,
+          type: 'request',
+          command: 'evaluate',
+          arguments: { expression: '1+1' },
+        });
+        restartAdapter.handleMessage({
+          seq: 5,
+          type: 'request',
+          command: 'completions',
+          arguments: { text: 'c', column: 2 },
+        });
+        await waitFor(
+          () =>
+            restartEvents.some((e) => e.type === 'response' && e.command === 'evaluate') &&
+            restartEvents.some((e) => e.type === 'response' && e.command === 'completions'),
+          `${scenarioName} evaluate & completions forwarding`,
+          () => terminalOutput
+        );
+        const evalResp = restartEvents.find((e) => e.type === 'response' && e.command === 'evaluate');
+        const compResp = restartEvents.find((e) => e.type === 'response' && e.command === 'completions');
+        if (evalResp?.body?.result !== `eval(${secondChildId}):1+1`) {
+          throw new Error(`[${scenarioName}] Unexpected forwarded evaluate result: ${JSON.stringify(evalResp)}`);
+        }
+        if (compResp?.body?.targets?.[0]?.label !== `comp_${secondChildId}`) {
+          throw new Error(`[${scenarioName}] Unexpected forwarded completions result: ${JSON.stringify(compResp)}`);
+        }
+
+        restartAdapter.handleMessage({ seq: 6, type: 'request', command: 'terminate' });
+        await waitFor(
+          () => restartEvents.some((e) => e.type === 'event' && e.event === 'terminated'),
+          `${scenarioName} final terminate`,
+          () => terminalOutput
+        );
+        restartAdapter.dispose();
+        sharedPty.close();
+      } finally {
+        delete globalThis.__onMockCreateTerminal;
+        delete globalThis.__onMockStartDebugging;
+        delete globalThis.__onMockStopDebugging;
+      }
+    };
+
+    await runTwoStepRestartScenario({ scenarioName: 'natural-exit', childBehavior: 'natural-exit' });
+    await runTwoStepRestartScenario({ scenarioName: 'lingering-child', childBehavior: 'lingering-child' });
+
+    // Scenario C: attach-window race + late old-child termination must NOT kill generation 2.
+    {
+      let sharedPty;
+      let terminalOutput = '';
+      let resolveGen1Attach;
+      let attachCalls = 0;
+      let gen2Child;
+      const raceEvents = [];
+      const raceParent = { id: 'race-parent', workspaceFolder: undefined, configuration: {} };
+      const raceAdapter = new GradleLaunchSessionAdapter(
+        raceParent,
+        {
+          title: 'Debug RaceDemo (Gradle)',
+          command: process.execPath,
+          args: [
+            '-e',
+            'console.log("Listening for transport dt_socket at address: 127.0.0.1:50011"); console.log("RACE_1"); setInterval(() => {}, 1000);',
+          ],
+          cwd: tempDir,
+          env: {},
+          debugPort: 50011,
+          initScriptPath: '',
+          mainClass: 'demo.RaceDemo',
+          projectName: 'race-mod',
+          consoleMode: 'integratedTerminal',
+          noDebug: false,
+        },
+        { append() {}, appendLine() {}, show() {} },
+        undefined,
+        async () => ({
+          title: 'Debug RaceDemo (Gradle)',
+          command: process.execPath,
+          args: [
+            '-e',
+            'console.log("Listening for transport dt_socket at address: 127.0.0.1:50012"); console.log("RACE_2"); setInterval(() => {}, 1000);',
+          ],
+          cwd: tempDir,
+          env: {},
+          debugPort: 50012,
+          initScriptPath: '',
+          mainClass: 'demo.RaceDemo',
+          projectName: 'race-mod',
+          consoleMode: 'integratedTerminal',
+          noDebug: false,
+        })
       );
-      const evalResp = restartEvents.find((e) => e.type === 'response' && e.command === 'evaluate');
-      const compResp = restartEvents.find((e) => e.type === 'response' && e.command === 'completions');
-      if (evalResp?.body?.result !== 'eval(child-2):1+1') {
-        throw new Error(`Unexpected forwarded evaluate result: ${JSON.stringify(evalResp)}`);
-      }
-      if (compResp?.body?.targets?.[0]?.label !== 'comp_child-2') {
-        throw new Error(`Unexpected forwarded completions result: ${JSON.stringify(compResp)}`);
-      }
 
-      restartAdapter.handleMessage({ seq: 6, type: 'request', command: 'terminate' });
-      await waitFor(
-        () => restartEvents.some((e) => e.type === 'event' && e.event === 'terminated'),
-        'final terminate'
-      );
-      restartAdapter.dispose();
-      sharedPty.close();
-    } finally {
-      delete globalThis.__onMockCreateTerminal;
-      delete globalThis.__onMockStartDebugging;
-      delete globalThis.__onMockStopDebugging;
+      globalThis.__onMockCreateTerminal = (opts) => {
+        sharedPty = opts.pty;
+        sharedPty.onDidWrite((chunk) => {
+          terminalOutput += chunk;
+        });
+        return { show() {}, dispose() {} };
+      };
+      globalThis.__onMockStartDebugging = async (_folder, config, opts) => {
+        attachCalls++;
+        if (attachCalls === 1) {
+          // Hang gen-1 attach until gen-2 is already running, then return false!
+          return new Promise((resolve) => {
+            resolveGen1Attach = resolve;
+          });
+        }
+        gen2Child = {
+          id: 'race-child-2',
+          name: config.name,
+          parentSession: opts?.parentSession,
+          lifecycleManagedByParent: Boolean(opts?.lifecycleManagedByParent),
+          configuration: { ...config },
+          customRequest: async () => ({}),
+        };
+        setTimeout(() => startDebugSessionEmitter.fire(gen2Child), 10);
+        return true;
+      };
+      globalThis.__onMockStopDebugging = async () => {
+        throw new Error('stopDebugging must not be called on child during generation race test');
+      };
+
+      try {
+        raceAdapter.onDidSendMessage((msg) => raceEvents.push(msg));
+        raceAdapter.handleMessage({ seq: 1, type: 'request', command: 'initialize' });
+        raceAdapter.handleMessage({ seq: 2, type: 'request', command: 'launch' });
+        sharedPty.open();
+        await waitFor(() => typeof resolveGen1Attach === 'function', 'gen-1 attach pending', () => terminalOutput);
+
+        raceAdapter.handleMessage({ seq: 3, type: 'request', command: 'restart' });
+        await waitFor(
+          () => Boolean(gen2Child) && terminalOutput.includes('RACE_2'),
+          'gen-2 running',
+          () => terminalOutput
+        );
+
+        // Now gen-1 attach fails late AND a late terminated event for gen-1 arrives.
+        resolveGen1Attach(false);
+        terminateDebugSessionEmitter.fire({
+          id: 'race-child-1',
+          parentSession: raceParent,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        if (raceEvents.some((e) => e.type === 'event' && e.event === 'terminated')) {
+          throw new Error('Stale gen-1 attach failure or late termination must NOT terminate gen-2 session');
+        }
+
+        raceAdapter.handleMessage({ seq: 4, type: 'request', command: 'terminate' });
+        await waitFor(
+          () => raceEvents.some((e) => e.type === 'event' && e.event === 'terminated'),
+          'race final terminate',
+          () => terminalOutput
+        );
+        raceAdapter.dispose();
+        sharedPty.close();
+      } finally {
+        delete globalThis.__onMockCreateTerminal;
+        delete globalThis.__onMockStartDebugging;
+        delete globalThis.__onMockStopDebugging;
+      }
     }
   }
-  console.log('[test] two-step supportsRestartRequest (teardown barrier -> relaunch in same terminal) & evaluate/completions forwarding passed');
+  console.log('[test] two-step supportsRestartRequest (natural exit, lingering direct disconnect, generation race) & evaluate/completions forwarding passed');
 
   // Verify reusable integratedTerminal dynamic activeOwner routing (stdin + Ctrl+C) and multi-session isolation
   {

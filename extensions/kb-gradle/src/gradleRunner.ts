@@ -90,8 +90,6 @@ interface PendingInlineRun {
 }
 
 const pendingInlineRuns = new Map<string, PendingInlineRun>();
-const MAX_PENDING_INLINE_RUNS = 32;
-let inlineRunCounter = 0;
 
 function killProcessTreeAndWait(proc: cp.ChildProcess | undefined, timeoutMs = 3000): Promise<void> {
   const pid = proc?.pid;
@@ -467,6 +465,7 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
   private seq = 1;
   private proc: cp.ChildProcess | undefined;
   private disposed = false;
+  private restarting = false;
   private terminatedSent = false;
   private stopPromise: Promise<void> | undefined;
 
@@ -479,12 +478,18 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
     }
     switch (req.command) {
       case 'initialize':
-        this.sendResponse(req, { supportsTerminateRequest: true });
+        this.sendResponse(req, {
+          supportsTerminateRequest: true,
+          supportsRestartRequest: true,
+        });
         this.sendEvent('initialized');
         break;
       case 'launch':
         this.sendResponse(req, {});
         this.startGradleProcess();
+        break;
+      case 'restart':
+        void this.handleRestart(req);
         break;
       case 'configurationDone':
       case 'threads':
@@ -500,6 +505,46 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
         this.sendResponse(req, {});
         break;
     }
+  }
+
+  private async handleRestart(req: { seq?: number; command?: string }): Promise<void> {
+    if (this.disposed) {
+      this.sendResponse(req, {});
+      return;
+    }
+    if (this.restarting) {
+      this.sendEmitter.fire({
+        seq: this.seq++,
+        type: 'response',
+        request_seq: req.seq ?? 0,
+        success: false,
+        command: req.command ?? '',
+        message: 'Restart is already in progress.',
+      });
+      return;
+    }
+    this.restarting = true;
+    const oldProc = this.proc;
+    this.proc = undefined;
+    await killProcessTreeAndWait(oldProc);
+    if (this.disposed) {
+      this.restarting = false;
+      this.sendResponse(req, {});
+      return;
+    }
+    if (this.spec.initScriptPath && !fs.existsSync(this.spec.initScriptPath) && this.spec.initScriptContent) {
+      try {
+        fs.writeFileSync(this.spec.initScriptPath, this.spec.initScriptContent, 'utf8');
+      } catch {
+        // ignore; Gradle will surface a clear error if the script cannot be recreated
+      }
+    }
+    this.stopPromise = undefined;
+    this.terminatedSent = false;
+    this.restarting = false;
+    this.emitOutput('console', '\n[KB Gradle] Restarting...\n');
+    this.startGradleProcess();
+    this.sendResponse(req, {});
   }
 
   private async handleStopRequest(
@@ -518,6 +563,7 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
       return this.stopPromise;
     }
     const owned = this.proc;
+    this.proc = undefined;
     this.stopPromise = (async () => {
       await killProcessTreeAndWait(owned);
       safeUnlink(this.spec.initScriptPath);
@@ -548,11 +594,17 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
       this.emitOutput('stderr', chunk.toString('utf8'));
     });
     child.on('error', (err) => {
+      if (this.restarting || this.proc !== child) {
+        return;
+      }
       this.emitOutput('stderr', `[KB Gradle] Failed to start Gradle: ${err.message}\n`);
       safeUnlink(this.spec.initScriptPath);
       this.emitTerminatedOnce();
     });
     child.on('exit', (code, signal) => {
+      if (this.restarting || this.proc !== child) {
+        return;
+      }
       safeUnlink(this.spec.initScriptPath);
       this.emitOutput(
         'console',
@@ -600,252 +652,6 @@ class GradleInlineRunDebugAdapter implements vscode.DebugAdapter {
   }
 }
 
-function createGradlePtyTerminal(
-  title: string,
-  exe: string,
-  args: string[],
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  initScriptPath: string,
-  onOutputChunk?: (text: string) => void,
-  onExitBeforeAttach?: (code: number | null) => void
-): { terminal: vscode.Terminal; getProcess: () => cp.ChildProcess | undefined } {
-  const writeEmitter = new vscode.EventEmitter<string>();
-  const closeEmitter = new vscode.EventEmitter<number | void>();
-  let proc: cp.ChildProcess | undefined;
-
-  const pty: vscode.Pseudoterminal = {
-    onDidWrite: writeEmitter.event,
-    onDidClose: closeEmitter.event,
-    open: () => {
-      writeEmitter.fire(`\x1b[36m[KB Gradle] > ${exe} ${args.join(' ')}\x1b[0m\r\n`);
-      proc = spawnGradleProcess(exe, args, {
-        cwd,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      proc.stdout?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        onOutputChunk?.(text);
-        writeEmitter.fire(text.replace(/\r?\n/g, '\r\n'));
-      });
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        onOutputChunk?.(text);
-        writeEmitter.fire(text.replace(/\r?\n/g, '\r\n'));
-      });
-      proc.on('error', (err) => {
-        writeEmitter.fire(`\x1b[31m[KB Gradle] Failed to start: ${err.message}\x1b[0m\r\n`);
-        safeUnlink(initScriptPath);
-        onExitBeforeAttach?.(1);
-      });
-      proc.on('exit', (code) => {
-        safeUnlink(initScriptPath);
-        writeEmitter.fire(`\r\n\x1b[36m[KB Gradle] Process exited with code ${code ?? 0}\x1b[0m\r\n`);
-        onExitBeforeAttach?.(code);
-      });
-    },
-    close: () => {
-      killProcessTree(proc);
-      safeUnlink(initScriptPath);
-      writeEmitter.dispose();
-      closeEmitter.dispose();
-    },
-    handleInput: (data: string) => {
-      if (data === '\u0003') {
-        // Ctrl+C
-        writeEmitter.fire('^C\r\n');
-        killProcessTree(proc);
-        return;
-      }
-      if (proc && proc.stdin && !proc.killed) {
-        proc.stdin.write(data);
-        writeEmitter.fire(data === '\r' ? '\r\n' : data);
-      }
-    },
-  };
-
-  const terminal = vscode.window.createTerminal({ name: title, pty });
-  terminal.show(true);
-  return { terminal, getProcess: () => proc };
-}
-
-async function launchGradleDebugSession(opts: {
-  title: string;
-  exe: string;
-  args: string[];
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-  initScriptPath: string;
-  debugPort: number;
-  consoleMode: string;
-  folder?: vscode.WorkspaceFolder;
-  projectName?: string;
-  output: vscode.OutputChannel;
-}): Promise<boolean> {
-  const jdwpPattern = new RegExp(`Listening for transport dt_socket at address:\\s*(?:127\\.0\\.0\\.1:)?${opts.debugPort}`);
-  const useTerminal = opts.consoleMode === 'integratedTerminal' || opts.consoleMode === 'externalTerminal';
-
-  let attached = false;
-  let attachSessionId: string | undefined;
-  let earlyLines: string[] = [];
-  let recentText = '';
-  let childProc: cp.ChildProcess | undefined;
-
-  const triggerAttach = async (): Promise<void> => {
-    if (attached) {
-      return;
-    }
-    attached = true;
-    const attachConfig: vscode.DebugConfiguration = {
-      type: 'java',
-      name: opts.title,
-      request: 'attach',
-      hostName: '127.0.0.1',
-      port: opts.debugPort,
-      projectName: opts.projectName,
-    };
-
-    const startListener = vscode.debug.onDidStartDebugSession((s) => {
-      if (s.name === opts.title && s.configuration.port === opts.debugPort) {
-        attachSessionId = s.id;
-        startListener.dispose();
-        if (!useTerminal && earlyLines.length > 0) {
-          for (const line of earlyLines) {
-            vscode.debug.activeDebugConsole.append(line);
-          }
-          earlyLines = [];
-        }
-      }
-    });
-
-    const termListener = vscode.debug.onDidTerminateDebugSession((s) => {
-      if ((attachSessionId && s.id === attachSessionId) || (s.name === opts.title && s.configuration.port === opts.debugPort)) {
-        termListener.dispose();
-        killProcessTree(childProc);
-        safeUnlink(opts.initScriptPath);
-      }
-    });
-
-    const started = await vscode.debug.startDebugging(opts.folder, attachConfig);
-    if (!started) {
-      startListener.dispose();
-      termListener.dispose();
-      killProcessTree(childProc);
-      safeUnlink(opts.initScriptPath);
-      void vscode.window.showErrorMessage(`KB Gradle Debug: failed to attach debugger on port ${opts.debugPort}.`);
-    }
-  };
-
-  if (useTerminal) {
-    let resolved = false;
-    let resolveReady: ((ok: boolean) => void) | undefined;
-    const readyPromise = new Promise<boolean>((r) => {
-      resolveReady = r;
-    });
-
-    const handle = createGradlePtyTerminal(
-      opts.title,
-      opts.exe,
-      opts.args,
-      opts.cwd,
-      opts.env,
-      opts.initScriptPath,
-      (text) => {
-        if (!attached) {
-          recentText = (recentText + text).slice(-512);
-          if (jdwpPattern.test(recentText)) {
-            childProc = handle.getProcess();
-            void triggerAttach();
-            if (!resolved) {
-              resolved = true;
-              resolveReady?.(true);
-            }
-          }
-        }
-      },
-      (code) => {
-        if (!attached && !resolved) {
-          resolved = true;
-          void vscode.window.showErrorMessage(
-            `KB Gradle Debug: Gradle exited (code ${code ?? 'unknown'}) before JDWP started. Check terminal output.`
-          );
-          resolveReady?.(false);
-        }
-      }
-    );
-    return readyPromise;
-  }
-
-  // internalConsole mode: stream Gradle stdout/stderr into Debug Console once attached
-  return vscode.window.withProgress(
-    {
-      location: vscode.ProgressLocation.Notification,
-      title: `KB Gradle: Starting ${opts.title}...`,
-      cancellable: true,
-    },
-    (_progress, token) =>
-      new Promise<boolean>((resolve) => {
-        let settled = false;
-        const finish = (ok: boolean): void => {
-          if (!settled) {
-            settled = true;
-            resolve(ok);
-          }
-        };
-
-        opts.output.appendLine(`\n[KB Gradle Debug] > ${opts.exe} ${opts.args.join(' ')}`);
-        const child = spawnGradleProcess(opts.exe, opts.args, {
-          cwd: opts.cwd,
-          env: opts.env,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        childProc = child;
-
-        token.onCancellationRequested(() => {
-          killProcessTree(child);
-          safeUnlink(opts.initScriptPath);
-          finish(false);
-        });
-
-        const handleChunk = (chunk: Buffer): void => {
-          const text = chunk.toString('utf8');
-          if (attached && attachSessionId) {
-            vscode.debug.activeDebugConsole.append(text);
-          } else {
-            earlyLines.push(text);
-            opts.output.append(text);
-          }
-          if (!attached) {
-            recentText = (recentText + text).slice(-512);
-            if (jdwpPattern.test(recentText)) {
-              void triggerAttach().then(() => finish(true));
-            }
-          }
-        };
-
-        child.stdout?.on('data', handleChunk);
-        child.stderr?.on('data', handleChunk);
-        child.on('error', (err) => {
-          opts.output.appendLine(`[KB Gradle Debug] Failed to start Gradle: ${err.message}`);
-          opts.output.show(true);
-          safeUnlink(opts.initScriptPath);
-          void vscode.window.showErrorMessage(`KB Gradle Debug: ${err.message}`);
-          finish(false);
-        });
-        child.on('exit', (code) => {
-          safeUnlink(opts.initScriptPath);
-          if (!attached) {
-            opts.output.show(true);
-            void vscode.window.showErrorMessage(
-              `KB Gradle Debug: Gradle exited (code ${code ?? 'unknown'}) before debugger could attach. See "KB Gradle" output.`
-            );
-            finish(false);
-          }
-        });
-      })
-  );
-}
 
 export async function prepareMainLaunch(
   req: GradleMainLaunchRequest,
@@ -1025,88 +831,14 @@ export async function compileForHotReload(
   });
 }
 
-export async function launchMainWithGradle(
-  req: GradleMainLaunchRequest,
-  helpers: GradleRunnerHelpers
-): Promise<boolean> {
-  const plan = await prepareMainLaunch(req, helpers);
-  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(req.moduleRootDir || req.projectRoot));
-  const noDebug = plan.noDebug;
-  const title = plan.title;
-  const consoleMode = plan.consoleMode;
-
-  if (noDebug) {
-    if (consoleMode === 'integratedTerminal' || consoleMode === 'externalTerminal') {
-      createGradlePtyTerminal(
-        title,
-        plan.command,
-        plan.args,
-        plan.cwd,
-        plan.env,
-        plan.initScriptPath
-      );
-      return true;
-    }
-    const runId = `kb-gradle-run-${++inlineRunCounter}`;
-    let initScriptContent: string | undefined;
-    if (plan.initScriptPath && fs.existsSync(plan.initScriptPath)) {
-      try {
-        initScriptContent = fs.readFileSync(plan.initScriptPath, 'utf8');
-      } catch {
-        initScriptContent = undefined;
-      }
-    }
-    pendingInlineRuns.set(runId, {
-      title,
-      exe: plan.command,
-      args: plan.args,
-      cwd: plan.cwd,
-      env: plan.env,
-      initScriptPath: plan.initScriptPath,
-      initScriptContent,
-    });
-    if (pendingInlineRuns.size > MAX_PENDING_INLINE_RUNS) {
-      const oldestKey = pendingInlineRuns.keys().next().value;
-      if (oldestKey) {
-        pendingInlineRuns.delete(oldestKey);
-      }
-    }
-    return vscode.debug.startDebugging(
-      folder,
-      {
-        type: 'kb-gradle-run',
-        name: title,
-        request: 'launch',
-        __gradleRunId: runId,
-      },
-      { noDebug: true }
-    );
-  }
-
-  return launchGradleDebugSession({
-    title,
-    exe: plan.command,
-    args: plan.args,
-    cwd: plan.cwd,
-    env: plan.env,
-    initScriptPath: plan.initScriptPath,
-    debugPort: plan.debugPort!,
-    consoleMode,
-    folder,
-    projectName: req.projectName,
-    output: helpers.output,
-  });
-}
-
-export async function debugGradleTask(
+export async function prepareTaskDebugLaunch(
   req: GradleTaskDebugRequest,
   helpers: GradleRunnerHelpers
-): Promise<boolean> {
+): Promise<GradleMainLaunchPlan> {
   const debugPort = await allocateFreePort();
   const title = `Debug Gradle ${req.taskPath}`;
   const consoleMode =
     req.console || vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
-  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(req.moduleRootDir || req.projectRoot));
 
   const initScriptContent = buildTaskDebugInitScript({
     moduleDir: req.moduleRootDir || req.projectRoot,
@@ -1120,17 +852,66 @@ export async function debugGradleTask(
   const args = [req.taskPath, '--init-script', initScriptPath, ...helpers.buildGradleBaseArgs(helpers.isOffline())];
   const env = helpers.buildGradleEnv();
 
-  return launchGradleDebugSession({
+  return {
     title,
-    exe,
+    command: exe,
     args,
     cwd: req.projectRoot,
-    env,
-    initScriptPath,
+    env: Object.fromEntries(
+      Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    ),
     debugPort,
-    consoleMode,
-    folder,
+    initScriptPath,
+    mainClass: req.taskPath,
     projectName: req.projectName,
-    output: helpers.output,
+    consoleMode,
+    noDebug: false,
+  };
+}
+
+export async function launchMainWithGradle(
+  req: GradleMainLaunchRequest,
+  _helpers: GradleRunnerHelpers
+): Promise<boolean> {
+  const consoleMode =
+    req.console || vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(req.moduleRootDir || req.projectRoot));
+  const simpleName = req.mainClass.split('.').pop() ?? req.mainClass;
+  const noDebug = Boolean(req.noDebug);
+  await vscode.workspace.saveAll(false);
+  return vscode.debug.startDebugging(
+    folder,
+    {
+      type: 'java',
+      name: req.name || `${noDebug ? 'Run' : 'Debug'} ${simpleName} (Gradle)`,
+      request: 'launch',
+      mainClass: req.mainClass,
+      projectName: req.projectName,
+      cwd: req.cwd || req.moduleRootDir || req.projectRoot,
+      console: consoleMode,
+      noDebug,
+      __gradleLaunchRequest: { ...req, console: consoleMode },
+    },
+    { noDebug }
+  );
+}
+
+export async function debugGradleTask(
+  req: GradleTaskDebugRequest,
+  _helpers: GradleRunnerHelpers
+): Promise<boolean> {
+  const consoleMode =
+    req.console || vscode.workspace.getConfiguration('kb.java').get<string>('run.console', 'internalConsole');
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(req.moduleRootDir || req.projectRoot));
+  await vscode.workspace.saveAll(false);
+  return vscode.debug.startDebugging(folder, {
+    type: 'java',
+    name: `Debug Gradle ${req.taskPath}`,
+    request: 'launch',
+    mainClass: req.taskPath,
+    projectName: req.projectName,
+    cwd: req.projectRoot,
+    console: consoleMode,
+    __gradleTaskDebugRequest: { ...req, console: consoleMode },
   });
 }

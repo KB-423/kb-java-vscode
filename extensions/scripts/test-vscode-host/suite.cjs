@@ -223,6 +223,174 @@ async function runGradleScenario(fixtureDir, javaApi, record) {
   record(`5/5 Native TaskProvider verified (${gradleTasks.length} kb-gradle tasks)`);
 }
 
+async function runGradleDebugRestartScenario(fixtureDir, javaApi, record) {
+  // 3. Wait for Gradle importer to publish gradle-java-multi onto WorkspaceBus
+  const syncedWs = await waitUntil(
+    () => {
+      const list = javaApi.getAllWorkspaces(['gradle']);
+      return list.find(
+        (ws) =>
+          Array.isArray(ws.modules) &&
+          ws.modules.some((m) => m.name === 'app-cli') &&
+          ws.modules.some((m) => m.name === 'app-lib')
+      );
+    },
+    60000,
+    'kb-gradle gradle-java-multi publish on WorkspaceBus'
+  );
+  assert.ok(syncedWs, 'gradle-java-multi workspace must publish to WorkspaceBus');
+  record(`3/6 Gradle workspace synced on WorkspaceBus (${syncedWs.modules.length} modules)`);
+
+  const appMainPath = path.join(
+    fixtureDir,
+    'app-cli/src/main/java/demo/gjava/cli/AppMain.java'
+  );
+  const appMainDoc = await vscode.workspace.openTextDocument(appMainPath);
+  await vscode.window.showTextDocument(appMainDoc);
+
+  // Set breakpoint on line 7 (0-indexed 6): String label = Formatter.bracket("gradle-java");
+  const bpLine = 6;
+  assert.ok(
+    appMainDoc.lineAt(bpLine).text.includes('Formatter.bracket'),
+    `Expected Formatter.bracket on line ${bpLine + 1}`
+  );
+  const bp = new vscode.SourceBreakpoint(
+    new vscode.Location(appMainDoc.uri, new vscode.Position(bpLine, 0)),
+    true
+  );
+  vscode.debug.addBreakpoints([bp]);
+
+  const startedChildren = [];
+  const terminatedChildren = [];
+  const terminatedParents = [];
+  let parentSession;
+
+  const startDisp = vscode.debug.onDidStartDebugSession((s) => {
+    if (s.configuration?.__gradleLaunchRequest) {
+      parentSession = s;
+    } else if (parentSession && s.parentSession?.id === parentSession.id) {
+      startedChildren.push(s);
+    }
+  });
+  const termDisp = vscode.debug.onDidTerminateDebugSession((s) => {
+    if (parentSession && s.id === parentSession.id) {
+      terminatedParents.push(s);
+    } else if (parentSession && s.parentSession?.id === parentSession.id) {
+      terminatedChildren.push(s);
+    }
+  });
+
+  try {
+    // Wait for Java LSP backend to be fully ready (e.g. CodeLens resolves on AppMain.java)
+    await waitUntil(async () => {
+      const res = await vscode.commands.executeCommand(
+        'vscode.executeCodeLensProvider',
+        appMainDoc.uri
+      );
+      return Array.isArray(res) && res.length > 0 ? res : null;
+    }, 30000, 'CodeLens provider ready on AppMain.java');
+
+    // 4. Launch Gradle debug session for AppMain
+    await vscode.commands.executeCommand(
+      'kb.java.debugMain',
+      appMainDoc.uri.toString(),
+      'demo.gjava.cli.AppMain'
+    );
+    await waitUntil(
+      () => parentSession && startedChildren.length >= 1,
+      60000,
+      'initial Gradle parent + Java attach child session #1'
+    );
+    const child1 = startedChildren[0];
+    record(
+      `4/7 Initial Gradle debug started (parent=${parentSession.id}, child1=${child1.id}, port=${child1.configuration.port})`
+    );
+
+    // Wait briefly for JDWP attach & breakpoint hit (or active session ready)
+    await sleep(800);
+
+    // 5. Trigger real VS Code Restart command #1 (Ctrl+Shift+F5 / toolbar Restart)
+    await vscode.commands.executeCommand('workbench.action.debug.restart');
+
+    await waitUntil(
+      () =>
+        terminatedParents.length > 0 ||
+        (terminatedChildren.some((c) => c.id === child1.id) && startedChildren.length >= 2),
+      60000,
+      'Gradle debug restart #1 to recycle child session #1 -> #2 without terminating parent'
+    );
+    assert.equal(
+      terminatedParents.length,
+      0,
+      `Parent Gradle debug session must NOT terminate on Restart #1, but terminated: ${terminatedParents.map((p) => p.id).join(', ')}`
+    );
+    const child2 = startedChildren[1];
+    assert.ok(child2, 'Expected second Java attach child session after Restart #1');
+    assert.notEqual(child2.id, child1.id, 'Child session ID must change across Restart #1');
+    assert.equal(child2.parentSession?.id, parentSession.id, 'Child #2 must stay attached to same parent session');
+    assert.notEqual(
+      child2.configuration.port,
+      child1.configuration.port,
+      'Child #2 must attach to a freshly allocated JDWP port'
+    );
+    record(
+      `5/7 Real VS Code Restart #1 succeeded (same parent=${parentSession.id}, child2=${child2.id}, port=${child1.configuration.port} -> ${child2.configuration.port})`
+    );
+
+    await sleep(800);
+
+    // 6. Trigger real VS Code Restart command #2 to verify zero state leak across consecutive restarts
+    await vscode.commands.executeCommand('workbench.action.debug.restart');
+
+    await waitUntil(
+      () =>
+        terminatedParents.length > 0 ||
+        (terminatedChildren.some((c) => c.id === child2.id) && startedChildren.length >= 3),
+      60000,
+      'Gradle debug restart #2 to recycle child session #2 -> #3 without terminating parent'
+    );
+    assert.equal(
+      terminatedParents.length,
+      0,
+      `Parent Gradle debug session must NOT terminate on Restart #2, but terminated: ${terminatedParents.map((p) => p.id).join(', ')}`
+    );
+    const child3 = startedChildren[2];
+    assert.ok(child3, 'Expected third Java attach child session after Restart #2');
+    assert.notEqual(child3.id, child2.id, 'Child session ID must change across Restart #2');
+    assert.equal(child3.parentSession?.id, parentSession.id, 'Child #3 must stay attached to same parent session');
+    assert.notEqual(
+      child3.configuration.port,
+      child2.configuration.port,
+      'Child #3 must attach to a freshly allocated JDWP port'
+    );
+    record(
+      `6/7 Real VS Code Restart #2 succeeded (same parent=${parentSession.id}, child3=${child3.id}, port=${child2.configuration.port} -> ${child3.configuration.port})`
+    );
+
+    // 7. Clean stop of the parent session tears down child #3 cleanly
+    await vscode.debug.stopDebugging(parentSession);
+    await waitUntil(
+      () =>
+        terminatedParents.some((p) => p.id === parentSession.id) &&
+        terminatedChildren.some((c) => c.id === child3.id),
+      20000,
+      'clean stop of parent and child #3'
+    );
+    record('7/7 Clean stop terminated both parent and child #3');
+  } finally {
+    vscode.debug.removeBreakpoints([bp]);
+    if (parentSession && !terminatedParents.some((p) => p.id === parentSession.id)) {
+      try {
+        await vscode.debug.stopDebugging(parentSession);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    startDisp.dispose();
+    termDisp.dispose();
+  }
+}
+
 async function run() {
   const reportPath = process.env.KB_HOST_TEST_REPORT;
   const scenario = process.env.KB_HOST_TEST_SCENARIO || 'maven';
@@ -279,6 +447,8 @@ async function run() {
 
     if (scenario === 'gradle') {
       await runGradleScenario(fixtureDir, javaApi, record);
+    } else if (scenario === 'gradle-debug-restart') {
+      await runGradleDebugRestartScenario(fixtureDir, javaApi, record);
     } else {
       await runMavenScenario(fixtureDir, javaApi, record);
     }

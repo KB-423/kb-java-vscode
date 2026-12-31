@@ -73,10 +73,20 @@ export interface GradleHotReloadCompileResult {
   errors: string[];
 }
 
+export interface GradleTaskDebugRequest {
+  projectRoot: string;
+  moduleRootDir: string;
+  projectName?: string;
+  taskName: string;
+  taskPath: string;
+  console?: string;
+}
+
 export interface KbGradleExtensionApi {
   readonly apiVersion: number;
   prepareMainLaunch(request: GradleMainLaunchRequest): Promise<GradleMainLaunchPlan>;
   prepareTestLaunch?(request: GradleTestLaunchRequest): Promise<GradleMainLaunchPlan>;
+  prepareTaskDebugLaunch?(request: GradleTaskDebugRequest): Promise<GradleMainLaunchPlan>;
   compileForHotReload?(request: GradleHotReloadCompileRequest): Promise<GradleHotReloadCompileResult>;
 }
 
@@ -284,7 +294,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   private terminalEntry: ReusableTerminalEntry | undefined;
   private ptyClosed = false;
   private childSession: vscode.DebugSession | undefined;
-  private readonly childTerminatedWaiters: Array<() => void> = [];
+  private childSessionGeneration: number | undefined;
+  private launchGeneration = 0;
+  private readonly childTerminatedWaiters: Array<{ childId: string; resolve: () => void }> = [];
   private readonly disposables: vscode.Disposable[] = [];
   private stopped = false;
   private disposed = false;
@@ -308,19 +320,39 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     this.disposables.push(
       vscode.debug.onDidStartDebugSession((child) => {
         if (child.parentSession?.id === this.session.id) {
+          const childGen =
+            typeof child.configuration?.__launchGeneration === 'number'
+              ? child.configuration.__launchGeneration
+              : this.launchGeneration;
+          if (
+            this.stopped ||
+            this.disposed ||
+            this.restarting ||
+            childGen !== this.launchGeneration
+          ) {
+            void this.disconnectChildSessionDirectly(child);
+            return;
+          }
           this.childSession = child;
+          this.childSessionGeneration = childGen;
         }
       }),
       vscode.debug.onDidTerminateDebugSession((child) => {
         if (child.parentSession?.id === this.session.id) {
+          for (let i = this.childTerminatedWaiters.length - 1; i >= 0; i--) {
+            if (this.childTerminatedWaiters[i].childId === child.id) {
+              const [waiter] = this.childTerminatedWaiters.splice(i, 1);
+              waiter.resolve();
+            }
+          }
+          const wasCurrentChild =
+            this.childSession?.id === child.id &&
+            this.childSessionGeneration === this.launchGeneration;
           if (this.childSession?.id === child.id) {
             this.childSession = undefined;
+            this.childSessionGeneration = undefined;
           }
-          const waiters = this.childTerminatedWaiters.splice(0);
-          for (const resolve of waiters) {
-            resolve();
-          }
-          if (!this.stopped && !this.restarting) {
+          if (wasCurrentChild && !this.stopped && !this.restarting) {
             this.finish(0);
           }
         }
@@ -351,6 +383,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         this.sendEvent('initialized');
         break;
       case 'launch':
+        this.launchGeneration++;
         this.sendResponse(request, {});
         this.startProcess();
         break;
@@ -611,7 +644,8 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
   }
 
   private async startJavaAttach(): Promise<void> {
-    if (this.stopped || !this.plan.debugPort) {
+    const generation = this.launchGeneration;
+    if (this.stopped || this.disposed || this.restarting || !this.plan.debugPort) {
       return;
     }
     const started = await vscode.debug.startDebugging(
@@ -623,6 +657,7 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         hostName: '127.0.0.1',
         port: this.plan.debugPort,
         projectName: this.plan.projectName,
+        __launchGeneration: generation,
         __parentWorkspaceRoot: this.plan.cwd,
         __isTestSession: Boolean(
           this.session.configuration.__gradleTestRequest ||
@@ -638,6 +673,9 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         consoleMode: vscode.DebugConsoleMode.Separate,
       }
     );
+    if (this.stopped || this.disposed || this.restarting || generation !== this.launchGeneration) {
+      return;
+    }
     if (!started) {
       this.output.appendLine('[KB Gradle] Failed to attach the Java debugger.');
       await this.stopOwnedSession();
@@ -723,11 +761,27 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     }
   }
 
-  private stopChildSessionAndWait(
-    childSession: vscode.DebugSession | undefined,
-    timeoutMs = 3000
+  private disconnectChildSessionDirectly(
+    childSession: vscode.DebugSession | undefined
   ): Promise<void> {
     if (!childSession) {
+      return Promise.resolve();
+    }
+    // customRequest bypasses lifecycleManagedByParent redirection so disconnecting the child
+    // never boomerangs back to parentSession.disconnect() and cancels an in-flight restart.
+    return Promise.resolve(
+      childSession.customRequest('disconnect', { terminateDebuggee: false })
+    )
+      .then(() => undefined)
+      .catch(() => undefined);
+  }
+
+  private waitForChildSessionTermination(
+    childSession: vscode.DebugSession | undefined,
+    graceBeforeDisconnectMs = 500,
+    totalTimeoutMs = 3000
+  ): Promise<void> {
+    if (!childSession || this.childSession?.id !== childSession.id) {
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
@@ -737,24 +791,23 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
           return;
         }
         settled = true;
-        clearTimeout(timer);
-        const idx = this.childTerminatedWaiters.indexOf(done);
+        clearTimeout(graceTimer);
+        clearTimeout(hardTimer);
+        const idx = this.childTerminatedWaiters.findIndex((w) => w.resolve === done);
         if (idx >= 0) {
           this.childTerminatedWaiters.splice(idx, 1);
         }
         resolve();
       };
-      this.childTerminatedWaiters.push(done);
-      const timer = setTimeout(done, timeoutMs);
-      timer.unref?.();
-      Promise.resolve(vscode.debug.stopDebugging(childSession))
-        .then(() => {
-          // If the child session had already detached before stopDebugging resolved, don't hang.
-          if (this.childSession?.id !== childSession.id) {
-            done();
-          }
-        })
-        .catch(() => done());
+      this.childTerminatedWaiters.push({ childId: childSession.id, resolve: done });
+      const graceTimer = setTimeout(() => {
+        if (!settled && this.childSession?.id === childSession.id) {
+          void this.disconnectChildSessionDirectly(childSession);
+        }
+      }, graceBeforeDisconnectMs);
+      graceTimer.unref?.();
+      const hardTimer = setTimeout(done, totalTimeoutMs);
+      hardTimer.unref?.();
     });
   }
 
@@ -772,18 +825,22 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
       return;
     }
 
+    this.launchGeneration++;
     this.restarting = true;
     try {
-      // Step 1: Deterministic teardown barrier — wait for both the process tree and attached Java child session to exit.
+      // Step 1: Deterministic teardown barrier.
+      // Kill the process tree first while oldChild is still attached so JVM exit naturally emits
+      // VMDisconnectEvent -> DAP terminated -> oldChild.raw.disconnect() without touching parent.
+      // If oldChild still lingers past the grace window (e.g. paused at a breakpoint), send a direct
+      // DAP disconnect via customRequest (bypassing lifecycleManagedByParent).
       const oldProcess = this.process;
       this.process = undefined;
       const oldChild = this.childSession;
       const oldInitScript = this.plan.initScriptPath;
-      await Promise.all([
-        killProcessTreeAndWait(oldProcess),
-        this.stopChildSessionAndWait(oldChild),
-      ]);
+      await killProcessTreeAndWait(oldProcess);
+      await this.waitForChildSessionTermination(oldChild, 500, 3000);
       this.childSession = undefined;
+      this.childSessionGeneration = undefined;
       safeUnlink(oldInitScript);
       this.flushOutputBuffers();
       this.attachStarted = false;
@@ -797,9 +854,14 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
         return;
       }
 
-      // Step 2: Callback to regenerate a fresh launch plan (new JDWP port + fresh init script) and relaunch in the same terminal.
+      // Step 2: Callback to regenerate a fresh launch plan (new JDWP port + fresh init script) and relaunch.
       if (this.terminalEntry && !this.terminalEntry.closed && this.terminalEntry.opened) {
         this.terminalEntry.writeEmitter.fire('\r\n\x1b[36m[KB Gradle] Restarting...\x1b[0m\r\n');
+      } else {
+        this.sendEvent('output', {
+          category: 'console',
+          output: '\n[KB Gradle] Restarting...\n',
+        });
       }
       const nextPlan = await this.prepareRestartPlan();
       if (this.stopped || this.disposed) {
@@ -817,7 +879,11 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
 
       this.plan = nextPlan;
       if (this.session.configuration) {
-        this.session.configuration.__gradleLaunchPlan = nextPlan;
+        try {
+          this.session.configuration.__gradleLaunchPlan = nextPlan;
+        } catch {
+          // Configuration object may be frozen in some hosts.
+        }
       }
       this.restarting = false;
       this.startProcess();
@@ -853,19 +919,18 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     if (this.stopPromise) {
       return this.stopPromise;
     }
+    this.launchGeneration++;
     this.stopped = true;
     const childSession = this.childSession;
-    this.childSession = undefined;
     const ownedProcess = this.process;
     this.process = undefined;
     this.stopPromise = (async () => {
-      const tasks: Promise<unknown>[] = [killProcessTreeAndWait(ownedProcess)];
-      if (childSession) {
-        tasks.push(
-          Promise.resolve(vscode.debug.stopDebugging(childSession)).catch(() => undefined)
-        );
+      await killProcessTreeAndWait(ownedProcess);
+      if (childSession && this.childSession?.id === childSession.id) {
+        await this.waitForChildSessionTermination(childSession, 250, 1500);
       }
-      await Promise.all(tasks);
+      this.childSession = undefined;
+      this.childSessionGeneration = undefined;
       safeUnlink(this.plan.initScriptPath);
       this.releaseTerminalOwnership();
     })();
@@ -876,11 +941,13 @@ export class GradleLaunchSessionAdapter implements vscode.DebugAdapter {
     if (this.stopped) {
       return;
     }
+    this.launchGeneration++;
     this.stopped = true;
     const childSession = this.childSession;
     this.childSession = undefined;
+    this.childSessionGeneration = undefined;
     if (childSession) {
-      void vscode.debug.stopDebugging(childSession);
+      void this.disconnectChildSessionDirectly(childSession);
     }
     safeUnlink(this.plan.initScriptPath);
     this.flushOutputBuffers();
