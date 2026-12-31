@@ -76,9 +76,9 @@ cd ../server
 
 # 3. 安装（共 3 个 VSIX 扩展）
 cd ../extensions
-code --install-extension "./kb-java/kb-java-0.2.0.vsix" --force
-code --install-extension "./kb-gradle/kb-gradle-0.2.0.vsix" --force
-code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
+code --install-extension "./kb-java/kb-java-0.3.0.vsix" --force
+code --install-extension "./kb-gradle/kb-gradle-0.3.0.vsix" --force
+code --install-extension "./kb-maven/kb-maven-0.3.0.vsix" --force
 ```
 
 打包流程只复制 Gradle `application` 插件生成的运行时 `lib/*.jar`，不创建 Fat JAR。扩展默认使用 VSIX 内置后端；`kb.java.serverPath`、`kb.gradle.serverPath`、`kb.maven.serverPath` 等配置仍可覆盖为外部后端程序。

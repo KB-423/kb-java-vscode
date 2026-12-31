@@ -2,7 +2,7 @@
   "name": "kb-java",
   "displayName": "KB Java & Kotlin Language Support",
   "description": "Unified Java & Kotlin/KTS LSP client and debugger powered by single-JVM kb-jvm-server",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "kb423",
   "license": "Apache-2.0",
   "icon": "resources/icon.png",
@@ -573,7 +573,7 @@
     "vscode:prepublish": "npm run build"
   },
   "dependencies": {
-    "@kb-lang/workspace-protocol": "0.2.0",
+    "@kb-lang/workspace-protocol": "0.3.0",
     "vscode-languageclient": "^9.0.1"
   }
 }

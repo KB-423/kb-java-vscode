@@ -111,7 +111,7 @@
     * 高级形态：Composite Build（`includeBuild`）、`buildSrc`、Version Catalog（`gradle/libs.versions.toml`）、AGP Android 模块（`application`/`library`、主 Variant 过滤、`BuildConfig`/`R`/ViewBinding/KSP/KAPT 生成目录）
     * `LocalSourcesLocator`：扫描本地 Gradle 缓存挂载 `-sources.jar`
   * `GroovyScriptAnalyzer`：基于 Apache Groovy AST 静态分析 `build.gradle`/`settings.gradle`/`init.gradle`，产出语法诊断、块上下文、依赖坐标与 `include(...)` 子模块位置
-  * `GradleServerImpl` / `Main`：BSP RPC 服务与 `kb/health`（`0.2.0`）
+  * `GradleServerImpl` / `Main`：BSP RPC 服务与 `kb/health`（`0.3.0`）
 * **前端 Gradle 扩展（`extensions/kb-gradle`）**
   * `extension.ts`：项目发现（含 `kb.gradle.projectPaths` 嵌套子目录）、Link/Ignore/Unignore、Download Sources、Toggle Skip Tests（`-x test`）、Gradle 项目属性（`kb.gradle.properties` → `-P`）、单项目作用域保存自动同步、与 `kb-java` WorkspaceBus 推送、原生 `TaskProvider`（`type: "kb-gradle"`，`build`/`assemble`/`test`/`clean`）
   * `gradleTreeProvider.ts`：4 态侧边栏容错（正常/同步中/LKG 降级/解析失败）、IDEA 风格根项目树（主标题为 `rootProject.name`，副标题为项目目录名且不含冗余 `Gradle` 字样，下挂 `Tasks` / `Dependencies` / `Source Roots` 与子模块）、全部折叠与打开构建脚本
@@ -131,7 +131,7 @@
 * **后端导入与服务（`kb-plugin-maven`）**
   * `MavenProjectImporter`：多模块 Reactor 依赖图、四态 Scope 严格拆分、传递 `system` JAR 保留、生成源码与 APT 路径采集、已删除的 `activeProfiles` 自动过滤、本地 `-sources.jar` 关联
   * `MavenSettingsParser`：解析 `settings.xml`、自定义本地仓库、镜像与仓库列表
-  * `MavenWorkerClient` / `MavenServerImpl` / `Main`：Worker 进程管理、BSP RPC 与 `kb/health`（`0.2.0`）
+  * `MavenWorkerClient` / `MavenServerImpl` / `Main`：Worker 进程管理、BSP RPC 与 `kb/health`（`0.3.0`）
 * **前端 Maven 扩展（`extensions/kb-maven`）**
   * `extension.ts`：自动发现与 `kb.maven.projectPaths` / `kb.maven.ignoredProjects`、Link/Ignore/Unignore、单项目作用域保存同步、Profile 切换、离线 `-o` / 跳过测试 `-DskipTests`、前后置构建钩子（`beforeBuildGoals`/`afterBuildGoals`）、Download Sources、Generate Sources、Show Effective POM、Analyze Dependencies、Dependency Graph、Create Maven Goal Task、原生 `TaskProvider`（`type: "kb-maven"`，`compile`/`package`/`test`/`clean`）、`prepareTestLaunch` / `compileForHotReload` 扩展 API
   * `mavenTreeProvider.ts`：4 态侧边栏容错、IDEA 风格根项目树（主标题为根模块名，副标题为项目目录名且不含冗余 `Maven` 字样，下挂 `Lifecycle` / `Plugins` / `Dependencies` / `Profiles` / `Repositories` 与子模块）、按目录分组、基础/全量 Phase 切换

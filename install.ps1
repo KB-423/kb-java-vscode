@@ -10,7 +10,7 @@ try {
 
     Set-Location (Join-Path $Root "extensions")
     foreach ($ext in @("kb-java", "kb-gradle", "kb-maven")) {
-        $vsix = Join-Path $ext "$ext-0.2.0.vsix"
+        $vsix = Join-Path $ext "$ext-0.3.0.vsix"
         if (-not (Test-Path -Path $vsix -PathType Leaf)) {
             [Console]::Error.WriteLine("VSIX not found: $vsix")
             exit 1

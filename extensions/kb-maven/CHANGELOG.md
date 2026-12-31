@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Fixed Maven JUnit test debug Restart (`__mavenTestRequest`) via unified `GradleLaunchSessionAdapter` child teardown and generation isolation.
+- Updated product icon.
+
 ## 0.2.0
 
 - Added `pom.xml` IntelliSense with recursive `${property}` inheritance, built-in properties, and completions.

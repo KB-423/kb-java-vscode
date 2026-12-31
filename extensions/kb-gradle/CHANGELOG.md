@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Unified Gradle Task Debug (`kb.gradle.debugTask`) and inline run restart onto the two-step `GradleLaunchSessionAdapter` pipeline (`prepareTaskDebugLaunch`) so task debugging supports clean in-place Restart.
+- Updated product icon.
+
 ## 0.2.0
 
 - Added Gradle Groovy 4 AST DSL IntelliSense and `libs.versions.toml` completion support.

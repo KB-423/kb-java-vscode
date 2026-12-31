@@ -8,7 +8,7 @@ cd "$ROOT/server"
 
 cd "$ROOT/extensions"
 for ext in kb-java kb-gradle kb-maven; do
-    vsix="$ext/$ext-0.2.0.vsix"
+    vsix="$ext/$ext-0.3.0.vsix"
     if [[ ! -f "$vsix" ]]; then
         echo "VSIX not found: $vsix" >&2
         exit 1

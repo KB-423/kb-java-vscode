@@ -419,7 +419,7 @@ async function run() {
     for (const id of extIds) {
       const ext = vscode.extensions.getExtension(id);
       assert.ok(ext, `Extension ${id} must be loaded in Extension Host`);
-      assert.equal(ext.packageJSON.version, '0.2.0', `${id} version must be 0.2.0`);
+      assert.equal(ext.packageJSON.version, '0.3.0', `${id} version must be 0.3.0`);
       exts[id] = ext;
     }
 
@@ -427,7 +427,7 @@ async function run() {
     assert.ok(javaApi && javaApi.apiVersion === 2, `kb-java must export WorkspaceBus API v2, got ${javaApi?.apiVersion}`);
     await exts['kb423.kb-maven'].activate();
     await exts['kb423.kb-gradle'].activate();
-    record('1/N All 3 extensions (kb-java, kb-gradle, kb-maven) activated with version 0.2.0');
+    record('1/N All 3 extensions (kb-java, kb-gradle, kb-maven) activated with version 0.3.0');
 
     // 2. Verify native commands are registered
     const commands = await vscode.commands.getCommands(true);

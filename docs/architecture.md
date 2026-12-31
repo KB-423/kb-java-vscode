@@ -231,7 +231,7 @@ export interface KbWorkspaceBusApi {
   - 返回：`WorkspaceContext`
 - **Request `kb/health`**
   - 参数：`{}`
-  - 返回：`{ "status": "ok", "server": "kb-gradle-server | kb-maven-server", "version": "0.2.0" }`
+  - 返回：`{ "status": "ok", "server": "kb-gradle-server | kb-maven-server", "version": "0.3.0" }`
 
 ### 5.3 统一 Java/Kotlin 语言服务器协议（`kb-jvm-server`）
 在标准 LSP 3.17（`initialize`、`textDocument/didOpen`、`didChange`、`didSave`、`didClose`、`textDocument/definition`、`textDocument/publishDiagnostics` 等）基础上，扩展以下自定义消息：

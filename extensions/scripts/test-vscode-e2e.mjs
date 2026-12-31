@@ -56,7 +56,7 @@ function verifyExtensionManifests() {
     const pkgPath = path.join(extensionsRoot, name, 'package.json');
     assert(fs.existsSync(pkgPath), `Missing manifest: ${pkgPath}`);
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    assert(pkg.version === '0.2.0', `${name} version expected 0.2.0, got ${pkg.version}`);
+    assert(pkg.version === '0.3.0', `${name} version expected 0.3.0, got ${pkg.version}`);
     if (name !== 'kb-java') {
       assert(
         pkg.extensionDependencies?.includes('kb423.kb-java'),
