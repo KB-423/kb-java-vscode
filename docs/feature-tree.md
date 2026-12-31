@@ -179,7 +179,7 @@
 * **Layer 1 全栈声明式质量矩阵**（`extensions/` → `npm run test:matrix`）：10 项规格覆盖 Java 8/11/17/21/25、Kotlin K1–K5、BSP 多模块混合 Java 8/21 版本同步
 * **Layer 1 三扩展接线与 `--stdio` E2E**（`extensions/` → `npm run test:e2e`）：T7.1–T7.4 全链路验证
 * **Layer 2 真实 VS Code Extension Host 集成测试**（`extensions/` → `npm run test:vscode-host`）：Maven 多模块（`F1`）与 Gradle Java/Kotlin 混编（`F4`）双真实宿主场景
-* **打包与安装**：`extensions/scripts/package-vsix.mjs`（构建并打包 `kb-java`/`kb-gradle`/`kb-maven` 三个 VSIX）、`install.sh` / `install.ps1` / `publish.sh`
+* **打包与安装**：`extensions/scripts/package-vsix.mjs`（构建并打包 `kb-java`/`kb-gradle`/`kb-maven` 三个 VSIX）、`install.sh` / `install.ps1`、`.github/workflows/release.yml`（GitHub Release + Marketplace OIDC + Open VSX 自动发布）
 
 ---
 

@@ -105,29 +105,60 @@ jobs:
           retention-days: 30
           path: release-dist/*
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-dist/* \
-            --title "Release ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "GitHub Release ${GITHUB_REF_NAME} already exists; uploading artifacts with --clobber..."
+            gh release upload "${GITHUB_REF_NAME}" release-dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-dist/* \
+              --title "Release ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
 
       - name: Publish to VS Code Marketplace (Trusted Publishing OIDC)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_marketplace
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          PUB: kb423
         run: |
-          chmod +x publish.sh
-          ./publish.sh --target marketplace --oidc --skip-build --skip-tests --allow-dirty
+          set -euo pipefail
+          for ext in kb-java kb-gradle kb-maven; do
+            vsix="release-dist/${ext}-${VER}.vsix"
+            if npx --yes @vscode/vsce@latest show "${PUB}.${ext}" --json 2>/dev/null \
+              | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.exit((d.versions||[]).some(v=>v.version===process.argv[1])?0:1)' "$VER"; then
+              echo "[marketplace] ${PUB}.${ext}@${VER} already live; skipping."
+              continue
+            fi
+            echo "[marketplace] Publishing ${vsix}..."
+            npx --yes @vscode/vsce@latest publish --packagePath "$vsix" --oidc
+          done
 
       - name: Publish to Open VSX
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_ovsx
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VER: ${{ steps.version.outputs.version }}
+          PUB: kb423
         run: |
+          set -euo pipefail
           if [ -z "${OVSX_PAT:-}" ]; then
-            echo "OVSX_PAT secret is not configured; skipping Open VSX publish."
+            echo "[ovsx] OVSX_PAT secret is not configured; skipping Open VSX publish."
             exit 0
           fi
-          chmod +x publish.sh
-          ./publish.sh --target ovsx --skip-build --skip-tests --allow-dirty
+          for ext in kb-java kb-gradle kb-maven; do
+            vsix="release-dist/${ext}-${VER}.vsix"
+            if node -e '
+              fetch(`https://open-vsx.org/api/${process.argv[1]}/${process.argv[2]}/${process.argv[3]}`)
+                .then(async r => process.exit(r.ok && (await r.json()).version === process.argv[3] ? 0 : 1))
+                .catch(() => process.exit(1));
+            ' "$PUB" "$ext" "$VER"; then
+              echo "[ovsx] ${PUB}.${ext}@${VER} already live; skipping."
+              continue
+            fi
+            echo "[ovsx] Publishing ${vsix}..."
+            npx --yes ovsx publish "$vsix" -p "$OVSX_PAT"
+          done
