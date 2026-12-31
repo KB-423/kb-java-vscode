@@ -138,6 +138,8 @@ class VsCodeInteractionContractTest {
         }
         ctx.setModules(List.of(mod));
         server.updateWorkspace(ctx);
+        // Ensure workspace class index is ready synchronously before tests issue auto-import completions
+        server.getGlobalClassIndex().reindexWorkspaceSync(server.getWorkspaceIndex());
 
         return new Env(server, new VsCodeEditorHarness(server.getTextDocumentService()), srcRoot);
     }

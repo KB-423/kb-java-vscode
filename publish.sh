@@ -12,7 +12,7 @@ ALLOW_DIRTY=false
 CREATE_TAG=false
 USE_OIDC=false
 TARGET="marketplace"
-WAIT_TIMEOUT=300
+WAIT_TIMEOUT=900
 
 usage() {
     cat <<'EOF'
@@ -29,7 +29,7 @@ Options:
   --allow-dirty                    Allow running with uncommitted git changes
   --tag                            Create and push annotated git tag v<version> before publishing
   --oidc                           Use GitHub Actions Trusted Publishing (--oidc) for VS Code Marketplace
-  --wait-timeout <seconds>         Max wait for kb423.kb-java to appear on Marketplace (default: 300)
+  --wait-timeout <seconds>         Max wait for kb423.kb-java to appear on Marketplace (default: 900)
   -h, --help                       Show this help message
 
 Environment variables:
@@ -213,6 +213,40 @@ if [[ "$CREATE_TAG" == true ]]; then
     run_cmd git -C "$ROOT" push origin main --follow-tags
 fi
 
+marketplace_version_exists() {
+    local ext_name="$1"
+    local target_ver="$2"
+    "${VSCE_CMD[@]}" show "$PUBLISHER.$ext_name" --json 2>/dev/null \
+        | node -e '
+            const chunks = [];
+            process.stdin.on("data", c => chunks.push(c));
+            process.stdin.on("end", () => {
+              try {
+                const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+                const versions = (data.versions || []).map(v => v.version);
+                process.exit(versions.includes(process.argv[1]) ? 0 : 1);
+              } catch {
+                process.exit(1);
+              }
+            });
+        ' "$target_ver"
+}
+
+ovsx_version_exists() {
+    local ext_name="$1"
+    local target_ver="$2"
+    node -e '
+        const [pub, ext, ver] = process.argv.slice(1);
+        fetch(`https://open-vsx.org/api/${encodeURIComponent(pub)}/${encodeURIComponent(ext)}/${encodeURIComponent(ver)}`)
+          .then(async res => {
+            if (!res.ok) process.exit(1);
+            const data = await res.json();
+            process.exit(data && !data.error && data.version === ver ? 0 : 1);
+          })
+          .catch(() => process.exit(1));
+    ' "$PUBLISHER" "$ext_name" "$target_ver"
+}
+
 wait_for_marketplace_java() {
     if [[ "$DRY_RUN" == true ]]; then
         log "[dry-run] Would poll Marketplace until $PUBLISHER.kb-java@$VERSION is indexed (timeout=${WAIT_TIMEOUT}s)"
@@ -223,20 +257,7 @@ wait_for_marketplace_java() {
     local interval=10
     log "Waiting for $PUBLISHER.kb-java@$VERSION to become visible on VS Code Marketplace..."
     while (( elapsed < WAIT_TIMEOUT )); do
-        if "${VSCE_CMD[@]}" show "$PUBLISHER.kb-java" --json 2>/dev/null \
-            | node -e '
-                const chunks = [];
-                process.stdin.on("data", c => chunks.push(c));
-                process.stdin.on("end", () => {
-                  try {
-                    const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-                    const versions = (data.versions || []).map(v => v.version);
-                    process.exit(versions.includes(process.argv[1]) ? 0 : 1);
-                  } catch {
-                    process.exit(1);
-                  }
-                });
-            ' "$VERSION"; then
+        if marketplace_version_exists "kb-java" "$VERSION"; then
             log "$PUBLISHER.kb-java@$VERSION is now live on Marketplace."
             return 0
         fi
@@ -253,6 +274,33 @@ wait_for_marketplace_java() {
     fi
 }
 
+publish_marketplace_one() {
+    local ext_name="$1"
+    local vsix="$2"
+    shift 2
+    local auth_args=("$@")
+
+    if [[ "$DRY_RUN" == false ]] && marketplace_version_exists "$ext_name" "$VERSION"; then
+        log "$PUBLISHER.$ext_name@$VERSION is already live on VS Code Marketplace; skipping."
+        return 10
+    fi
+
+    log "Publishing $(basename "$vsix") to VS Code Marketplace..."
+    if [[ "$DRY_RUN" == true ]]; then
+        printf '[dry-run]'
+        printf ' %q' "${VSCE_CMD[@]}" publish --packagePath "$vsix"
+        if [[ "$USE_OIDC" == true ]]; then
+            printf ' --oidc'
+        elif [[ -n "${VSCE_PAT:-}" ]]; then
+            printf ' -p ***'
+        fi
+        printf '\n'
+    else
+        "${VSCE_CMD[@]}" publish --packagePath "$vsix" "${auth_args[@]}"
+    fi
+    return 0
+}
+
 publish_marketplace() {
     resolve_vsce
     local auth_args=()
@@ -262,42 +310,41 @@ publish_marketplace() {
         auth_args=(-p "$VSCE_PAT")
     fi
 
-    log "Publishing kb-java to VS Code Marketplace..."
-    if [[ "$DRY_RUN" == true ]]; then
-        printf '[dry-run]'
-        printf ' %q' "${VSCE_CMD[@]}" publish --packagePath "$VSIX_JAVA"
-        if [[ "$USE_OIDC" == true ]]; then
-            printf ' --oidc'
-        elif [[ -n "${VSCE_PAT:-}" ]]; then
-            printf ' -p ***'
-        fi
-        printf '\n'
-    else
-        "${VSCE_CMD[@]}" publish --packagePath "$VSIX_JAVA" "${auth_args[@]}"
+    local java_rc=0
+    publish_marketplace_one "kb-java" "$VSIX_JAVA" "${auth_args[@]}" || java_rc=$?
+    if [[ $java_rc -eq 0 ]]; then
+        wait_for_marketplace_java
+    elif [[ $java_rc -ne 10 ]]; then
+        return "$java_rc"
     fi
 
-    wait_for_marketplace_java
+    local ext_rc=0
+    publish_marketplace_one "kb-gradle" "$VSIX_GRADLE" "${auth_args[@]}" || ext_rc=$?
+    if [[ $ext_rc -ne 0 && $ext_rc -ne 10 ]]; then
+        return "$ext_rc"
+    fi
 
-    for vsix in "$VSIX_GRADLE" "$VSIX_MAVEN"; do
-        log "Publishing $(basename "$vsix") to VS Code Marketplace..."
-        if [[ "$DRY_RUN" == true ]]; then
-            printf '[dry-run]'
-            printf ' %q' "${VSCE_CMD[@]}" publish --packagePath "$vsix"
-            if [[ "$USE_OIDC" == true ]]; then
-                printf ' --oidc'
-            elif [[ -n "${VSCE_PAT:-}" ]]; then
-                printf ' -p ***'
-            fi
-            printf '\n'
-        else
-            "${VSCE_CMD[@]}" publish --packagePath "$vsix" "${auth_args[@]}"
-        fi
-    done
+    ext_rc=0
+    publish_marketplace_one "kb-maven" "$VSIX_MAVEN" "${auth_args[@]}" || ext_rc=$?
+    if [[ $ext_rc -ne 0 && $ext_rc -ne 10 ]]; then
+        return "$ext_rc"
+    fi
 }
 
 publish_ovsx() {
     resolve_ovsx
-    for vsix in "$VSIX_JAVA" "$VSIX_GRADLE" "$VSIX_MAVEN"; do
+    local entries=(
+        "kb-java:$VSIX_JAVA"
+        "kb-gradle:$VSIX_GRADLE"
+        "kb-maven:$VSIX_MAVEN"
+    )
+    for entry in "${entries[@]}"; do
+        local ext_name="${entry%%:*}"
+        local vsix="${entry#*:}"
+        if [[ "$DRY_RUN" == false ]] && ovsx_version_exists "$ext_name" "$VERSION"; then
+            log "$PUBLISHER.$ext_name@$VERSION is already live on Open VSX; skipping."
+            continue
+        fi
         log "Publishing $(basename "$vsix") to Open VSX..."
         if [[ "$DRY_RUN" == true ]]; then
             printf '[dry-run]'
