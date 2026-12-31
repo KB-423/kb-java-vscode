@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="256" height="256">
+  <defs>
+    <linearGradient id="kb-gradle-top" x1="26" y1="20" x2="102" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99F6E4"/>
+      <stop offset="48%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#14B8C4"/>
+    </linearGradient>
+    <linearGradient id="kb-gradle-left" x1="22" y1="48" x2="60" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E86B8"/>
+      <stop offset="100%" stop-color="#075985"/>
+    </linearGradient>
+    <linearGradient id="kb-gradle-right" x1="68" y1="48" x2="106" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="55%" stop-color="#0EA5B7"/>
+      <stop offset="100%" stop-color="#0E7490"/>
+    </linearGradient>
+    <linearGradient id="kb-gradle-cap" x1="48" y1="30" x2="80" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#99F6E4" stop-opacity="0.18"/>
+    </linearGradient>
+  </defs>
+  <path d="M64 20 L101 40 L64 60 L27 40 Z" fill="url(#kb-gradle-top)" stroke="url(#kb-gradle-top)" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M64 30 L82 40 L64 50 L46 40 Z" fill="url(#kb-gradle-cap)" stroke="#E6FFFA" stroke-opacity="0.4" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M25 48 L59.5 67 L59.5 106 L25 87 Z" fill="url(#kb-gradle-left)" stroke="url(#kb-gradle-left)" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M103 48 L68.5 67 L68.5 106 L103 87 Z" fill="url(#kb-gradle-right)" stroke="url(#kb-gradle-right)" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M32 59 L51 69.5 M32 71 L45 78.2" fill="none" stroke="#BAE6FD" stroke-opacity="0.32" stroke-width="3" stroke-linecap="round"/>
+  <path d="M74 71 L74 96" fill="none" stroke="#CCFBF1" stroke-opacity="0.35" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M96 59 L77 69.5" fill="none" stroke="#ECFEFF" stroke-opacity="0.42" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

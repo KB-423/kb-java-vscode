@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="256" height="256">
+  <defs>
+    <linearGradient id="kb-maven-l1" x1="22" y1="86" x2="106" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#881337"/>
+      <stop offset="55%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="kb-maven-l2" x1="22" y1="63" x2="106" y2="63" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="50%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+    <linearGradient id="kb-maven-l3" x1="22" y1="40" x2="106" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="52%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#FDE047"/>
+    </linearGradient>
+    <filter id="kb-maven-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.8" flood-color="#4C0519" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+  <path d="M64 78 L104 94 L64 110 L24 94 Z" fill="#4C0519" opacity="0.55" stroke="#4C0519" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M64 72 L104 88 L64 104 L24 88 Z" fill="url(#kb-maven-l1)" stroke="url(#kb-maven-l1)" stroke-width="6" stroke-linejoin="round"/>
+  <g filter="url(#kb-maven-shadow)">
+    <path d="M64 55 L104 71 L64 87 L24 71 Z" fill="#881337" opacity="0.5" stroke="#881337" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M64 49 L104 65 L64 81 L24 65 Z" fill="url(#kb-maven-l2)" stroke="url(#kb-maven-l2)" stroke-width="6" stroke-linejoin="round"/>
+  </g>
+  <g filter="url(#kb-maven-shadow)">
+    <path d="M64 31 L104 47 L64 63 L24 47 Z" fill="#9F1239" opacity="0.45" stroke="#9F1239" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M64 25 L104 41 L64 57 L24 41 Z" fill="url(#kb-maven-l3)" stroke="url(#kb-maven-l3)" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M31 39 L64 26 L97 39" fill="none" stroke="#FFFBEB" stroke-opacity="0.58" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

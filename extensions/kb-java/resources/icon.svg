@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="256" height="256">
+  <defs>
+    <linearGradient id="kb-java-left" x1="16" y1="26" x2="56" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF3B30"/>
+      <stop offset="52%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="kb-java-right" x1="72" y1="26" x2="112" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="kb-java-slash" x1="56" y1="106" x2="74" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="50%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <filter id="kb-java-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+  <path d="M51 30 L20 64 L51 98" fill="none" stroke="url(#kb-java-left)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M47 34 L25 59" fill="none" stroke="#FFF7ED" stroke-opacity="0.42" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M77 30 L108 64 L77 98" fill="none" stroke="url(#kb-java-right)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M81 34 L103 59" fill="none" stroke="#EFF6FF" stroke-opacity="0.42" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M73 22 L55 106" fill="none" stroke="url(#kb-java-slash)" stroke-width="13.5" stroke-linecap="round" filter="url(#kb-java-shadow)"/>
+  <path d="M71.5 26 L65 56" fill="none" stroke="#FFFFFF" stroke-opacity="0.42" stroke-width="2.4" stroke-linecap="round"/>
+</svg>
