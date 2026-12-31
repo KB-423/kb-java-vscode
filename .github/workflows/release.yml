@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_marketplace:
-        description: 'Publish VSIX packages to VS Code Marketplace (requires VSCE_PAT secret)'
+        description: 'Publish VSIX packages to VS Code Marketplace (via Trusted Publishing OIDC)'
         type: boolean
         default: false
       publish_ovsx:
@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
@@ -113,17 +114,11 @@ jobs:
             --title "Release ${GITHUB_REF_NAME}" \
             --generate-notes
 
-      - name: Publish to VS Code Marketplace
+      - name: Publish to VS Code Marketplace (Trusted Publishing OIDC)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
-          if [ -z "${VSCE_PAT:-}" ]; then
-            echo "VSCE_PAT secret is not configured; skipping VS Code Marketplace publish."
-            exit 0
-          fi
           chmod +x publish.sh
-          ./publish.sh --target marketplace --skip-build --skip-tests --allow-dirty
+          ./publish.sh --target marketplace --oidc --skip-build --skip-tests --allow-dirty
 
       - name: Publish to Open VSX
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_ovsx

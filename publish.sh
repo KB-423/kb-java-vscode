@@ -10,6 +10,7 @@ SKIP_TESTS=false
 SKIP_BUILD=false
 ALLOW_DIRTY=false
 CREATE_TAG=false
+USE_OIDC=false
 TARGET="marketplace"
 WAIT_TIMEOUT=300
 
@@ -27,6 +28,7 @@ Options:
   --skip-build                     Reuse existing VSIX files without running packageVsix
   --allow-dirty                    Allow running with uncommitted git changes
   --tag                            Create and push annotated git tag v<version> before publishing
+  --oidc                           Use GitHub Actions Trusted Publishing (--oidc) for VS Code Marketplace
   --wait-timeout <seconds>         Max wait for kb423.kb-java to appear on Marketplace (default: 300)
   -h, --help                       Show this help message
 
@@ -64,6 +66,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --tag)
             CREATE_TAG=true
+            shift
+            ;;
+        --oidc)
+            USE_OIDC=true
             shift
             ;;
         --wait-timeout)
@@ -108,10 +114,10 @@ read_pkg_field() {
 
 resolve_vsce() {
     local local_vsce="$EXTENSIONS_DIR/node_modules/.bin/vsce"
-    if [[ -x "$local_vsce" ]]; then
+    if [[ "$USE_OIDC" == false && -x "$local_vsce" ]]; then
         VSCE_CMD=("$local_vsce")
     else
-        VSCE_CMD=("npx" "--yes" "@vscode/vsce")
+        VSCE_CMD=("npx" "--yes" "@vscode/vsce@latest")
     fi
 }
 
@@ -249,19 +255,25 @@ wait_for_marketplace_java() {
 
 publish_marketplace() {
     resolve_vsce
-    local pat_args=()
-    if [[ -n "${VSCE_PAT:-}" ]]; then
-        pat_args=(-p "$VSCE_PAT")
+    local auth_args=()
+    if [[ "$USE_OIDC" == true ]]; then
+        auth_args=(--oidc)
+    elif [[ -n "${VSCE_PAT:-}" ]]; then
+        auth_args=(-p "$VSCE_PAT")
     fi
 
     log "Publishing kb-java to VS Code Marketplace..."
     if [[ "$DRY_RUN" == true ]]; then
         printf '[dry-run]'
         printf ' %q' "${VSCE_CMD[@]}" publish --packagePath "$VSIX_JAVA"
-        [[ -n "${VSCE_PAT:-}" ]] && printf ' -p ***'
+        if [[ "$USE_OIDC" == true ]]; then
+            printf ' --oidc'
+        elif [[ -n "${VSCE_PAT:-}" ]]; then
+            printf ' -p ***'
+        fi
         printf '\n'
     else
-        "${VSCE_CMD[@]}" publish --packagePath "$VSIX_JAVA" "${pat_args[@]}"
+        "${VSCE_CMD[@]}" publish --packagePath "$VSIX_JAVA" "${auth_args[@]}"
     fi
 
     wait_for_marketplace_java
@@ -271,10 +283,14 @@ publish_marketplace() {
         if [[ "$DRY_RUN" == true ]]; then
             printf '[dry-run]'
             printf ' %q' "${VSCE_CMD[@]}" publish --packagePath "$vsix"
-            [[ -n "${VSCE_PAT:-}" ]] && printf ' -p ***'
+            if [[ "$USE_OIDC" == true ]]; then
+                printf ' --oidc'
+            elif [[ -n "${VSCE_PAT:-}" ]]; then
+                printf ' -p ***'
+            fi
             printf '\n'
         else
-            "${VSCE_CMD[@]}" publish --packagePath "$vsix" "${pat_args[@]}"
+            "${VSCE_CMD[@]}" publish --packagePath "$vsix" "${auth_args[@]}"
         fi
     done
 }
