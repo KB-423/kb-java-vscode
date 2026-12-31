@@ -10,6 +10,8 @@
 
 ---
 
+> * 除上述 7 套核心跨生态夹具（`F1`–`F7`）外，`test-fixtures/` 还包含 `java8-maven/`、`java11-maven/`、`java21-gradle/`、`java25-standalone/`、`version-sync-matrix/` 等 Java LTS / 版本同步靶及声明式 `specs/`，详情见 [quality-target-matrix.md](quality-target-matrix.md)。
+
 ## 一、7 套标准化目标被测项目矩阵（`test-fixtures/`）
 
 | 编号 | 夹具目录 | 项目形态 | 核心覆盖点 | 当前状态 |
@@ -59,7 +61,7 @@ test-fixtures/kb-ecosystem-fixture/
 | 边界维度 | 覆盖内容 | 承载夹具 | 针对的高频回归 |
 | :--- | :--- | :--- | :--- |
 | **B1. 第三方 JAR 三态** | ① 带 `-sources.jar` 的库；② 无源码仅 `.class`（含内部类 `$1`/`Companion`）的 JAR；③ JDK `jrt:/` 与 `kotlin-stdlib` 多文件 Facade（`kotlin.math.min`/`max`） | F1、F3、F4 | Vineflower 反编译缺内部类、多平台 `-sources.jar` 路径找不到、虚拟文档 `kb-jar://` / `kb-kt-jar://` 二次跳转失效 |
-| **B2. 多 JDK 与新语法 / JPMS** | JDK 8 兼容目标模块 + JDK 17/21 语法（`record`、`sealed`、模式匹配、`module-info.java`） | F1、F2 | `--release` 参数错误、JDK 8 `rt.jar`/`javax.*` 缺失、JPMS 导出检查误报 |
+| **B2. 多 JDK 与新语法 / JPMS** | JDK 8 / 11 / 17 / 21 / 25 兼容目标模块（`record`、`sealed`、模式匹配、`module-info.java`、紧凑源文件、`import module`） | F1、F2 及版本靶工程 | `--release` 参数错误、JDK 8 `rt.jar`/`javax.*` 缺失、JPMS 导出检查误报 |
 | **B3. 编码与路径边界** | 中文注释与标识符、Emoji（UTF-16 代理对）、Windows `\r\n`（CRLF）换行、含空格/中文的子目录路径 | F1、F4 | `Position`/`Range` 偏移错位导致 Hover/跳转/重命名错行或截断 |
 | **B4. 子目录嵌套项目（`projectPaths`）** | 根目录不是构建根，真实构建项目位于子目录（如 `android/`、`backend/`） | F5 | 类似 Flutter/Monorepo 工程结构，验证子目录自动发现、Link Project 与相对路径映射 |
 | **B5. 运行与断点调试入口** | 标准 `main` 方法、JUnit 测试方法、以及可在反编译 `.class` 上设断点的目标类 | F1、F2、F4 | CodeLens 丢失、Run/Debug 拼接 `runtimeClasspath` 漏传递依赖或错用 `compileClasspath`、反编译行号断点偏移 |
@@ -137,5 +139,5 @@ test-fixtures/kb-ecosystem-fixture/
 | `T8.2` | Gradle Java / Kotlin / 混合真实导入闭环 | `GradleProjectImporter` 导入 F2/F3/F4 → 推送至 `kb-jvm-server`，验证 `project` 依赖图与 `kotlinDslScripts` | F2–F4 | `MultiFixtureImporterE2ETest` |
 | `T8.3` | AGP 多模块与子目录嵌套（`projectPaths`） | F5 多 variant `classesDirs`（过滤 unitTest/androidTest）、`R`/`BuildConfig` 生成源码、子目录 `android/` 发现与 `android {}` DSL 跳转 | F5 | `MultiFixtureImporterE2ETest` |
 | `T8.4` | Groovy DSL + Composite Build / `buildSrc` | F6 `includeBuild`、`buildSrc`、`libs.versions.toml` 导入与 `build.gradle` 语法/补全 | F6 | `MultiFixtureImporterE2ETest` |
-| `T8.5` | 多 JDK、CRLF 与 UTF-16 代理对偏移 | JDK 8/17/21 语法与含中文/Emoji/CRLF 文件的诊断、Hover、Definition 行列精确无偏移 | F1、F4 | `FullEcosystemE2ETest` |
+| `T8.5` | 多 JDK、CRLF 与 UTF-16 代理对偏移 | JDK 8/11/17/21/25 语法与含中文/Emoji/CRLF 文件的诊断、Hover、Definition 行列精确无偏移 | F1、F4 及版本靶 | `FullEcosystemE2ETest` + `test-matrix-lsp.mjs` |
 | `T8.6` | 运行与调试闭环（CodeLens + 增量编译 + DAP） | `main`/JUnit CodeLens、`kb/compileWorkspace` 增量编译、`runtimeClasspath` 装配、源码与反编译 `.class` 断点命中 | F1、F2、F4 | `FullEcosystemE2ETest` + `test-launch-plan.mjs` |

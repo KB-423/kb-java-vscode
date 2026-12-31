@@ -10,8 +10,8 @@ IntelliJ IDEA–style **Gradle** project analyzer, Groovy DSL IntelliSense, and 
   - Strict SHA-256 fingerprint snapshot caching (`~/.cache/kb-lang/snapshots/`) for instant restarts
   - Configurable auto-sync behavior (`kb.gradle.syncOnBuildFileChange`: `manual`, `all`, `prompt`, `never`) with debounce
 - **IDEA-Style Gradle Tool Window**
-  - Root and subproject Tasks grouped by category, Dependencies tree (`group:artifact:version [scope]`), and Source Roots
-  - One-click **Run Task**, **Debug Task**, **Execute Gradle Task...**, **Stop Running Gradle Build**, **Toggle Offline (`--offline`)**, and **Link Gradle Project**
+  - Root project node (`rootProject.name` with directory-name description), grouped `Tasks`, `Dependencies`, `Source Roots`, and submodules
+  - One-click **Run Task**, **Debug Task**, **Execute Gradle Task...**, **Stop Running Gradle Build**, **Download Sources**, **Toggle Offline (`--offline`)**, **Toggle Skip Tests (`-x test`)**, **Link Gradle Project**, and **Ignore/Unignore Gradle Project**
   - Managed execution streams live logs to the `KB Gradle` Output channel without cluttering your terminal
 - **Gradle Groovy DSL & Version Catalog Support**
   - Syntax highlighting and completions for `build.gradle`, `settings.gradle`, `init.gradle`, and `libs.versions.toml`
@@ -32,8 +32,12 @@ IntelliJ IDEA–style **Gradle** project analyzer, Groovy DSL IntelliSense, and 
 | `kb.gradle.gradleHome` | `""` | Custom `GRADLE_HOME` installation directory |
 | `kb.gradle.gradleUserHome` | `""` | Custom `GRADLE_USER_HOME` for caches and wrapper distributions |
 | `kb.gradle.vmOptions` | `""` | JVM options for Gradle Daemon and task execution (e.g. `-Xmx2g`) |
+| `kb.gradle.properties` | `{}` | Gradle project properties passed as `-P<key>=<value>` to sync and tasks |
+| `kb.gradle.ignoredProjects` | `[]` | Gradle project directories ignored during import |
 | `kb.gradle.offline` | `false` | Run Gradle import and tasks in offline mode (`--offline`) |
+| `kb.gradle.skipTests` | `false` | Pass `-x test` when running Gradle tasks from the tool window |
 | `kb.gradle.syncOnBuildFileChange` | `"manual"` | When to sync after build file edits (`manual`, `all`, `prompt`, `never`) |
+| `kb.gradle.syncDebounceMs` | `1500` | Debounce delay (ms) before syncing after build file changes |
 
 ## License
 

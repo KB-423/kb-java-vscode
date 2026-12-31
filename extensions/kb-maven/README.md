@@ -32,6 +32,8 @@ IntelliJ IDEA–style **Maven** project analyzer, `pom.xml` IntelliSense, depend
 | `kb.maven.userSettingsFile` | `""` | Custom `settings.xml` path applied to both import and goal execution |
 | `kb.maven.localRepository` | `""` | Custom local Maven repository path |
 | `kb.maven.offline` | `false` | Run Maven import and goals in offline mode (`-o`) |
+| `kb.maven.syncOnBuildFileChange` | `"manual"` | When to sync after `pom.xml` edits (`manual`, `all`, `prompt`, `never`) |
+| `kb.maven.syncDebounceMs` | `1500` | Debounce delay (ms) before syncing after `pom.xml` changes |
 | `kb.maven.skipTests` | `false` | Pass `-DskipTests` when running Maven goals |
 | `kb.maven.activeProfiles` | `[]` | Active Maven profile IDs applied to import and goal execution |
 

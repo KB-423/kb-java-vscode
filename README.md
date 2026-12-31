@@ -13,6 +13,7 @@
   - `kb-jvm-server`：单 JVM 统一语言后端（静态集成 `kb-semantic-core` 与 `kb-kotlin-core`，Kotlin 引擎按需惰性初始化）
   - `kb-semantic-core`：Java 语义引擎（LSP4J + `javac` Compiler Tree API + Vineflower JAR 反编译 + DAP 调试）
   - `kb-kotlin-core`：Kotlin / `.gradle.kts` 语义引擎（语法高亮、补全、跳转与未编译 Java Stub 互通）
+  - `kb-kotlin-k2`：Kotlin 2.5 K2 Analysis API Standalone 封装层
   - `kb-plugin-gradle`：`kb-gradle-server`（Gradle Tooling API + JSON-RPC + 严格指纹缓存）
   - `kb-plugin-maven` + `kb-maven-worker`：`kb-maven-server`（Maven Resolver / Aether + 隔离工作进程 + `settings.xml` 解析 + 严格指纹缓存）
 - `extensions/`：三个独立 VS Code 扩展
@@ -48,10 +49,10 @@
 - **IDEA 风格侧边栏**：Clean / Default / Site 完整生命周期、effective POM 插件及其 execution/goal、依赖树（`groupId:artifactId:version [scope]`）、Local / Central / Remote / Plugin Repositories、Source Roots、一键切换 `-o` 离线模式与 `-DskipTests`。
 
 ### 3. Gradle 插件（`kb-gradle` + `kb-gradle-server`）
-- **插件托管执行 & Output 面板流式日志**：由插件直接拉起 `gradle`/`gradlew` 执行 Task，纯文本实时输出到 **`KB Gradle`** Output 面板，支持 **Execute Gradle Task...** 与 **Stop Running Gradle Build**。
-- **环境配置双生效**：支持指定 `JAVA_HOME`、`GRADLE_HOME`、`GRADLE_USER_HOME`、JVM 参数（`vmOptions`）与 `--offline` 离线模式，同时作用于 Gradle Tooling API 导入与任务执行。
-- **Kotlin / `.gradle.kts` 开箱即用**：内置 `kotlin` 语言关联与语法高亮，自动注入 Gradle API / Kotlin DSL 脚本 classpath。
-- **IDEA 风格侧边栏**：根级全局 Tasks（按 group 分组）、子模块 Tasks、依赖树（`group:artifact:version [scope]`）、Source Roots、多项目路径配置与一键 Link。
+- **插件托管执行 & Output 面板流式日志**：由插件直接拉起 `gradle`/`gradlew` 执行 Task，纯文本实时输出到 **`KB Gradle`** Output 面板，支持 **Execute Gradle Task...**、**Stop Running Gradle Build**、**Download Sources**、**Toggle Skip Tests (`-x test`)** 与 **Ignore/Unignore Project**。
+- **环境配置双生效**：支持指定 `JAVA_HOME`、`GRADLE_HOME`、`GRADLE_USER_HOME`、JVM 参数（`vmOptions`）、Gradle 项目属性（`kb.gradle.properties` → `-P<key>=<value>`）与 `--offline` 离线模式，同时作用于 Gradle Tooling API 导入与任务执行。
+- **Groovy DSL 与 Kotlin DSL 协作**：内置 `gradle-groovy`（`*.gradle` / `libs.versions.toml`）高亮与 AST 级 IntelliSense；同步时采集 `kotlinDslScripts` 与脚本 classpath 推送至 `kb-java`（`kotlin` 语言关联与语法高亮由 `kb-java` 统一提供）。
+- **IDEA 风格侧边栏与运行委托**：根项目节点以 `rootProject.name` 为主标题、项目目录名为副标题（不含冗余 `Gradle` 字样），下挂 `Tasks`、`Dependencies`、`Source Roots` 与子模块；Java/Kotlin `main()` 运行与调试统一委托 Gradle `JavaExec`。
 
 ### 4. 严格指纹磁盘快照缓存（对齐 IDEA）
 - Maven 与 Gradle 导入后的 `WorkspaceContext`（模块、源码根目录、任务、完整传递依赖 classpath）自动缓存至 `~/.cache/kb-lang/snapshots/`（不污染项目 Git 仓库）。
@@ -104,12 +105,23 @@ code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 | `kb.backend.javaHome` | `string` | `""` | 仅用于启动 KB 后端的 JDK 17+ 目录（编辑 Java 21+ 项目建议使用 JDK 21+），不影响项目编译/运行 JDK |
 | `kb.java.serverPath` | `string` | `"kb-jvm-server"` | 可选的外部 `kb-jvm-server` 覆盖路径；默认使用内置统一后端 |
 | `kb.java.javaHome` | `string` | `""` | 项目 JDK 目录，用于增量编译、Run/Debug 和项目级兼容性；为空时使用 VS Code 进程的 JDK |
+| `kb.java.referencedLibraries` | `string[]` | `[]` | 独立 Java 单文件模式的附加 JAR、类目录或 glob 路径（如 `"lib/**/*.jar"`），作用于 LSP 分析、编译与 Run/Debug |
 | `kb.java.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-jvm-server --socket` 实例（`0` 表示使用 stdio） |
 | `kb.java.inlayHints.parameterNames` | `"literals" \| "all" \| "none"` | `"literals"` | Java / Kotlin / Gradle KTS 方法与构造器调用的参数名 Inlay Hints 模式 |
 | `kb.java.run.buildBeforeLaunch` | `boolean` | `true` | 启动或重启前增量编译目标模块，确保断点与最新源码一致 |
 | `kb.java.run.console` | `"internalConsole" \| "integratedTerminal" \| "externalTerminal"` | `"internalConsole"` | Run/Debug 控制台位置 |
 | `kb.java.debug.hotCodeReplace` | `"auto" \| "manual" \| "never"` | `"auto"` | 控制调试期间的 JDWP 热重载模式：`auto` 保存自动防抖触发，`manual` 仅手动触发，`never` 彻底关闭 |
 | `kb.java.debug.hotCodeReplace.onFailure` | `"prompt" \| "restart"` | `"prompt"` | 热重载失败（如增删字段/修改方法签名）时的处理方式：`prompt` 弹错并提供 Restart/Show Output，`restart` 弹错后自动重启根调试会话 |
+| `kb.java.clearOutputBeforeRun` | `boolean` | `true` | 执行构建或独立运行前清空 `KB Java & Kotlin` Output 通道 |
+| `kb.java.autoScaffoldNewFile` | `boolean` | `true` | 新建空 `.java` 文件时自动插入推导的 `package` 声明与 `public class` 骨架 |
+| `kb.java.autoRenameFileOnPublicClassChange` | `boolean` | `true` | 修改并保存顶层 `public` 类/接口/枚举/record 名时自动重命名 `.java` 文件 |
+| `kb.java.format.style` | `"idea" \| "palantir" \| "aosp" \| "google"` | `"idea"` | Java 代码格式化预设风格 |
+| `kb.java.format.formatJavadoc` | `boolean` | `true` | 格式化 Java 文件时同步格式化 Javadoc 注释 |
+| `kb.java.format.fixImports` | `boolean` | `true` | 全文格式化时按 IDEA 布局自动整理、去重并移除未使用导入 |
+| `kb.java.format.indentSize` | `number` | `0` | 自定义缩进空格数（`0` 使用当前预设默认值） |
+| `kb.java.format.useTabs` | `boolean` | `false` | 缩进使用 Tab 而非空格 |
+| `kb.java.format.insertFinalNewline` | `boolean` | `true` | 格式化后确保文件末尾包含换行符 |
+| `kb.java.format.trimTrailingWhitespace` | `boolean` | `true` | 格式化时移除每行行尾空白 |
 
 ### KB Maven（`kb.maven.*`）
 
@@ -121,6 +133,9 @@ code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 | `kb.maven.userSettingsFile` | `string` | `""` | 挂载自定义 `settings.xml` 路径（导入与执行均生效，对应 `-s` 参数与镜像/仓库解析） |
 | `kb.maven.localRepository` | `string` | `""` | 指定本地仓库路径；为空时自动读取 `settings.xml` 中的 `<localRepository>`，再回退 `~/.m2/repository` |
 | `kb.maven.offline` | `boolean` | `false` | 离线模式（`-o`），同时作用于导入与 Goal 执行 |
+| `kb.maven.syncOnBuildFileChange` | `"manual" \| "all" \| "prompt" \| "never"` | `"manual"` | 编辑 `pom.xml` 后触发 Maven 同步的策略 |
+| `kb.maven.syncDebounceMs` | `number` | `1500` | `pom.xml` 变更后的同步防抖延迟（ms） |
+| `kb.maven.clearOutputBeforeRun` | `boolean` | `true` | 开始同步或执行 Goal 前清空 `KB Maven` Output 通道 |
 | `kb.maven.showBasicPhases` | `boolean` | `true` | Lifecycle 仅显示常用阶段；关闭后显示 Clean、Default、Site 的完整阶段 |
 | `kb.maven.showArtifactId` | `boolean` | `false` | 在模块描述中显示 `groupId:artifactId` |
 | `kb.maven.showVersion` | `boolean` | `false` | 在模块描述中显示 Maven 项目版本 |
@@ -138,11 +153,17 @@ code --install-extension "./kb-maven/kb-maven-0.2.0.vsix" --force
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `kb.gradle.projectPaths` | `string[]` | `[]` | Gradle 项目目录列表（支持相对工作区或绝对路径）；为空时自动检测工作区根目录 |
+| `kb.gradle.ignoredProjects` | `string[]` | `[]` | 导入时忽略的 Gradle 项目目录列表 |
 | `kb.gradle.javaHome` | `string` | `""` | 指定 JDK 路径（`JAVA_HOME`），同时作用于 Gradle Tooling API 导入与 Task 执行 |
 | `kb.gradle.gradleHome` | `string` | `""` | 指定自定义 Gradle 安装目录（`GRADLE_HOME`），同时用于导入与 Task 执行 |
 | `kb.gradle.gradleUserHome` | `string` | `""` | 挂载自定义 `GRADLE_USER_HOME` 缓存与 Wrapper 分发目录 |
 | `kb.gradle.vmOptions` | `string` | `""` | Gradle Daemon 与任务执行的 JVM 参数（例如 `"-Xmx2g -Dfile.encoding=UTF-8"`） |
+| `kb.gradle.properties` | `object` | `{}` | 以 `-P<key>=<value>` 形式同时传递给 Gradle 同步与任务执行的项目属性 |
 | `kb.gradle.offline` | `boolean` | `false` | 离线模式（`--offline`），同时作用于导入与 Task 执行 |
+| `kb.gradle.skipTests` | `boolean` | `false` | 从工具窗口执行 Gradle Task 时自动附加 `-x test` |
+| `kb.gradle.syncOnBuildFileChange` | `"manual" \| "all" \| "prompt" \| "never"` | `"manual"` | 编辑构建脚本或 `libs.versions.toml` 后触发 Gradle 同步的策略 |
+| `kb.gradle.syncDebounceMs` | `number` | `1500` | 构建文件变更后的同步防抖延迟（ms） |
+| `kb.gradle.clearOutputBeforeRun` | `boolean` | `true` | 开始同步或执行 Task 前清空 `KB Gradle` Output 通道 |
 | `kb.gradle.serverPath` | `string` | `"kb-gradle-server"` | 可选的外部 `kb-gradle-server` 覆盖路径；默认使用内置后端 |
 | `kb.gradle.socketPort` | `number` | `0` | 可选 TCP 端口，连接已运行的 `kb-gradle-server --socket` 实例（`0` 表示使用 stdio） |
 

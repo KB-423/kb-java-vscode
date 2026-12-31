@@ -100,7 +100,7 @@
 | **F1** | P0 | `hover` | 显示完整类型/方法签名与 Javadoc/KDoc；无源码 JAR 避免阻塞式全量反编译。 | ✅ 已完成 | `JavaCompilerEngine.java`, `GroupFReadingAidsSpecTest#f1_f2_*` |
 | **F2** | P1 | `signatureHelp` | 重载匹配与 `activeParameter` 切换；无 `-parameters` JAR 从 `LocalVariableTable` 恢复真实参数名。 | ✅ 已完成 | `JavaCompilerEngine.java`, `ClassParameterNameReader.java`, `GroupFReadingAidsSpecTest#f1_f2_*` |
 | **F3** | P1 | `semanticTokens/full` | 合法 5 元组编码；区分包/类/接口/枚举/注解/静态成员/构造器；未解析符号不得误标静态类。 | ✅ 已完成 | `SemanticTokensCollector.java`, `GroupFReadingAidsSpecTest#f3_f4_*` |
-| **F4** | P2 | `inlayHint` | 仅在真实字面量参数处显示，不在注解属性等冗余处显示。 | ✅ 已完成 | `InlayHintProvider.java`, `GroupFReadingAidsSpecTest#f3_f4_*` |
+| **F4** | P2 | `inlayHint` | 支持 `literals` / `all` / `none` 三态模式（`literals` 仅字面量与类字面量、`all` 全量并抑制同名噪声、`none` 关闭），不在注解属性等冗余处显示。 | ✅ 已完成 | `InlayHintProvider.java`, `GroupFReadingAidsSpecTest#f3_f4_*` |
 | **F5** | P2 | `documentHighlight` / `selectionRange` / `foldingRange` | 区分 `Read`/`Write` 高亮；逐层扩选；导入/注释/类/方法可折叠。 | ✅ 已完成 | `JavaIdeaFeatures.java`, `GroupFReadingAidsSpecTest#f5_*` |
 
 ---
@@ -121,7 +121,7 @@
 | 编号 | 优先级 | 功能项 | 预期行为与验收标准 | 状态 | 关联实现与测试 |
 | :--- | :---: | :--- | :--- | :---: | :--- |
 | **H1** | P1 | `codeLens` + 增量编译 | `main` 与测试方法展示 Run/Debug CodeLens；`kb/compileWorkspace` 仅重编脏文件。 | ✅ 已完成 | `JavaIdeaFeatures.java`, `JavaCompilerEngine.java`, `GroupHRuntimeAndDebugSpecTest#h1_*` |
-| **H2** | P1 | DAP 调试 | 源码与反编译 `.class` 断点命中、单步/变量查看；兼容 JDK 8 / 17 / 21。 | ✅ 已完成 | `KbJavaDebugServer.java`, `KbJavaDebugServerTest.java`, `GroupHRuntimeAndDebugSpecTest#h2_*` |
+| **H2** | P1 | DAP 调试 | 源码与反编译 `.class` 断点命中、单步/变量查看；兼容 JDK 8 / 11 / 17 / 21 / 25+。 | ✅ 已完成 | `KbJavaDebugServer.java`, `KbJavaDebugServerTest.java`, `GroupHRuntimeAndDebugSpecTest#h2_*` |
 | **H3** | P1 | 扩展侧项目检测与边窗显隐 | `kb-maven` / `kb-gradle` 视图通过 `kb.maven.hasProjects` / `kb.gradle.hasProjects` 上下文门控，无项目时自动隐藏边窗并监听构建文件增删。 | ✅ 已完成 | `extensions/kb-maven/package.json`, `extensions/kb-maven/src/extension.ts`, `extensions/kb-gradle/package.json`, `extensions/kb-gradle/src/extension.ts`, `GroupHRuntimeAndDebugSpecTest#h3_*` |
 
 ---

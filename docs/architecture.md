@@ -27,7 +27,7 @@ VS Code Extension Host（共 3 个扩展）
 
 ### 核心设计原则
 1. **语义与构建彻底解耦**：`kb-jvm-server` 不包含任何 Gradle/Maven 依赖与解析逻辑，彻底消除多构建工具之间的 ClassLoader 污染与版本冲突。
-2. **后端分模块、前端 3 插件一体化**：后端继续按 `kb-workspace-api`、`kb-jvm-server`、`kb-semantic-core`、`kb-kotlin-core`、`kb-plugin-gradle`、`kb-plugin-maven` 模块化开发；前端取消独立 `kb-workspace`、`kb-kotlin` 分包与动态外挂 JAR 加载模式，收敛为 **`kb-java`（Java/Kotlin 统一 LSP）+ `kb-gradle` + `kb-maven`** 三个扩展。
+2. **后端分模块、前端 3 插件一体化**：后端继续按 `kb-workspace-api`、`kb-jvm-server`、`kb-semantic-core`、`kb-kotlin-core`、`kb-kotlin-k2`、`kb-plugin-gradle`、`kb-plugin-maven`、`kb-maven-worker` 模块化开发；前端取消独立 `kb-workspace`、`kb-kotlin` 分包与动态外挂 JAR 加载模式，收敛为 **`kb-java`（Java/Kotlin 统一 LSP）+ `kb-gradle` + `kb-maven`** 三个扩展。
 3. **进程内惰性初始化**：`kb-jvm-server` 静态聚合 Java 与 Kotlin 模块随 `kb-java` 一体化打包，但在纯 Java 工程下保持 Kotlin 分析引擎未初始化，保证零额外内存与 CPU 开销。
 4. **独立分发（clangd 模式）**：后端通过 Gradle `application` 插件打包为标准发行包（`bin/` 启动脚本 + `lib/*.jar`），避开 Fat JAR 的 `META-INF/services` 与 Multi-Release 冲突。
 
@@ -54,14 +54,17 @@ VS Code Extension Host（共 3 个扩展）
 kb-java-vscode/
 ├── docs/
 │   ├── architecture.md          # 本架构与契约文档
+│   ├── feature-tree.md          # 全模块树形功能清单
 │   ├── module-capabilities.md   # 各模块详细功能规格
+│   ├── lsp-capability-spec.md   # LSP 45 项能力规格与 20 项交互契约
 │   ├── e2e-test-matrix.md       # 全场景 E2E 测试目标树与夹具说明
-│   └── unified-lsp-host-plan.md # 单 JVM 后端与 Kotlin K2 升级方案
-├── server/                      # Gradle 多模块（Kotlin DSL + Gradle Wrapper）
+│   └── quality-target-matrix.md # 全栈质量标靶与发版门禁总纲
+├── server/                      # Gradle 多模块（Kotlin DSL + Gradle Wrapper，共 8 个模块）
 │   ├── kb-workspace-api/        # 共享数据契约、JSON-RPC 传输基类、内部 SPI 接口
 │   ├── kb-jvm-server/           # 单 JVM 统一语言后端（聚合 Java & Kotlin 模块）
 │   ├── kb-semantic-core/        # Java 语义引擎（Javac/AST + Vineflower + DAP）
 │   ├── kb-kotlin-core/          # Kotlin / KTS 语义引擎（惰性初始化 + Stub 互通）
+│   ├── kb-kotlin-k2/            # Kotlin 2.5 K2 Analysis API Standalone 封装层
 │   ├── kb-plugin-gradle/        # kb-gradle-server（Gradle Tooling API + JSON-RPC）
 │   ├── kb-plugin-maven/         # kb-maven-server（Maven Resolver + JSON-RPC）
 │   └── kb-maven-worker/         # Maven 隔离解析工作进程
@@ -77,7 +80,7 @@ kb-java-vscode/
 ## 4. 核心数据契约（`kb-workspace-api`）
 
 ### 4.1 `WorkspaceContext` 模型
-构建分析器（`kb-gradle-server` / `kb-maven-server`）向前端及 `kb-java-server` 传递的唯一标准上下文结构：
+构建分析器（`kb-gradle-server` / `kb-maven-server`）向前端及 `kb-jvm-server` 传递的唯一标准上下文结构：
 
 ```json
 {
@@ -86,6 +89,14 @@ kb-java-vscode/
   "buildTool": "gradle | maven",
   "revision": "number (由内置工作区总线发布时分配)",
   "targetJavaVersion": "string (例如 '17', '21', '25'，可空)",
+  "fromCache": "boolean",
+  "stale": "boolean (同步失败回退 LKG 快照时为 true)",
+  "syncError": "string (可空)",
+  "lastSyncedAtEpochMs": "number (可空)",
+  "availableProfiles": ["string (Maven 可用 Profile)"],
+  "activeProfiles": ["string (Maven 激活 Profile)"],
+  "scriptClasspath": ["string (Gradle 脚本类路径 JAR)"],
+  "kotlinDslScripts": { "<scriptAbsPath>": { "classPath": ["string"], "implicitImports": ["string"] } },
   "modules": [
     {
       "name": "string (模块名)",
@@ -95,15 +106,25 @@ kb-java-vscode/
       "packaging": "string (可空)",
       "sourceRoots": ["string (main 源码目录绝对路径)"],
       "testSourceRoots": ["string (test 源码目录绝对路径)"],
+      "generatedSourceRoots": ["string (APT/KSP 等生成源码目录绝对路径)"],
+      "testGeneratedSourceRoots": ["string (test 生成源码目录绝对路径)"],
       "resourceRoots": ["string (资源目录绝对路径)"],
       "classpath": ["string (依赖 JAR 或 class 目录绝对路径)"],
       "runtimeClasspath": ["string"],
       "testClasspath": ["string"],
       "testRuntimeClasspath": ["string"],
+      "annotationProcessorPath": ["string"],
       "sourceJars": ["string (对应的 -sources.jar 绝对路径)"],
       "classesDirs": ["string (多输出目录，例如 Java/Kotlin/AGP)"],
+      "testClassesDirs": ["string (test 输出目录)"],
       "resourcesDir": "string (处理后的资源输出目录，可空)",
       "languages": ["java | kotlin"],
+      "targetJavaVersion": "string (模块级目标 Java 版本，可空)",
+      "sourceJavaVersion": "string (模块级源 Java 版本，可空)",
+      "enablePreview": "boolean (是否启用预览特性)",
+      "kotlinLanguageVersion": "string (模块级 Kotlin 语言版本，可空)",
+      "kotlinJvmTarget": "string (模块级 Kotlin JVM 目标版本，可空)",
+      "groovyDsl": "{ configurations, extensions, extraProperties } (Gradle Groovy 元数据，可空)",
       "diagnostics": [
         {
           "code": "UNRESOLVED_OUTPUT_DIR | UNRESOLVED_DEPENDENCY | ...",
@@ -167,7 +188,7 @@ kb-java-vscode/
 - Maven 导入器：保留 reactor 模块的真实 `groupId:artifactId`（模块名即 `artifactId`）；reactor 兄弟模块不写入
   `classpath`，只能从其源码根解析。
 
-消费方（如 `kb-java-server` 的 `WorkspaceIndex`）必须同时识别这两种形式，否则 Maven 多模块项目的跨模块跳转与
+消费方（如 `kb-jvm-server` 中 `kb-semantic-core` 的 `WorkspaceIndex`）必须同时识别这两种形式，否则 Maven 多模块项目的跨模块跳转与
 诊断会失效。
 
 ### 4.2 后端命令行与传输契约
@@ -202,6 +223,8 @@ export interface KbWorkspaceBusApi {
 - `subscribeWorkspace(..., { replay: true })` 保证后激活模块立即收到最新快照。
 
 ### 5.2 构建分析器 RPC 协议（`kb-gradle-server` / `kb-maven-server`）
+> **协议定位说明**：当前构建分析器使用以下轻量私有 JSON-RPC 契约（非标准 Build Server Protocol）；演进至标准 BSP（`build/initialize`、`workspace/buildTargets`、`buildTarget/compile`、`buildTarget/test` 等）已列入规划，见 [module-capabilities.md §5.4](module-capabilities.md#54-标准-bsp-协议与-gradle--maven-工具链进阶)。
+
 基于 JSON-RPC 2.0：
 - **Request `kb/importProject`**
   - 参数：`{ "rootDir": "/abs/path/to/project" }`
@@ -228,6 +251,18 @@ export interface KbWorkspaceBusApi {
    - 方向：`kb-java` -> `kb-jvm-server`
    - 返回：`number`（每次调试会话独占的 `127.0.0.1` 临时端口）
    - 后续：VS Code 通过 `DebugAdapterServer` 连接该端口，使用标准 DAP 完成 `launch`、`setBreakpoints`、`configurationDone` 与 `stopped` 事件；调试器类型同时支持 `java` 与 `kb-java`
+5. **Notification `kb/recheckWorkspace`**
+   - 语义：触发工作区已打开文档的全量重新诊断。
+6. **Notification `kb/syncStatus`**
+   - 参数：`{ "syncing": boolean }`
+   - 语义：构建同步期间抑制过渡态假报错，结束后恢复诊断。
+7. **Request `kb/compileWorkspace`**
+   - 语义：执行进程内增量编译（主要用于 Maven / 热重载前置编译）。
+8. **Request `kb/resolveTypeLocation`**
+   - 参数：目标 FQN、源文件名及可选运行时 JAR 文件名提示。
+   - 语义：解析控制台堆栈与日志类名的源码或反编译定位 URI。
+9. **Request `kb/listJdkEntries`**
+   - 语义：读取 JDK `jrt:/` 模块与类条目，供 `External Libraries` 视图浏览。
 
 ---
 
@@ -248,10 +283,10 @@ export interface KbWorkspaceBusApi {
 ---
 
 ## 7. MVP 验收标准
-1. `server/` 四个模块均可通过 `./gradlew build test installDist` 构建并通过全部单元测试与集成测试。
+1. `server/` 全部 8 个模块均可通过 `./gradlew build test installDist` 构建并通过全部单元测试与集成测试。
 2. `kb-gradle-server` 能解析真实 Gradle Java 项目（含第三方依赖），返回完整 `WorkspaceContext`。
 3. `kb-maven-server` 能解析真实 Maven Java 项目（含第三方依赖），返回完整 `WorkspaceContext`。
-4. `kb-java-server` 接收 `kb/updateWorkspace` 后，对工作区内的 Java 文件执行 `textDocument/definition`（F12）：
+4. `kb-jvm-server` 接收 `kb/updateWorkspace` 后，对工作区内的 Java 文件执行 `textDocument/definition`（F12）：
    - 支持项目内跨文件类/方法/字段跳转；
    - 支持跨第三方 JAR 类/方法跳转，并通过 `kb/resolveJarEntry` 返回源码或 Vineflower 反编译源码；
    - 支持 JDK 标准库类（如 `java.lang.String`）跳转。

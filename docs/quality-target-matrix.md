@@ -17,7 +17,8 @@
 | :--- | :--- | :--- |
 | **P0（一等公民，发版门禁）** | Java 8 / 11 / 17 / 21 / 25 语法、标准库与 JPMS；Maven 单/多模块（Java）；Gradle Java / 纯 Kotlin / Java-Kotlin 混编 / AGP（Android）/ Groovy DSL / Composite Build（`includeBuild` & `buildSrc`）；Lombok / APT / KSP；`main()` 与 JUnit Run / Debug / Restart / HCR；核心 LSP（含 Contract 1–20、文件/包重构、反编译二次导航） | 100% 标靶与契约通过，零已知回归 |
 | **P1（可用保障）** | 单文件 `.java` / `.kt`（含 `kb.java.referencedLibraries`）；普通 `.kts` 脚本；VS Code 原生 `TaskProvider`、`TestExplorer`、状态栏快捷菜单、`toggleInlayHintsMode`、`Java Projects` / `External Libraries` 视图联动 | 核心流程跑通，失败有明确提示 |
-| **Out of Scope（明确不做 / 诚实降级）** | **Kotlin + Maven（`kotlin-maven-plugin`）**（对齐 `docs/e2e-test-matrix.md`，Maven 目录意外打开 `.kt` 按裸单文件降级，不崩溃）；未导入完成或缺少模板 JAR 的 `.gradle.kts`；无法精确匹配签名的重载参数名；非标准魔改插件生成的隐式字节码 | **宁可静默返回空，绝不发假报错、绝不贴假提示** |
+| **Roadmap（`📋 规划中`）** | 对标 **IntelliJ IDEA Community** 的增量规划项（Generate/重构全套、静态检查与 DFA、Smart Type/Live Templates、视觉提示/Gutter/Bytecode/语言注入、异常断点/观察点/Drop Frame/Thread Dump、标准 BSP 与 Gradle/Maven 工具链进阶），详见 [docs/module-capabilities.md §5](module-capabilities.md#5-对标-idea-community-规划能力规格-规划中) 与 [docs/feature-tree.md §八](feature-tree.md#八对标-intellij-idea-community-演进规划与边界) | 按规划阶段逐步落地并补齐专项验收 |
+| **Out of Scope（明确不做 / 诚实降级）** | **Kotlin + Maven（`kotlin-maven-plugin`）**（Maven 目录意外打开 `.kt` 按裸单文件降级，不崩溃）；**代码覆盖率（JaCoCo Test Coverage）**；**框架专项智能（Spring Boot / MyBatis 等 IDEA Ultimate 能力，留给独立生态扩展）**；未导入完成或缺少模板 JAR 的 `.gradle.kts`；无法精确匹配签名的重载参数名；非标准魔改插件生成的隐式字节码 | **宁可静默返回空，绝不发假报错、绝不贴假提示** |
 
 ### 1.2 质量线：5 条系统不变量（Invariants）
 
@@ -63,7 +64,7 @@ kb-java-vscode/
 │   ├── lsp-capability-spec.md                  # 45 项 LSP 规格 + Contract 1–20
 │   ├── e2e-test-matrix.md                      # F1–F7 夹具 + B1–B5 边界 + T1.*–T8.*
 │   └── quality-target-matrix.md                # 本文档（发版门禁总纲与全版本标靶）
-├── test-fixtures/                              # 唯一夹具源头（复用 F1–F7 + 扩充版本靶）
+├── test-fixtures/                              # 唯一夹具源头（F1–F7 + 版本靶 + specs）
 │   ├── maven-java-multi/                       # [F1 / Java 8] Maven 多模块 + Lombok/APT + 隔离模块 + CRLF/UTF-16
 │   ├── gradle-java-multi/                      # [F2 / Java 17] Gradle KTS Java 多模块 + JPMS + Kotlin 零初始化
 │   ├── gradle-kotlin-multi/                    # [F3 / Kotlin 核心] 纯 Kotlin 多模块 + KSP + 协程/inline/重载
@@ -71,16 +72,17 @@ kb-java-vscode/
 │   ├── gradle-agp-multi/                       # [F5 / AGP] Android 多模块 + 子目录 android/ 嵌套 (projectPaths)
 │   ├── gradle-groovy-composite/                # [F6 / Groovy & Composite] Groovy DSL + includeBuild + buildSrc + TOML
 │   ├── standalone-and-empty/                   # [F7 / 单文件 & 空目录] 空工作区门控 + 裸 .java/.kt + 普通 .kts
-│   ├── java11-maven/                           # [新增 Phase 1] Java 11 语法与标准库靶 (--release 11)
-│   ├── java21-gradle/                          # [新增 Phase 1] Java 21 模式匹配/解构/虚拟线程靶 (toolchain=21)
-│   ├── java25-standalone/                      # [新增 Phase 1] Java 25 紧凑源文件/灵活构造器/import module + referencedLibraries
-│   ├── version-sync-matrix/                    # [新增 Phase 3] 同仓库多模块混用 Java 8 / 17 / 21 版本同步靶
-│   └── specs/                                  # [新增 Phase 1–3] 声明式锚点断言（java8..25 / kotlin / kts / bsp）
+│   ├── java8-maven/                            # Java 8 专项语法与标准库靶 (--release 8)
+│   ├── java11-maven/                           # Java 11 语法与标准库靶 (--release 11)
+│   ├── java21-gradle/                          # Java 21 模式匹配/解构/虚拟线程靶 (toolchain=21)
+│   ├── java25-standalone/                      # Java 25 紧凑源文件/灵活构造器/import module + referencedLibraries
+│   ├── version-sync-matrix/                    # 同仓库多模块混用 Java 8 / 21 版本同步靶
+│   └── specs/                                  # 声明式锚点断言（java8..25 / kotlin / kts / bsp）
 └── extensions/
     └── scripts/
-        ├── test-vscode-e2e.mjs                 # 现有真实 --stdio 协议链路
-        ├── test-matrix-lsp.mjs                 # [新增 Phase 1] 读取 test-fixtures/specs/*.spec.json 的通用协议驱动
-        └── test-vscode-host/                   # [新增 Phase 4] @vscode/test-electron 真实 VS Code 宿主测试
+        ├── test-vscode-e2e.mjs                 # 真实 --stdio 协议链路
+        ├── test-matrix-lsp.mjs                 # 读取 test-fixtures/specs/*.spec.json 的通用协议驱动
+        └── test-vscode-host/                   # @vscode/test-electron 真实 VS Code 宿主测试
 ```
 
 ---
@@ -89,7 +91,7 @@ kb-java-vscode/
 
 ### 3.1 各版本靶工程与必测语法/标准库清单
 
-#### Java 8（复用并扩充 `F1: test-fixtures/maven-java-multi/`，`--release 8`）
+#### Java 8（`java8-maven/` 专项靶 + `F1: test-fixtures/maven-java-multi/`，`--release 8`）
 * **结构**：多模块 `mod-api` + `mod-service` + 无关兄弟模块 `mod-isolated`（验证隔离）。
 * **必测语法**：Lambda、静态/实例/构造器方法引用 `::`、接口 `default` / `static` 方法、重复注解 `@Repeatable`、类型注解。
 * **必测标准库与生态**：`java.util.stream`、`Optional`、`java.time`、Lombok（`@Data`/`@Builder`/`@Slf4j`）、APT `generatedSourceRoots`、JUnit 5 `@Test`。
@@ -203,7 +205,7 @@ Kotlin 2.x 语法统一收敛在 K2 FIR + Analysis API，无需像 Java 那样�
 | :--- | :--- | :--- | :--- |
 | **K1** | **Kotlin 核心语言与 KSP**<br>（复用并扩充 `F3: gradle-kotlin-multi/`） | `data class`、`sealed class/interface`、协程 `suspend`、`inline`/`reified`、扩展函数/属性与自动导入、具名/默认参数、`vararg`、`import kotlin.math.min/max` 多文件 Facade、KSP 生成源码根、JUnit `@Test`（含反引号方法名） | 1. K2 补全/跳转/Hover/Rename/Organize Imports 全通，同文件多处 `String` 独立 range；<br>2. `literals` 下具名参数不重复提示、`vararg` 仅首参提示 `...name =`、`all` 下同名实参抑制；<br>3. 未解析调用**禁止**按位置下标强行对齐参数名；<br>4. 顶层 `fun main()` 出 Run/Debug CodeLens，成员 `fun main(x: Int)` 不误出；<br>5. `@kotlin.Metadata` 路由反编译与 `kb-kt-jar://` 二次导航正常 |
 | **K2** | **Java ↔ Kotlin 双向互调**<br>（复用并扩充 `F4: kb-ecosystem-fixture/`） | `K2JavaStub` 注解全集（`@JvmStatic`、`@JvmOverloads`、`@JvmField`、`@file:JvmName`、`companion object`、默认参数、泛型可空性）；未保存 Java 内存注入 `SharedDocumentStore`；Kotlin 调无 `-parameters` Java JAR/接口抽象方法；跨语言跳转/引用/Rename | 1. Java 调未编译 Kotlin Stub 0 误报并精准跳回 `.kt`；Kotlin 调未编译 Java 重载 0 误报；<br>2. 仅改 Kotlin 方法体不触发 Java 侧无谓重建，改签名立即失效 Java Stub；<br>3. 恢复 Java 参数名严格按精确字节码 descriptor 或无碰撞源码签名匹配（禁 `name#arity` / `uniqueMatch` / `vFile==null` 兜底）；<br>4. 跨语言 `references` 与 `definition` 双向完整 |
-| **K3** | **编译器插件与版本同步**<br>（扩充至 `F3` 或独立子模块） | Gradle Kotlin `compilerOptions.languageVersion` / `jvmTarget` 同步；Spring `all-open` / `no-arg` 等常用编译器插件场景；协程/`inline` 函数断点与 HCR 行为 | 1. `ModuleInfo` 上报的 `kotlinLanguageVersion` / `kotlinJvmTarget` 同步到 K2 模块配置（待 Phase 3 落地）；<br>2. 协程与 `inline` 断点行号映射准确；HCR 遇到合成 `$default` 方法变更给出明确失败提示而非静默失效 |
+| **K3** | **编译器插件与版本同步**<br>（扩充至 `F3` 或独立子模块） | Gradle Kotlin `compilerOptions.languageVersion` / `jvmTarget` 同步；Spring `all-open` / `no-arg` 等常用编译器插件场景；协程/`inline` 函数断点与 HCR 行为 | 1. `ModuleInfo` 上报的 `kotlinLanguageVersion` / `kotlinJvmTarget` 同步到 K2 模块配置（已落地）；<br>2. 协程与 `inline` 断点行号映射准确；HCR 遇到合成 `$default` 方法变更给出明确失败提示而非静默失效 |
 | **K4** | **Gradle Kotlin DSL（`.gradle.kts`）**<br>（复用 `F2` / `F3` / `F4` / `F6`） | `settings.gradle.kts`、`build.gradle.kts`（根 + 子模块）、`gradle/libs.versions.toml`、`plugins {}`、`dependencies {}`、`subprojects {}`、`tasks.register {}`、`HasImplicitReceiver`、Kotlin Assignment 插件（`targetProp = "..."`） | 1. 未导入前与无有效 Gradle 模板 JAR 时**绝不**缓存降级 K2 会话（`hasCachedAnalysis == false`），诊断/InlayHint/补全/Hover/Definition 统一门控；<br>2. 导入后零误报，`libs.xxx` 跳转直达 `libs.versions.toml`（不弹 2-target picker）；<br>3. 补全不生成多余的 `org.gradle.kotlin.dsl.*` 自动 import，不产出重复 Keyword 项；<br>4. `apply(plugin = "java-library")` 具名不提示 |
 | **K5** | **普通 `.kts` 与零初始化红线**<br>（复用 `F7: standalone-and-empty/` + `F1`/`F2`） | 置于 Gradle 工作区内部与外部的普通 `.kts` 脚本；纯 Java 工程（F1 / F2）仅打开 `.java` | 1. 置于 Gradle 工作区内的普通 `.kts` **绝不**借用 `ws.getScriptClasspath()`，仅加载内置 `kotlin-stdlib`；<br>2. 局部定义跳转与偏移映射准确；<br>3. F1 / F2 纯 Java 工程打开 `.java` 时 Kotlin 引擎保持未初始化（`T2.2`） |
 
@@ -227,17 +229,16 @@ BSP 标靶验证构建模型解析、多模块依赖图、缓存/降级、子目
 
 为保证 `pom.xml` / `build.gradle(.kts)` 是**唯一语法版本数据源**，明确列出当前实现状态与待补改造项：
 
-### 6.1 现状与缺口对照
+### 6.1 实现状态对照
 
-| 项目 | 当前代码现状 | 目标规范（Phase 3 改造） |
+| 项目 | 现行实现状态 | 规范要求 |
 | :--- | :--- | :--- |
-| **版本字段粒度** | 仅 `WorkspaceContext.targetJavaVersion`（工作区级），`ModuleInfo` 无版本字段 | 下沉至 `ModuleInfo`（`targetJavaVersion`、`sourceJavaVersion`、`enablePreview`、`kotlinLanguageVersion`、`kotlinJvmTarget`），缺失时回退到 `WorkspaceContext` |
-| **Maven 版本提取** | `MavenProjectImporter` 已提取 `maven.compiler.release` / `target` / `source` / `java.version`（工作区级） | 补齐按模块提取 `maven-compiler-plugin` 配置与 `compilerArgs` 中的 `--enable-preview`（**不**提取 `kotlin-maven-plugin`，遵守 Kotlin+Maven Out of Scope 约定） |
-| **Gradle 版本提取** | `KbImportBuildAction` 仅从 `ideaProject.getJavaLanguageSettings().getTargetBytecodeVersion()` 提取工作区级版本 | 按模块提取 `JavaCompile.options.release` → `java.toolchain.languageVersion` → `sourceCompatibility` + `--enable-preview`，以及 Gradle Kotlin 插件的 `compilerOptions.languageVersion` / `jvmTarget` |
-| **后端 JDK 低于目标版本** | `JavaCompilerEngine.normalizeReleaseVersion()` 返回 `null`，**目前静默忽略** | 不再静默吞掉：发出明确诊断/通知提示用户调高 `kb.backend.javaHome` |
-| **JDK 8 私有 API 兼容** | 增量编译（`JavaCompilerEngine.java:667-686`）已检测 `jre/lib/rt.jar`；但 LSP 分析会话统一拼 `--release` | LSP 分析会话与增量编译对齐：配置了真实 JDK 8 `kb.java.javaHome` 且需访问 `sun.misc.*` 等内部 API 时按策略切 `-source 8 -target 8` + `rt.jar` |
-| **`--enable-preview` 约束** | 尚未透传 | 仅当模块目标版本等于当前后端 JVM 主版本时才传 `--enable-preview`，避免 `javac` 启动报错 |
-| **Kotlin K2 平台版本** | `K2AnalysisFacade` 写死 `JvmPlatforms.defaultJvmPlatform` | 从 `K2ModuleSpec` 读取模块级 `kotlinLanguageVersion` / `kotlinJvmTarget` 构造对应 `JvmPlatform` |
+| **版本字段粒度** | `ModuleInfo` 已包含 `targetJavaVersion`、`sourceJavaVersion`、`enablePreview`、`kotlinLanguageVersion`、`kotlinJvmTarget`（缺失时回退 `WorkspaceContext`） | 按模块下沉，缺失时回退工作区级 |
+| **Maven 版本提取** | `MavenProjectImporter` + `EffectivePomParser` 已按模块提取 `maven.compiler.release` / `target` / `source` 及 `--enable-preview` | 不提取 `kotlin-maven-plugin`（遵守 Kotlin+Maven Out of Scope） |
+| **Gradle 版本提取** | `kb-init.gradle` + `GradleProjectImporter` 已按模块提取 Java 编译版本、`--enable-preview` 以及 Kotlin `compilerOptions.languageVersion` / `jvmTarget` | 与 `build.gradle(.kts)` 为单一数据源 |
+| **JDK 8 私有 API 兼容** | `JavaCompilerEngine` 已在 LSP 分析与增量编译两处检测 JDK 8 `jre/lib/rt.jar` 等库并兼容 `sun.misc.*` 等内部 API | 配置真实 JDK 8 `kb.java.javaHome` 时按策略兼容 |
+| **`--enable-preview` 约束** | `JavaCompilerEngine` 仅在模块目标版本等于当前运行时主版本（`Runtime.version().feature()`）时传递 `--enable-preview` | 避免 `javac` 因版本不匹配启动报错 |
+| **Kotlin K2 平台版本** | `K2WorkspaceSpecBuilder` 读取模块级 `kotlinJvmTarget` / `targetJavaVersion`，`K2AnalysisFacade` 据此构造对应 `JvmPlatform` | 独立模块不再硬编码 `defaultJvmPlatform` |
 
 ---
 
@@ -257,9 +258,9 @@ Layer 2（`@vscode/test-electron` 加载真实打包的 `kb-java` + `kb-gradle` 
 
 ## 8. 分阶段落地路线图
 
-| 阶段 | 交付物 | 验收标志 |
-| :--- | :--- | :--- |
-| **Phase 1：Java 标靶补齐** | 在 `test-fixtures/` 下补齐 `java11-maven/`、`java21-gradle/`、`java25-standalone/`（复用 `F1`/`F2`）+ `test-fixtures/specs/java*.spec.json` + `extensions/scripts/test-matrix-lsp.mjs` | 5 个 Java 版本 26 项断言 100% 绿灯 |
-| **Phase 2：Kotlin & KTS 标靶补齐** | 在 `F3`/`F4`/`F7` 基础上补齐 `K1–K5` 声明式 `specs/*.spec.json`（含 `K2JavaStub` 全注解、参数名精确恢复、降级门控、普通 `.kts` 隔离、纯 Java 零初始化） | `K1–K5` 全绿 |
-| **Phase 3：BSP & 模块级版本同步** | `ModuleInfo` 模块级版本下沉 + Maven/Gradle 提取补全 + `JavaCompilerEngine` / `K2AnalysisFacade` 消费改造 + `test-fixtures/version-sync-matrix/` + `B-MVN`/`B-GRD`/`B-AGP`/`B-EMP`/`B-VER` spec | 多模块混编不同 Java 版本自动同步，后端 JDK 版本不足明确提示，隔离与 LKG 降级全绿 |
-| **Phase 4：VS Code Extension Host** | `extensions/scripts/test-vscode-host/`（`@vscode/test-electron` 加载真实三扩展）+ Test Explorer 自动刷新与结果回填 | 第 7 节 7 大项全部绿灯并接入 CI 发版门禁 |
+| 阶段 | 交付物 | 验收标志 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **Phase 1：Java 标靶补齐** | 在 `test-fixtures/` 下补齐 `java8-maven/`、`java11-maven/`、`java21-gradle/`、`java25-standalone/`（复用 `F1`/`F2`）+ `test-fixtures/specs/java*.spec.json` + `extensions/scripts/test-matrix-lsp.mjs` | 5 个 Java 版本 26 项断言 100% 绿灯 | ✅ 已落地 |
+| **Phase 2：Kotlin & KTS 标靶补齐** | 在 `F3`/`F4`/`F7` 基础上补齐 `K1–K5` 声明式 `specs/*.spec.json`（含 `K2JavaStub` 全注解、参数名精确恢复、降级门控、普通 `.kts` 隔离、纯 Java 零初始化） | `K1–K5` 全绿 | ✅ 已落地 |
+| **Phase 3：BSP & 模块级版本同步** | `ModuleInfo` 模块级版本下沉 + Maven/Gradle 提取补全 + `JavaCompilerEngine` / `K2AnalysisFacade` 消费改造 + `test-fixtures/version-sync-matrix/` + `B-MVN`/`B-GRD`/`B-AGP`/`B-EMP`/`B-VER` spec | 多模块混编不同 Java 版本自动同步，后端 JDK 版本不足明确提示，隔离与 LKG 降级全绿 | ✅ 已落地 |
+| **Phase 4：VS Code Extension Host** | `extensions/scripts/test-vscode-host/`（`@vscode/test-electron` 加载真实三扩展）+ Test Explorer 自动刷新与结果回填 | 第 7 节 7 大项全部绿灯并接入 CI 发版门禁 | ✅ 已落地 |

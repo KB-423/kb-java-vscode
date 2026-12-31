@@ -3,11 +3,16 @@
 本文档按模块拆解 **LSP（Java、Kotlin）** 与 **BSP（Maven、Gradle）** 以及共享平台底座应支持的完整能力清单，细化到协议行为、语言语义、边界容错、缓存失效与 VS Code 交互细节，作为研发实现、Code Review 与端到端验收的权威基线。按代码模块组织的最细粒度树形能力清单见 [docs/feature-tree.md](feature-tree.md)。
 
 > **架构与平台支持边界**：
+> * **对标定位**：聚焦通用 JVM 语言（Java + Kotlin/KTS）与构建工具（Maven + Gradle），**完整对标 IntelliJ IDEA Community**；已落地能力见第 0–4 章，规划中演进项见第 5 章。
 > * **前端 3 插件架构**：取消“Java/Kotlin LSP 拆分下载 + 外部 JAR 动态加载”方案。后端继续保持清晰的 Gradle 多模块拆分，前端最终只分发 **3 个 VS Code 扩展**：
 >   1. **Java / Kotlin 统一 LSP 插件（`kb-java`）**：内置单 JVM 统一服务端 `kb-jvm-server`（静态集成 `kb-semantic-core` 与 `kb-kotlin-core`），同时负责 Java & Kotlin/KTS 语言能力、虚拟文档、DAP 调试，并直接暴露工作区总线 API 供构建插件推送上下文。
 >   2. **Maven BSP 插件（`kb-maven`）**：内置 `kb-maven-server` + `kb-maven-worker`，专注 **Java 单模块 / 多模块**（含 Lombok / APT / 多 Scope / Reactor 传递依赖）。
 >   3. **Gradle BSP 插件（`kb-gradle`）**：内置 `kb-gradle-server`，覆盖 **Java 多模块、纯 Kotlin 多模块、Java/Kotlin 混合多模块、AGP（Android）多模块、KTS & Groovy DSL、Composite Build / `buildSrc` / Version Catalog**。
-> * **明确不做**：**Kotlin + Maven**（`kotlin-maven-plugin`）不纳入支持范围；在 Maven 工作区中打开 `.kt` 文件时按裸单文件降级，保证不崩溃。
+> * **构建服务协议说明**：当前 `kb-maven-server` / `kb-gradle-server` 采用私有轻量 JSON-RPC（`kb/importProject` / `kb/health` / `kb/analyzeGroovyScript`），规划演进至标准 Build Server Protocol（见 §5.4）。
+> * **明确不做（Out of Scope）**：
+>   1. **Kotlin + Maven（`kotlin-maven-plugin`）**：在 Maven 工作区中打开 `.kt` 文件时按裸单文件降级，保证不崩溃。
+>   2. **代码覆盖率（JaCoCo Test Coverage）**：不纳入编辑器覆盖率高亮与覆盖率报告视图。
+>   3. **框架专项能力（Spring Boot / MyBatis 等 IDEA Ultimate 生态）**：不纳入本平台核心范围，留给独立生态扩展。
 
 ---
 
@@ -17,7 +22,7 @@
 
 1. **统一工作区数据契约（`kb-workspace-api` / `@kb-lang/workspace-protocol`）**
    * `WorkspaceContext` / `ModuleInfo` / `DependencyInfo`：统一描述多模块根目录、源码根（`sourceRoots` / `testSourceRoots` / `generatedSourceRoots` / `testGeneratedSourceRoots`）、资源根、四态 Classpath（`compile` / `runtime` / `testCompile` / `testRuntime`）、`annotationProcessorPath`、`-sources.jar` 映射、目标 JDK 版本与递归依赖树（`children`）。
-   * 扩展自定义 RPC：`kb/updateWorkspace`、`kb/removeWorkspace`、`kb/recheckWorkspace`、`kb/syncStatus`、`kb/resolveJarEntry`、`kb/compileWorkspace`、`kb/startDebugSession`。
+   * 扩展自定义 RPC：`kb/updateWorkspace`、`kb/removeWorkspace`、`kb/recheckWorkspace`、`kb/syncStatus`、`kb/resolveJarEntry`、`kb/resolveTypeLocation`、`kb/listJdkEntries`、`kb/compileWorkspace`、`kb/startDebugSession`。
 2. **单 JVM 统一语言后端（`kb-jvm-server`）**
    * **后端分模块、发行一体化**：`kb-jvm-server` 直接聚合 `kb-semantic-core`（Java）与 `kb-kotlin-core`（Kotlin）模块随同一套发行包分发，取消跨扩展独立下载与动态外挂 JAR 注册（`kb/registerLanguagePlugin`）。
    * **传输纯净**：支持 `--stdio` 与 `--socket` 模式；`stdout` 仅允许合法 JSON-RPC 帧，所有内部日志与编译器输出强制重定向至 `stderr`。
@@ -44,7 +49,7 @@
   * 自动纳入 `generatedSourceRoots`、`testGeneratedSourceRoots` 及标准 Maven/Gradle 生成目录回退（如 `target/generated-sources/annotations`、`build/generated/sources/annotationProcessor`）。
   * `annotationProcessorPath` 同步扫描显式处理器路径与普通 `classpath` 中的 Lombok/APT JAR，使 `@Data`、`@Builder`、`@Slf4j` 等生成的 getter/setter/builder 在诊断、补全与跳转中零假报错。
 * **多 JDK 与语言特性**：
-  * 正确传递 `--release` / 目标字节码版本；支持 JDK 8（含 `rt.jar` / `javax.*` 兼容）与 JDK 17/21 语法（`record`、`sealed`、`switch` 模式匹配、`var`、文本块）。
+  * 按模块传递 `--release` / 目标字节码版本与 `--enable-preview`；支持 JDK 8（含 `rt.jar` / `javax.*` 兼容）与 JDK 11 / 17 / 21 / 25+ 语法（`record`、`sealed`、`switch` 模式匹配、`var`、文本块、Java 25 紧凑源文件、灵活构造器体、`import module`）。
   * 支持 JPMS（`module-info.java`）导出检查与模块路径解析。
 * **热更新与缓存失效**：
   * 响应 `kb/updateWorkspace`、`kb/removeWorkspace`、`kb/recheckWorkspace` 与 `didChangeWatchedFiles`，彻底清理并重建 `sessionCache`、`completionSessionCache`、`virtualSessionCache`、`jarIsLombokProcessorCache` 与 `workspaceFileManagers`。
@@ -95,7 +100,7 @@
   * **独立 `Hover.range`**：同一文件多处出现同名符号（如多行 `String`）时，每处返回各自精准的 `Hover.range`，杜绝 VS Code 悬浮框错位或黏滞。
 * **参数签名提示（`textDocument/signatureHelp`）**：实时匹配重载方法并高亮 `activeParameter`；对未带 `-parameters` 编译的第三方 JAR 通过 `ClassParameterNameReader` 从字节码 `LocalVariableTable` 恢复真实参数名。
 * **语义高亮（`textDocument/semanticTokens/full`）**：输出合法 5 元组编码，区分包、类、接口、枚举、注解（映射 `storage.type.annotation.java`）、静态成员、构造器、参数、局部变量；未解析符号严禁误标为静态类。
-* **内联提示（`textDocument/inlayHint`）**：按 `kb.java.inlayHints.parameterNames`（`literals` / `none`）控制，仅在真实字面量实参处展示参数名，不在注解属性等冗余位置显示。
+* **内联提示（`textDocument/inlayHint`）**：按 `kb.java.inlayHints.parameterNames`（`literals` / `all` / `none`）控制，`literals` 仅在字面量与类字面量实参处显示参数名，`all` 显示全部实参（抑制同名噪声），`none` 关闭参数提示。
 * **高亮、折叠与扩选**：`documentHighlight` 区分 `Read`/`Write` 访问；`selectionRange` 支持 AST 逐层扩选；`foldingRange` 支持导入块、Javadoc、注释块、类与方法折叠。
 
 ### 1.7 重构、快速修复与格式化
@@ -112,7 +117,7 @@
 * **增量编译（`kb/compileWorkspace`）**：仅重新编译脏文件及其受影响单元，大幅缩短 Run/Debug 前置构建耗时（受 `kb.java.run.buildBeforeLaunch` 控制）。
 * **DAP 调试器（`KbJavaDebugServer`）**：
   * 支持 `launch`（自动装配目标模块 `runtimeClasspath` / `testRuntimeClasspath`，支持 `args`、`vmArgs`、`cwd`、`env`、`internalConsole`/`integratedTerminal`/`externalTerminal`）与 `attach`（远程 JDWP 挂载）。
-  * 支持源码断点与反编译 `.class` 行号断点命中、条件断点、单步（Step Over/Into/Out）、调用栈与变量树查看；兼容 JDK 8 / 17 / 21。
+  * 支持源码断点与反编译 `.class` 行号断点命中、条件断点、单步（Step Over/Into/Out）、调用栈与变量树查看；兼容 JDK 8 / 11 / 17 / 21 / 25+。
 * **反编译浏览器**：资源管理器与编辑器标题栏右键 `.class` 文件提供 `Open Decompiled Java` 命令。
 
 ---
@@ -238,5 +243,36 @@
 * **Kotlin DSL（`*.gradle.kts`）**：由 Gradle BSP 采集 `KbScriptClasspathModel` 并随 `WorkspaceContext` 推送至统一总线，交由 Kotlin LSP 提供完整类型检查、补全与源码跳转。
 
 ### 4.6 任务执行、调试与 Run/Debug 集成
-* **任务树与执行控制**：IDEA 风格展示项目/模块/分组任务树，支持 `Run Gradle Task`、`Debug Gradle Task`、`Execute Gradle Task...`、`Stop Running Gradle Build`、`Toggle Offline Mode` 与 `Open Build Script`。
+* **任务树与执行控制**：IDEA 风格根项目树（主标题为 `rootProject.name`，副标题为项目目录名，下挂 `Tasks`、`Dependencies`、`Source Roots` 与子模块），支持 `Run Gradle Task`、`Debug Gradle Task`、`Execute Gradle Task...`、`Stop Running Gradle Build`、`Download Sources`、`Toggle Offline Mode (--offline)`、`Toggle Skip Tests (-x test)`、`Ignore/Unignore Gradle Project`、`kb.gradle.properties`（`-P` 项目属性）与 `Open Build Script`。
 * **Run/Debug 委托 Gradle**：Gradle 项目的 Java/Kotlin `main()` 运行与调试统一通过动态生成的 init-script 注入 `JavaExec` 任务委托 Gradle 执行或挂载远程调试，完整复用 Gradle 运行时类路径、配置与环境变量。
+
+---
+
+## 5. 对标 IDEA Community 规划能力规格（`📋 规划中`）
+
+本章记录经决策纳入路线图的 **IDEA Community** 对标增量能力，**当前均未实现**，与第 0–4 章已落地基线严格区分。
+
+### 5.1 Java 代码生成与重构
+* **Generate 代码生成**：构造器、Getter/Setter、`equals`/`hashCode`、`toString`、Override Methods。
+* **核心提取与内联重构**：Extract Method / Constant / Field、Inline Variable / Method。
+* **快捷变换**：匿名类 ↔ Lambda 互转、Surround With（`try/catch`、`if`、`synchronized`）。
+* **重型结构重构**：Change Method Signature、Safe Delete、Extract Interface / Superclass、Pull Members Up / Push Members Down。
+
+### 5.2 Java 静态检查、DFA、进阶补全与视觉提示
+* **轻量高价值静态检查 + QuickFix**：未关闭资源（`try-with-resources`）、`==` 比较字符串/包装类、未使用私有成员/参数、简化 Lambda / Method Reference。
+* **重型数据流分析（DFA）**：空指针路径追踪、`@Nullable` / `@NotNull` 数据流分析。
+* **进阶补全与编辑**：Smart Type Completion（`Ctrl+Shift+Space`）、Javadoc `/**` 自动骨架生成、Live Templates。
+* **视觉提示与装订线导航**：链式调用类型提示、`var` / Lambda 参数与返回类型 Inlay Hints、装订线覆写/实现箭头（Gutter Icons）。
+* **高级查询与语言注入**：Find Usages 按 Read/Write/Import/Test 分组、Bytecode 查看器、字符串语言注入（SQL / Regex / JSON）。
+
+### 5.3 调试增强（DAP）
+* **断点扩展**：异常断点（Exception Breakpoints）与字段观察点（Field Watchpoints）。
+* **交互式调试**：Drop Frame（回退栈帧）与多行代码块求值。
+* **高级运行诊断**：Thread Dump 视图、异步调用栈（Async Stack Traces）。
+
+### 5.4 标准 BSP 协议与 Gradle / Maven 工具链进阶
+* **标准 Build Server Protocol**：在现有私有轻量 JSON-RPC 基础上演进实现标准 BSP 协议（`build/initialize`、`workspace/buildTargets`、`buildTarget/compile`、`buildTarget/test` 等）。
+* **Gradle 高级模型**：SourceSet 粒度隔离（`testFixtures` 与自定义 SourceSet），以及在导入期排除工作区 `PROJECT` 依赖对应的 `build/libs/*.jar`（优先消费 `classesDirs` + `resourcesDir`）。
+* **Gradle 工具窗口对等补齐**：依赖冲突分析与依赖图视图（对齐 Maven），以及 Android Build Variant 切换 UI 与重同步。
+* **Gradle Configuration Cache 兼容**：移除导入期强制 `--no-configuration-cache`。
+* **Maven 进阶**：`pom.xml` 本地/远程仓库坐标与版本补全，以及按 `<modules>` 严格父子层级嵌套展示。

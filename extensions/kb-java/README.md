@@ -44,6 +44,7 @@ For automatic build-system import and IDEA-style tool windows, install the compa
 | --- | --- | --- |
 | `kb.backend.javaHome` | `""` | JDK 17+ home used only to start the bundled KB backend process |
 | `kb.java.javaHome` | `""` | Project JDK home for compilation and Run/Debug (supports JDK 8+) |
+| `kb.java.referencedLibraries` | `[]` | Additional JARs, class directories, or globs for standalone Java LSP and Run/Debug |
 | `kb.java.format.style` | `"idea"` | Java formatter preset: `idea`, `palantir`, `aosp`, or `google` |
 | `kb.java.format.fixImports` | `true` | Organize and sort imports during full-document formatting |
 | `kb.java.inlayHints.parameterNames` | `"literals"` | Parameter name inlay hints for Java, Kotlin & Gradle KTS (`literals`, `all`, or `none`) |

@@ -1,6 +1,6 @@
 # KB JVM Platform — 全模块树形功能清单（Feature Tree）
 
-本文档以**模块 → 子系统 → 功能项 → 最细粒度能力**的树形结构，完整记录 `kb-java-vscode` 当前已落地的全部后端、前端与质量验证能力。配合 [docs/architecture.md](architecture.md)（架构与通信契约）及 [docs/module-capabilities.md](module-capabilities.md)（规格基线）使用。
+本文档以**模块 → 子系统 → 功能项 → 最细粒度能力**的树形结构，完整记录 `kb-java-vscode` 的能力全景：第一至七章为**当前已落地能力（`✅ 已落地`）**，第八章为**对标 IntelliJ IDEA Community 的演进规划（`📋 规划中`）与明确不做边界（`🚫 明确不做`）**。配合 [docs/architecture.md](architecture.md)（架构与通信契约）及 [docs/module-capabilities.md](module-capabilities.md)（规格基线）使用。
 
 ---
 
@@ -43,6 +43,8 @@
 
 ## 二、Java 语言智能与调试（`server/kb-semantic-core`）
 
+* **插件入口与生命周期（`JavaLanguagePlugin`）**
+  * 实现 `LanguagePlugin` SPI，接入 `kb-jvm-server` 静态聚合宿主，统一分发诊断、补全、导航、重构、增量编译与调试能力
 * **工作区索引与编译引擎（`WorkspaceIndex` / `JavaCompilerEngine` / `GlobalClassIndex`）**
   * 多模块依赖图识别：同时支持 Gradle（`project`）与 Maven（真实 `groupId:artifactId`），递归遍历 `DependencyInfo.children` 识别传递 Reactor 兄弟模块
   * 严格隔离：`main`/`test` 四态 Scope 隔离、未声明依赖的兄弟模块完全不可见
@@ -50,15 +52,16 @@
   * Lombok / APT 支持：自动合并 `generatedSourceRoots` 与 `annotationProcessorPath`（含普通 classpath 内 Lombok JAR 识别）
   * 缓存与降级：多级会话缓存失效重建、同步期诊断抑制（`kb/syncStatus`）、裸单文件 `.java` 降级分析、增量编译（`compileWorkspaceIncremental`）
 * **代码补全（`KbJavaTextDocumentService` + 专项 Provider）**
-  * 全源聚合与排序：`同包 > 本模块 > 依赖兄弟模块 > java.lang/util > 第三方 JAR > 其他 JDK`
-  * 自动导入与冲突降级：按包顺序插入 `import`，同名冲突自动退化为 FQN
+  * 全源聚合与排序：`同包 > 本模块 > 依赖兄弟模块 > java.lang/util > 第三方 JAR > 其他 JDK`；常驻展示包路径（`labelDetails.description` + 完整 FQN `detail`）
+  * 自动导入与冲突降级：按包顺序插入 `import`，同名冲突自动退化为 FQN；类声明名位置防自导入与未知类型零变量补全；`new Clazz()` / `new ArrayList<>()` 防重复追加括号
   * 上下文补全：空前缀 `Ctrl+Space`、`.` 成员/静态/继承/泛型推导、未保存兄弟文件实时可见、残缺语法与 Lambda/Stream 链式补全容错、模糊拼写容错（`CamelCaseMatcher`）
-  * 专项补全：`@` 注解过滤、`new` 目标类型实现类推荐、变量名推荐（`VariableNameSuggester`）、Postfix 展开（`PostfixCompletionProvider`：`.sout`/`.var`/`.null`/`.notnull`/`.for`/`.fori`/`.return`）、静态导入成员、类体 `@Override` 方法骨架
+  * 专项补全：`@` 注解过滤与括号内属性补全（按属性类型生成 Snippet）、`new` 目标类型实现类推荐、变量名推荐（`VariableNameSuggester`）、Postfix 展开（`PostfixCompletionProvider`：`.sout`/`.var`/`.null`/`.notnull`/`.for`/`.fori`/`.return`）、静态导入成员、类体 `@Override` 方法骨架
 * **实时诊断**
   * 精确标识符 `Range` 诊断：语法错、未解析符号、类型不匹配、权限违规、越界 `test` 依赖与无关模块引用报错
+  * 导入与包路径诊断：无用/重复/同包冗余/`java.lang` 冗余导入（`Warning` + `DiagnosticTag.Unnecessary`，保护 Javadoc 引用）、`package_mismatch`（缺失或路径不匹配）及一键修复
   * 零误报保障：兼容 Lombok 生成成员、生成源码、未编译 Kotlin `*Kt` Stub、Java 25 `import module`
 * **导航、虚拟文档与层级（`JarSourceResolver` / `JavaCrossLanguageResolver`）**
-  * `definition`（带精确 `originSelectionRange` 的 `LocationLink`）：同文件、跨模块、重载消歧、构造器、Lombok getter/setter 回跳字段、Java → 未编译 Kotlin `*Kt` 跳 `.kt`
+  * `definition`（带精确 `originSelectionRange` 的 `LocationLink`）：同文件、跨模块、重载消歧、构造函数精准重载跳转（含 `this`/`super`/匿名类/外部 JAR）、Lombok getter/setter 回跳字段、Java → 未编译 Kotlin `*Kt` 跳 `.kt`
   * 三态库源码解析：优先 `-sources.jar` → 按需 Vineflower 反编译 `.class`（含 `$1`/`Companion` 等内部类）→ JDK `jrt:/`；支持只读虚拟文档内二次跳转/Hover/大纲
   * `typeDefinition`、`implementation`（跨模块 + 跨语言）、`references`（含多态与跨语言）、`documentSymbol`、`workspace/symbol`、`callHierarchy`（`incoming`/`outgoing`）、`typeHierarchy`（`super`/`sub`）
 * **阅读辅助（`JavaIdeaFeatures` / `InlayHintProvider` / `SemanticTokensCollector` / `ClassParameterNameReader`）**
@@ -110,8 +113,8 @@
   * `GroovyScriptAnalyzer`：基于 Apache Groovy AST 静态分析 `build.gradle`/`settings.gradle`/`init.gradle`，产出语法诊断、块上下文、依赖坐标与 `include(...)` 子模块位置
   * `GradleServerImpl` / `Main`：BSP RPC 服务与 `kb/health`（`0.2.0`）
 * **前端 Gradle 扩展（`extensions/kb-gradle`）**
-  * `extension.ts`：项目发现（含 `kb.gradle.projectPaths` 嵌套子目录）、Link/Unlink、单项目作用域保存自动同步、与 `kb-java` WorkspaceBus 推送、原生 `TaskProvider`（`type: "kb-gradle"`，`build`/`assemble`/`test`/`clean`）
-  * `gradleTreeProvider.ts`：4 态侧边栏容错（正常/同步中/LKG 降级/解析失败）、IDEA 风格根项目树（Tasks / Dependencies / Submodules）、全部折叠与打开构建脚本
+  * `extension.ts`：项目发现（含 `kb.gradle.projectPaths` 嵌套子目录）、Link/Ignore/Unignore、Download Sources、Toggle Skip Tests（`-x test`）、Gradle 项目属性（`kb.gradle.properties` → `-P`）、单项目作用域保存自动同步、与 `kb-java` WorkspaceBus 推送、原生 `TaskProvider`（`type: "kb-gradle"`，`build`/`assemble`/`test`/`clean`）
+  * `gradleTreeProvider.ts`：4 态侧边栏容错（正常/同步中/LKG 降级/解析失败）、IDEA 风格根项目树（主标题为 `rootProject.name`，副标题为项目目录名且不含冗余 `Gradle` 字样，下挂 `Tasks` / `Dependencies` / `Source Roots` 与子模块）、全部折叠与打开构建脚本
   * `gradleRunner.ts`：
     * 任务运行与调试（`Run/Debug Gradle Task`、`Execute Gradle Task...`、`Stop Running Gradle Build`、离线切换 `--offline`）
     * 暴露扩展 API（`prepareMainLaunch` / `prepareTestLaunch` / `compileForHotReload`），通过动态 init-script 注入 `JavaExec` / `test --tests` 委托执行与 JDWP 端口注入
@@ -131,7 +134,7 @@
   * `MavenWorkerClient` / `MavenServerImpl` / `Main`：Worker 进程管理、BSP RPC 与 `kb/health`（`0.2.0`）
 * **前端 Maven 扩展（`extensions/kb-maven`）**
   * `extension.ts`：自动发现与 `kb.maven.projectPaths` / `kb.maven.ignoredProjects`、Link/Ignore/Unignore、单项目作用域保存同步、Profile 切换、离线 `-o` / 跳过测试 `-DskipTests`、前后置构建钩子（`beforeBuildGoals`/`afterBuildGoals`）、Download Sources、Generate Sources、Show Effective POM、Analyze Dependencies、Dependency Graph、Create Maven Goal Task、原生 `TaskProvider`（`type: "kb-maven"`，`compile`/`package`/`test`/`clean`）、`prepareTestLaunch` / `compileForHotReload` 扩展 API
-  * `mavenTreeProvider.ts`：4 态侧边栏容错、IDEA 风格根项目树（Lifecycle / Plugins / Dependencies / Profiles / Repositories）、按目录分组、基础/全量 Phase 切换
+  * `mavenTreeProvider.ts`：4 态侧边栏容错、IDEA 风格根项目树（主标题为根模块名，副标题为项目目录名且不含冗余 `Maven` 字样，下挂 `Lifecycle` / `Plugins` / `Dependencies` / `Profiles` / `Repositories` 与子模块）、按目录分组、基础/全量 Phase 切换
   * `pomIntellisense.ts`：`pom.xml` 中 `${xx.version}` 递归父 POM 属性继承解析、内置属性与补全、Hover 展开值、`<module>` 子模块跳转
 
 ---
@@ -147,13 +150,13 @@
     * 启动与管理 `kb-jvm-server`，按需激活（空工作区不提前拉起）
     * 暴露 API v2 `WorkspaceBus`（按 `buildTool::projectRoot` 粘性快照缓存、回放、过滤、清空）
     * 虚拟文档提供器（`kb-jar` / `kb-class` / `kb-kt-jar`）与自动语言模式判定、`.class` 右键 `Open Decompiled Java`
-    * 公共类名变更自动重命名 `.java` 文件、状态栏菜单（`kb.java.showStatusMenu`）、Inlay Hints 模式切换（`kb.java.toggleInlayHintsMode`）
+    * 公共类名变更自动重命名 `.java` 文件（`kb.java.autoRenameFileOnPublicClassChange`）、新建空 `.java` 自动插入 `package` + `public class` 骨架（`kb.java.autoScaffoldNewFile`）、状态栏菜单（`kb.java.showStatusMenu`）、Inlay Hints 模式切换（`kb.java.toggleInlayHintsMode`）
   * **视图与资源浏览**
     * `javaProjectsProvider.ts`：IDEA 风格 `Java Projects` 视图、文件增删实时刷新、编辑器回定位（`kb.java.revealInJavaProjects`）
-    * `externalLibrariesProvider.ts` + `jarArchive.ts`：`External Libraries` 视图、原生 ZIP 目录读取与单子包路径压缩、class/interface/enum/record/annotation/Kotlin 图标分类、JDK 8 `rt.jar` 与 JDK 9+ `jrt:/` 模块浏览、多项目切换、按虚拟 URI 或 JAR 文件名（`resolveRevealJarByFileName`）精确定位展开
+    * `externalLibrariesProvider.ts` + `jarArchive.ts`：`External Libraries` 视图、原生 ZIP 目录读取与单子包路径压缩、class/interface/enum/record/annotation/Kotlin 图标分类、JDK 8 `rt.jar` 与 JDK 9+ `jrt:/` 模块浏览、多项目切换（`kb.java.switchDependencyProject`）、打开条目（`kb.java.openLibraryEntry`）、按虚拟 URI 或 JAR 文件名（`resolveRevealJarByFileName`）精确定位展开
     * `testExplorer.ts`：原生 VS Code `TestController`、工作区同步与保存测试文件自动刷新、支持单测与整类 Run/Debug
   * **运行、调试与热重载**
-    * `launchClasspaths.ts`：Maven 多模块启动类路径隔离与 `test-classes` 优先排序
+    * `launchClasspaths.ts`：Maven 多模块启动类路径隔离与 `test-classes` 优先排序；支持 `launch.json` 中 `classPaths` 的 `"$Auto"` 合并与显式覆盖策略
     * `standaloneLaunch.ts`：单文件 `.java`/`.kt` 源码根解析、`kb.java.referencedLibraries`（含 glob）解析、前置 `javac`/`kotlinc` 编译与运行调试
     * `gradleLaunch.ts`（`GradleLaunchSessionAdapter`）：
       * Gradle Main/Test 与 Maven Test 委托启动与 JDWP 自动 Attach
@@ -177,3 +180,39 @@
 * **Layer 1 三扩展接线与 `--stdio` E2E**（`extensions/` → `npm run test:e2e`）：T7.1–T7.4 全链路验证
 * **Layer 2 真实 VS Code Extension Host 集成测试**（`extensions/` → `npm run test:vscode-host`）：Maven 多模块（`F1`）与 Gradle Java/Kotlin 混编（`F4`）双真实宿主场景
 * **打包与安装**：`extensions/scripts/package-vsix.mjs`（构建并打包 `kb-java`/`kb-gradle`/`kb-maven` 三个 VSIX）、`install.sh` / `install.ps1` / `publish.sh`
+
+---
+
+## 八、对标 IntelliJ IDEA Community 演进规划与边界
+
+本章记录尚未落地的 **IDEA Community** 对标规划项及明确排除边界，避免与第一至七章的已落地能力混淆。详细规格条款见 [docs/module-capabilities.md §5](module-capabilities.md#5-对标-idea-community-规划能力规格-规划中)。
+
+### 8.1 规划中能力（`📋 规划中`）
+
+* **Java 代码生成与重构**
+  * Generate 代码生成：构造器、Getter/Setter、`equals`/`hashCode`、`toString`、Override Methods
+  * 核心提取与内联重构：Extract Method / Constant / Field、Inline Variable / Method
+  * 快捷变换：匿名类 ↔ Lambda 互转、Surround With（`try/catch`、`if`、`synchronized`）
+  * 重型结构重构：Change Method Signature、Safe Delete、Extract Interface / Superclass、Pull Members Up / Push Members Down
+* **Java 静态检查、DFA、进阶补全与视觉提示**
+  * 轻量高价值静态检查 + QuickFix：未关闭资源（`try-with-resources`）、`==` 比较字符串/包装类、未使用私有成员/参数、简化 Lambda / Method Reference
+  * 重型数据流分析（DFA）：空指针路径追踪、`@Nullable` / `@NotNull` 数据流分析
+  * 进阶补全与编辑：Smart Type Completion（`Ctrl+Shift+Space`）、Javadoc `/**` 自动骨架生成、Live Templates
+  * 更多视觉提示与装订线导航：链式调用类型提示、`var` / Lambda 参数与返回类型 Inlay Hints、装订线覆写/实现箭头（Gutter Icons）
+  * 高级查询与语言注入：Find Usages 按 Read/Write/Import/Test 分组、Bytecode 查看器、字符串语言注入（SQL / Regex / JSON）
+* **调试增强（DAP）**
+  * 异常断点（Exception Breakpoints）与字段观察点（Field Watchpoints）
+  * Drop Frame（回退栈帧）与多行代码块求值
+  * 高级运行诊断：Thread Dump 视图、异步调用栈（Async Stack Traces）
+* **BSP（Maven / Gradle）协议与工具链增强**
+  * 标准 Build Server Protocol：从当前私有轻量 JSON-RPC 演进为标准 BSP（`build/initialize`、`workspace/buildTargets`、`buildTarget/compile`、`buildTarget/test` 等）
+  * Gradle 高级模型：SourceSet 粒度隔离（`testFixtures` / 自定义 SourceSet）+ 排除工作区 `PROJECT` 依赖的 `build/libs/*.jar`（优先消费 `classesDirs` + `resourcesDir`）
+  * Gradle 工具窗口对等补齐：依赖冲突分析 / 依赖图（对齐 Maven）+ Android Build Variant 切换 UI
+  * Gradle Configuration Cache 兼容：移除导入期强制 `--no-configuration-cache`
+  * Maven 进阶：`pom.xml` 本地/远程仓库坐标与版本补全 + 按 `<modules>` 严格父子层级嵌套展示
+
+### 8.2 明确不做边界（`🚫 明确不做` / Out of Scope）
+
+* **Kotlin + Maven（`kotlin-maven-plugin`）**：在 Maven 目录中意外打开 `.kt` 文件时按裸单文件降级，保证不崩溃。
+* **代码覆盖率（JaCoCo Test Coverage）**：不纳入编辑器覆盖率高亮与报告视图范围。
+* **框架专项智能（IDEA Ultimate 生态）**：Spring Boot Bean 图/配置联动、MyBatis Mapper ↔ XML / SQL 双向跳转与校验等不纳入本平台范围，留给独立生态扩展。
