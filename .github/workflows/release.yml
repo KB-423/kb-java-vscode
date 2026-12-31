@@ -1,0 +1,138 @@
+name: Release & Publish VSIX
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish_marketplace:
+        description: 'Publish VSIX packages to VS Code Marketplace (requires VSCE_PAT secret)'
+        type: boolean
+        default: false
+      publish_ovsx:
+        description: 'Publish VSIX packages to Open VSX (requires OVSX_PAT secret)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Verify & Release VSIX
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: extensions/package-lock.json
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify extension versions & tag consistency
+        id: version
+        run: |
+          VER_JAVA=$(node -p "require('./extensions/kb-java/package.json').version")
+          VER_GRADLE=$(node -p "require('./extensions/kb-gradle/package.json').version")
+          VER_MAVEN=$(node -p "require('./extensions/kb-maven/package.json').version")
+          if [ "$VER_JAVA" != "$VER_GRADLE" ] || [ "$VER_JAVA" != "$VER_MAVEN" ]; then
+            echo "Version mismatch: kb-java=$VER_JAVA kb-gradle=$VER_GRADLE kb-maven=$VER_MAVEN" >&2
+            exit 1
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VER" != "$VER_JAVA" ]; then
+              echo "Tag v$TAG_VER does not match package.json version $VER_JAVA" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$VER_JAVA" >> "$GITHUB_OUTPUT"
+
+      - name: Install extension dependencies
+        working-directory: extensions
+        run: npm ci
+
+      - name: Build server runtimes & package VSIX
+        working-directory: server
+        run: |
+          chmod +x gradlew
+          ./gradlew packageVsix --no-daemon --console=plain
+
+      - name: Run backend tests & R8 shrunk runtime tests
+        working-directory: server
+        run: ./gradlew test :kb-jvm-server:testShrunkRuntime --no-daemon --console=plain
+
+      - name: Run extension unit, contract, matrix & shrunk-runtime E2E tests
+        working-directory: extensions
+        env:
+          KB_JVM_SERVER_LIB_DIR: ${{ github.workspace }}/extensions/kb-java/server/kb-jvm-server/lib
+        run: |
+          npm test
+          npm run test:matrix
+          npm run test:e2e
+
+      - name: Collect release artifacts & SHA256SUMS
+        run: |
+          mkdir -p release-dist
+          cp extensions/kb-java/kb-java-*.vsix \
+             extensions/kb-gradle/kb-gradle-*.vsix \
+             extensions/kb-maven/kb-maven-*.vsix \
+             release-dist/
+          (cd release-dist && sha256sum *.vsix > SHA256SUMS.txt)
+          ls -lh release-dist/
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Upload VSIX artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-vsix-v${{ steps.version.outputs.version }}
+          retention-days: 30
+          path: release-dist/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-dist/* \
+            --title "Release ${GITHUB_REF_NAME}" \
+            --generate-notes
+
+      - name: Publish to VS Code Marketplace
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "${VSCE_PAT:-}" ]; then
+            echo "VSCE_PAT secret is not configured; skipping VS Code Marketplace publish."
+            exit 0
+          fi
+          chmod +x publish.sh
+          ./publish.sh --target marketplace --skip-build --skip-tests --allow-dirty
+
+      - name: Publish to Open VSX
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_ovsx
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "${OVSX_PAT:-}" ]; then
+            echo "OVSX_PAT secret is not configured; skipping Open VSX publish."
+            exit 0
+          fi
+          chmod +x publish.sh
+          ./publish.sh --target ovsx --skip-build --skip-tests --allow-dirty

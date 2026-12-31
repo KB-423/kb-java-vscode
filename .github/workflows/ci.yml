@@ -1,0 +1,83 @@
+name: CI Build, Test & Package VSIX
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-package:
+    name: Build, Test & Package VSIX (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: extensions/package-lock.json
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install extension dependencies
+        working-directory: extensions
+        run: npm ci
+
+      - name: Package server runtimes (R8 shrunk) & VSIX extensions
+        working-directory: server
+        run: |
+          chmod +x gradlew
+          ./gradlew packageVsix --no-daemon --console=plain
+
+      - name: Run backend unit tests & R8 shrunk runtime tests
+        working-directory: server
+        run: ./gradlew test :kb-jvm-server:testShrunkRuntime --no-daemon --console=plain
+
+      - name: Run extension unit & contract tests
+        working-directory: extensions
+        run: npm test
+
+      - name: Run full-stack LSP quality matrix (Java 8-25, Kotlin/KTS, BSP)
+        working-directory: extensions
+        run: npm run test:matrix
+
+      - name: Run 3-extension E2E tests against R8-shrunk runtime
+        working-directory: extensions
+        env:
+          KB_JVM_SERVER_LIB_DIR: ${{ github.workspace }}/extensions/kb-java/server/kb-jvm-server/lib
+        run: npm run test:e2e
+
+      - name: Verify generated VSIX packages
+        run: |
+          ls -lh extensions/kb-java/*.vsix extensions/kb-gradle/*.vsix extensions/kb-maven/*.vsix
+
+      - name: Upload VSIX artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kb-java-vscode-vsix
+          retention-days: 14
+          path: |
+            extensions/kb-java/*.vsix
+            extensions/kb-gradle/*.vsix
+            extensions/kb-maven/*.vsix
